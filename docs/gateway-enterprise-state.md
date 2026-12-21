@@ -109,6 +109,158 @@ Operators remove a retained orphan only after its durable ACK obligations are
 resolved. A lock is not a distributed storage fencing guarantee: the cluster must
 prevent concurrent attachment/writers, and PVC takeover is validated in T52/T54.
 
+### Proposed loss-tolerant usage delivery: bounded memory buffer with async direct gRPC
+
+> **Status: Proposed design (not yet implemented in PR #543).**
+> PR #543 currently ships the per-replica WAL implementation above. This
+> section specifies a **bounded, retryable, loss-tolerant usage delivery**
+> transport — **not** a strict WAL durability equivalent. When a cluster adopts
+> this model, Gateways deploy as stateless, arbitrary-replica Kubernetes
+> `Deployment`s without per-Pod WAL PVCs, `wal-authority.json` ConfigMaps,
+> `hiroute-wal-registrar` (`pods/exec`), or any Redis usage queue layer: usage
+> batches go directly from Gateway's bounded in-memory buffer to Management's
+> `ReportUsageBatch` gRPC endpoint, and PostgreSQL remains the sole source of
+> truth for committed accounting records.
+
+#### Motivation and accepted trade-offs
+
+1. **Lease-bounded outage window.** Snapshot and credential leases (~5 minutes)
+   already cap how long a Gateway can keep serving when Management or
+   PostgreSQL is unreachable; once the lease expires, readiness fails closed
+   with HTTP 503. Typical 5-minute Tier 1 metadata backlogs fit within a
+   bounded process memory buffer (e.g., 32 MiB), avoiding both per-replica
+   retained block storage and an extra Redis queue/consumer tier.
+2. **Stateless horizontal scaling.** Removing per-replica WAL PVCs enables
+   ordinary Kubernetes `Deployment` and HPA scaling without orphaned volumes or
+   cross-node RWO attachment/fencing.
+3. **Minimal trust and operational surface.** Reusing the existing TLS +
+   Kubernetes `TokenReview` (`namespace + service_account`) channel eliminates
+   `wal-authority.json`, `hiroute-wal-registrar` (`pods/exec` RBAC), restart
+   reporting stalls, and Redis queue ACL/Lua/consumer state. Redis stays
+   strictly scoped to hot runtime coordination (session continuity, cooldowns,
+   spending reservations, and deletion barriers).
+
+#### Accepted data-loss windows
+
+Because this design prioritizes stateless scaling, minimal moving parts, and
+nonblocking model traffic over strict WAL durability, operators explicitly
+accept three bounded loss windows:
+
+1. **Gateway hard crash (`SIGKILL` / OOM).** Unacknowledged records still held
+   in the Gateway's volatile in-memory buffer at abrupt process termination are
+   lost.
+2. **Gateway shutdown during a simultaneous Management outage.** If Management
+   remains unreachable throughout the `SIGTERM` drain window, unacknowledged
+   records remaining in memory cannot be flushed before exit (recorded in
+   shutdown receipts and drop metrics).
+3. **Extended Management/PostgreSQL outage exceeding the memory cap.** When
+   Management is unreachable long enough to fill the bounded in-memory buffer
+   (e.g., 32 MiB), excess batches are evicted while incrementing
+   `hiroute_usage_dropped_total` and emitting rate-limited stderr logs;
+   ordinary model traffic stays nonblocking until snapshot lease expiry (~5
+   minutes).
+
+#### Single-path async delivery architecture
+
+The request path stays strictly nonblocking: each completed request freezes its
+`BundleVersion` and unique `event_id` for `execution_fact`, `run_relation`, and
+`native_continuation`, then enqueues into a byte-bounded in-memory batching
+buffer (e.g., 32 records / 256 KiB per sealed batch, 32 MiB process ceiling).
+
+1. **Content-addressed `batch_id`.** Each sealed batch derives a deterministic
+   `batch_id = sha256(workspace || "\0" || control_epoch || "\0" || payload_bytes)`,
+   preventing conflicting payloads from sharing a `batch_id` by construction.
+2. **Async `ReportUsageBatch` over TLS + `TokenReview`.** A background flush
+   worker submits sealed batches directly to Management via
+   `GatewayControl.ReportUsageBatch` using the projected ServiceAccount token
+   verified on `namespace + service_account` (no static Pod UID, PVC UID, or
+   `producer_epoch` allowlist).
+3. **Bounded retry on transient errors / `Unknown` replies.** On transport
+   errors, timeouts (`Unknown`), or `UNAVAILABLE`, the batch remains in the
+   bounded retry buffer with exponential backoff and retries with the identical
+   `batch_id` and `event_id` set. On successful commit acknowledgement, Gateway
+   frees the batch from memory immediately.
+4. **Non-retryable malformed payloads.** Management verifies `batch_id` and
+   each record's `envelope_sha256` before writing; a permanently corrupt batch
+   returns `INVALID_ARGUMENT` and increments critical alert metrics on both
+   Management and Gateway (logged critically and dropped locally rather than
+   stalling healthy batches in an infinite retry loop).
+5. **Graceful Gateway shutdown (`SIGTERM`).** Readiness returns HTTP 503
+   (`GATEWAY_DRAINING`), in-flight streams finish and enqueue their terminal
+   records, and the flush worker drains remaining in-memory batches to
+   Management gRPC within the shutdown grace window before exiting.
+
+#### Required safety constraints and PostgreSQL migration scope
+
+1. **Scoped PostgreSQL idempotency key.** `event_id`, `workspace`, and
+   `control_epoch` (alongside `stream`) participate in PostgreSQL deduplication
+   (`ON CONFLICT DO NOTHING` on matching payload digest; conflicting payload
+   digest for an existing `event_id` is rejected as a conflict). Retries after
+   lost replies never double-charge.
+2. **Content-addressed `batch_id` and digest validation.** Both `batch_id` and
+   per-record `envelope_sha256` are validated on ingestion so corrupted or
+   mismatched payloads are never silently accepted.
+3. **Explicit buffer bounds and observability.** Gateway enforces explicit
+   `max_batches` and `max_bytes` memory ceilings and exposes Prometheus metrics
+   (zero disk scanning): queued batch count, queued bytes, oldest queued batch
+   age, retry/failure counters, `INVALID_ARGUMENT` / conflict counters, and
+   `hiroute_usage_dropped_total`.
+4. **Coordinated PostgreSQL migration scope.** Current PostgreSQL readers and
+   receivers (`tier1/mod.rs`, `observation_query/ingest.rs`,
+   `observation_query/tier2/receive.rs`, and
+   `observation_query/upstream_wire.rs`) gate visibility and Tier 2 / upstream
+   capture admission on `e.sequence <= s.through_sequence`. Under loss-tolerant
+   or out-of-order delivery, leaving that contiguous-prefix gate in place would
+   stall Console visibility and reject Tier 2 / upstream captures after any
+   single dropped record. Transitioning therefore requires coordinated updates
+   across:
+   - PostgreSQL schema migrations (moving from `through_sequence`-gated
+     `tier1_stream` + `tier1_loss_*` tables to commit-on-insert
+     `(workspace, control_epoch, stream, event_id)` deduplication),
+   - `ReportUsageBatch` ACK wire contract (acknowledging committed batches
+     rather than contiguous stream prefixes),
+   - `observation_query` / `tier2` / `upstream_wire` readers (removing the
+     `e.sequence <= s.through_sequence` barrier),
+   - Tier 2 admission wiring (`TokenReview` + workspace capture policy), and
+   - existing replay and recovery test suites.
+
+#### Components retired when adopting loss-tolerant direct gRPC delivery
+
+- `hiroute-wal-registrar` Deployment and its `pods/exec` RBAC.
+- Static `wal-authority.json` ConfigMap, `scripts/enterprise-wal-registration.py`,
+  and Management live WAL reload fencing.
+- Per-replica Gateway `StatefulSet` and exclusive WAL PVCs (Gateways deploy as
+  stateless `Deployment`s).
+- Local WAL segment/lock/watermark machinery, `GatewayLossReport`, and
+  `tier1_loss_cohort` / `tier1_loss_identity` / `tier1_loss_declaration` tables.
+
+#### Implementation readiness checklist
+
+Before switching a cluster deployment to this loss-tolerant direct gRPC mode:
+
+1. PostgreSQL schema (`(workspace, control_epoch, stream, event_id)`
+   idempotency), `ReportUsageBatch` ACK, `observation_query` / `tier2` /
+   `upstream_wire` readers (removing `through_sequence` gating), and replay
+   tests are migrated cleanly.
+2. Content-addressed `batch_id` and `event_id` digest conflict tests pass.
+3. Fault tests pass across lost-ACK retry deduplication (zero double-charging),
+   Management rolling restart (in-memory buffer absorbs and drains on
+   recovery), prolonged outage overflow (`hiroute_usage_dropped_total` +
+   nonblocking foreground), corrupt payload rejection + alerting, and
+   `SIGTERM` / HPA scale-down drain.
+
+#### Failure vectors for loss-tolerant direct gRPC delivery
+
+| Vector | Expected outcome |
+|---|---|
+| Management commits batch, ACK lost (`Unknown` / timeout) | Gateway retries identical `batch_id`/`event_id`s; PG deduplicates via `(workspace, control_epoch, stream, event_id)` and leaves one charge. |
+| Management rolling restart / brief outage (seconds to a few minutes) | Batches accumulate in Gateway's 32 MiB bounded memory buffer and drain with backoff once Management returns. |
+| Prolonged Management / PG outage exceeding 32 MiB buffer | Excess batches drop with `hiroute_usage_dropped_total` and rate-limited alerts; foreground traffic stays nonblocking until snapshot lease expires (~5 minutes). |
+| Same `event_id` arrives with a conflicting payload digest | PostgreSQL / Management rejects the conflicting payload instead of silently overwriting or accepting it. |
+| Corrupt payload / invalid `batch_id` or `envelope_sha256` | Management rejects with `INVALID_ARGUMENT` and emits critical alert/metric; Gateway logs critically and discards the malformed batch so healthy batches keep flowing. |
+| Gateway `SIGKILL` / OOM crash | Accepted bounded loss window for unacknowledged in-memory records; PG remains authoritative for all committed records. |
+| HPA scale-down / rolling update (`SIGTERM`) | Gateway drains in-flight streams, flushes memory batches to Management gRPC within grace period, and exits with zero orphaned volumes. |
+
 ## Optional Tier 2 observation
 
 The enterprise launcher accepts a `Tier2ReportPort` and an explicit Content
