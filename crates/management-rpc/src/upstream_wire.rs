@@ -1,4 +1,4 @@
-//! Fresh workload authentication for optional upstream diagnostic bodies.
+//! TokenReview-authorized workload authentication for optional upstream diagnostic bodies.
 use crate::{AuthBoundary, WorkloadIdentity};
 use hiroute_control_protocol::tier2::v1::{
     UploadWireCaptureReceipt, UploadWireCaptureRequest,

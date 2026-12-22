@@ -87,7 +87,7 @@ impl UsageReceiver {
         }
     }
 
-    /// Construct a stateless receiver that admits freshly authenticated workload
+    /// Construct a stateless receiver that admits TokenReview-authorized workload
     /// identities directly against the durable loss-tolerant Tier 1 writer.
     pub fn new_direct(pool: PgPool, workspace: String, control_epoch: String) -> Self {
         let scope = Arc::new((workspace, control_epoch));

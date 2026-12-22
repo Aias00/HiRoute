@@ -140,8 +140,8 @@ impl Tier2Receiver {
         self.limits.capacity - self.limits.permits.available_permits()
     }
 
-    /// `caller` must be the fresh result of T09 TokenReview for this invocation.
-    /// The adapter has producer assignments, not an authentication-result cache.
+    /// `caller` must be the T09-authenticated workload identity for this invocation.
+    /// AuthBoundary owns the bounded positive-decision cache and Pod binding.
     pub async fn receive(
         &self,
         caller: WorkloadIdentity,

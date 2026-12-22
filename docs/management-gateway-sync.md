@@ -370,7 +370,7 @@ usage watermark. Gateway loss retries do not reclaim ordinary WAL segments.
 GatewayControl still exposes exactly `SyncConfig` and `ReportUsageBatch`.
 Optional content/lifecycle delivery uses the independent internal
 `hiroute.tier2.v1.GatewayTier2` service on that same TLS port. Its projected token,
-Service DNS/CA rotation, fresh Pod-bound TokenReview, inbound deadline and process
+Service DNS/CA rotation, bounded-freshness Pod-bound TokenReview, inbound deadline and process
 shutdown are shared with the existing listener. No second plaintext port or
 administrator/employee permission flow is introduced.
 
