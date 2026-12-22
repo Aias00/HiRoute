@@ -223,9 +223,7 @@ impl Tier2Receiver {
                                 .ensure_direct_holder_grant(&instance, channel)
                                 .await
                                 .map_err(|_| {
-                                    Status::unavailable(
-                                        "Tier2 direct holder admission unconfirmed",
-                                    )
+                                    Status::unavailable("Tier2 direct holder admission unconfirmed")
                                 })?;
                             by_channel.insert(channel, created.clone());
                             created
