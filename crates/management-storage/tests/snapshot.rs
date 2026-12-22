@@ -627,3 +627,6 @@ mod tier2_permissions;
 
 #[path = "snapshot/upstream_policy.rs"]
 mod upstream_policy;
+
+#[path = "snapshot/sync_locks.rs"]
+mod sync_locks;

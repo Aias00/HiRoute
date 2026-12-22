@@ -55,9 +55,6 @@ impl PgPool {
             .await?;
         let query_enabled =
             crate::observation_query::ingest::enabled(&tx, &self.config.schema).await?;
-        if query_enabled {
-            crate::observation_query::ingest::lock(&tx, workspace, control_epoch).await?;
-        }
 
         let mut affected = BTreeSet::new();
         let mut native_ready = Vec::new();
@@ -126,6 +123,10 @@ impl PgPool {
         }
 
         if query_enabled {
+            // Event and per-stream writes above can run concurrently across replicas.
+            // Serialize only the final projection/revision refresh so readers never
+            // observe a revision before all rows in this transaction are committed.
+            crate::observation_query::ingest::lock(&tx, workspace, control_epoch).await?;
             crate::observation_query::ingest::refresh(&tx, workspace, control_epoch, &affected)
                 .await?;
             for (stream_id, record) in native_ready {

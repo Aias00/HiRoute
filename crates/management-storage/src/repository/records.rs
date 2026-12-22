@@ -95,6 +95,25 @@ pub(super) async fn lock_workspace(
     unsigned(field(&row, 0)?)
 }
 
+/// Shared reader fence. SyncConfig may update its own instance session while
+/// configuration publishers and epoch transitions retain exclusive workspace locks.
+/// An initialized workspace already has its head, so readers must not insert it.
+pub(super) async fn share_workspace(
+    db: &deadpool_postgres::Transaction<'_>,
+    schema: &str,
+    workspace: &str,
+) -> PortResult<u64> {
+    let row = db
+        .query_opt(
+            &format!(r#"SELECT revision FROM "{schema}".workspace_revision_heads WHERE workspace_id=$1 FOR SHARE"#),
+            &[&workspace],
+        )
+        .await
+        .map_err(database)?
+        .ok_or_else(|| unavailable("snapshot.workspace.uninitialized"))?;
+    unsigned(field(&row, 0)?)
+}
+
 pub(super) async fn writer(
     db: &deadpool_postgres::Transaction<'_>,
     schema: &str,

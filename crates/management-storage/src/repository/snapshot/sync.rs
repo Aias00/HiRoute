@@ -166,7 +166,9 @@ impl PgGatewaySnapshots {
         let repository = self.repository.clone();
         self.repository.run(move|pool|async move{
             let mut client=pool.get().await.map_err(|_|unavailable("snapshot.pg.acquire"))?;let tx=client.build_transaction().isolation_level(tokio_postgres::IsolationLevel::ReadCommitted).start().await.map_err(database)?;
-            super::super::records::lock_workspace(&tx,&schema,workspace.as_str()).await?;
+            super::super::records::share_workspace(&tx,&schema,workspace.as_str()).await?;
+            // Distinct Pods share the configuration read fence. The following
+            // Pod-name advisory lock serializes its session, including first insert.
             // Retire replaced processes and reject delayed confirmations under the same
             // workspace transaction as the offer, confirmation and deletion progress.
             let last_contact_at_ms=repository.fence_sync_instance(&tx,&instance,request.confirmed_version.as_ref()).await?;

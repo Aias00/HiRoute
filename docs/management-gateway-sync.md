@@ -32,6 +32,27 @@ a deployer command.
 [全新部署验收参考](enterprise-deployment-acceptance.md)将空库、正常作者入口、员工授权、
 可信WAL登记和双Gateway账务串联；测试写库不作为生产部署入口。
 
+Management caches only successful, fully validated TokenReview identities. Each
+entry is keyed by a length-framed SHA-256 digest of the opaque token, audience,
+allowed namespace/ServiceAccount and declared Pod namespace, account, name and
+UID. Process epochs remain inputs to the PG and WAL admission fences. A cache
+hit still requires the RPC deadline to be live. Failures are never cached.
+The fixed lifetime starts when the review begins and never slides on use;
+unverified JWT claims, including `exp`, do not participate.
+
+With defaults, a previously verified token or bound Pod revoked in Kubernetes
+may remain usable for at most five seconds from its last review's start. Set
+`token_review_cache.positive_ttl_ms=0` when deployment policy requires a fresh
+API review for every call. Cached entries have a bounded count and identity byte
+size. Fresh reviews retain the existing concurrency and deadline bounds.
+
+The management caller's own projected bearer is cached in zeroizing memory for
+at most one second by default. The next expired read reopens the projected path,
+so atomic token-file replacement is observed. Failed reads discard the old
+value; HTTP 401/403 clears it before the next review. These are local caches and
+are empty after Management restarts. They provide no configuration lease renewal
+when PostgreSQL is unavailable.
+
 ## Deployment inputs
 
 First use the migration identity to run the additive bootstrap:
@@ -62,6 +83,9 @@ JSON object requires every field below; all filesystem paths must be absolute:
 | `kube_ca_file`, `kube_bearer_token_file` | Mounted cluster CA and management SA token |
 | `gateway_namespace`, `gateway_service_account` | One allowed Gateway workload scope |
 | `token_review_timeout_ms`, `token_review_concurrency` | Positive review deadline/capacity |
+| `token_review_cache.positive_ttl_ms` | API-verified positive identity lifetime, 0–10000 ms, default 5000; zero disables decision reuse |
+| `token_review_cache.capacity` | Positive identity entries, 1–65536, default 1024 |
+| `token_review_cache.bearer_refresh_ms` | Management projected-token read interval, 0–5000 ms, default 1000; zero reopens for every review |
 | `policy.manifest_ttl_ms` | Positive complete-snapshot TTL |
 | `policy.credential_ttl_ms`, `policy.hmac_ttl_ms` | Positive material lease durations |
 | `policy.refresh_ahead_ms` | Less than both material durations |
@@ -246,8 +270,12 @@ serve, and previously sent attempts can settle against their original period.
 
 Each publication CAS binds all components to one bundle revision. SyncConfig reads
 fresh committed PG authority even for Unchanged. PG failure cannot renew TTL.
-The same `sync_reply` READ COMMITTED transaction takes the workspace row lock,
-fences replaced identities and delayed confirmations, and commits the accepted
+The same `sync_reply` READ COMMITTED transaction takes a shared workspace row
+lock (`FOR SHARE`). Distinct Gateway Pods can synchronize concurrently while
+publication, configuration and epoch writers keep their exclusive `FOR UPDATE`
+workspace fence. A Pod-name transaction advisory lock serializes contact,
+confirmation and process replacement, including the first session insert.
+The transaction fences replaced identities and delayed confirmations, and commits the accepted
 confirmation, deletion progress and PG-selected `last_contact_at_ms` together. A
 subsequent sync validation failure rolls back retirement and contact as well.
 Manifest/material lease calculations retain their existing service clock. Retired
