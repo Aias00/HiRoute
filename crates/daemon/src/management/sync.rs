@@ -16,8 +16,8 @@ use std::{
 };
 pub use usage::live::WalAuthorityReloadDeployment;
 
-/// Every policy value is supplied by deployment calibration; no implicit listener,
-/// or ambient root key is enabled. Authentication cache bounds are local to the listener.
+/// Production composition requires an explicit listener and protected input paths.
+/// Authentication cache bounds are local to this listener.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatewaySyncDeployment {
@@ -141,6 +141,10 @@ impl super::ManagementHandle {
             return Err("management RPC already attached or stopped".into());
         }
         validate_usage_mode(&config)?;
+        config
+            .token_review_cache
+            .validate()
+            .map_err(|_| "management TokenReview cache configuration invalid")?;
         for path in [
             &config.protection_key_file,
             &config.tls_directory,
