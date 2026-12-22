@@ -1,4 +1,4 @@
-//! A bounded internal scrape listener, independent of model admission and WAL ownership.
+//! A bounded internal scrape listener, independent of model admission.
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{
@@ -15,19 +15,19 @@ const RESPONSE_LIMIT: usize = 64 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
-pub(crate) struct WalMetricsListener {
+pub(crate) struct MetricsListener {
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     #[cfg(test)]
     address: SocketAddr,
 }
 
-impl WalMetricsListener {
+impl MetricsListener {
     pub(crate) fn start(address: SocketAddr, metrics: Arc<WalMetrics>) -> io::Result<Self> {
         Self::start_renderer(address, move || metrics.render_prometheus())
     }
 
-    fn start_renderer(
+    pub(crate) fn start_renderer(
         address: SocketAddr,
         render: impl Fn() -> String + Send + 'static,
     ) -> io::Result<Self> {
@@ -38,7 +38,7 @@ impl WalMetricsListener {
         let stop = Arc::new(AtomicBool::new(false));
         let running = Arc::clone(&stop);
         let worker = thread::Builder::new()
-            .name("wal-metrics-http".into())
+            .name("gateway-metrics-http".into())
             .spawn(move || {
                 while !running.load(Ordering::Relaxed) {
                     match listener.accept() {
@@ -62,7 +62,7 @@ impl WalMetricsListener {
     }
 }
 
-impl Drop for WalMetricsListener {
+impl Drop for MetricsListener {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(worker) = self.worker.take() {
@@ -160,12 +160,11 @@ mod tests {
     fn private_listener_serves_only_metrics_and_closes_each_connection() {
         let renders = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&renders);
-        let listener =
-            WalMetricsListener::start_renderer("127.0.0.1:0".parse().unwrap(), move || {
-                count.fetch_add(1, Ordering::Relaxed);
-                "hiroute_wal_pending_records 2\n".into()
-            })
-            .unwrap();
+        let listener = MetricsListener::start_renderer("127.0.0.1:0".parse().unwrap(), move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            "hiroute_wal_pending_records 2\n".into()
+        })
+        .unwrap();
         let result = scrape(
             listener.address,
             b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n",
@@ -182,14 +181,13 @@ mod tests {
             scrape(listener.address, b"POST /metrics HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 405")
         );
         assert_eq!(renders.load(Ordering::Relaxed), 1);
-        assert!(WalMetricsListener::start_renderer(listener.address, String::new).is_err());
+        assert!(MetricsListener::start_renderer(listener.address, String::new).is_err());
     }
 
     #[test]
     fn partial_request_expires_and_shutdown_releases_the_bound_address() {
         let listener =
-            WalMetricsListener::start_renderer("127.0.0.1:0".parse().unwrap(), String::new)
-                .unwrap();
+            MetricsListener::start_renderer("127.0.0.1:0".parse().unwrap(), String::new).unwrap();
         let address = listener.address;
         let mut held = TcpStream::connect(address).unwrap();
         held.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -208,7 +206,7 @@ mod tests {
 
     #[test]
     fn oversized_input_and_output_do_not_publish_metrics() {
-        let listener = WalMetricsListener::start_renderer("127.0.0.1:0".parse().unwrap(), || {
+        let listener = MetricsListener::start_renderer("127.0.0.1:0".parse().unwrap(), || {
             "x".repeat(RESPONSE_LIMIT + 1)
         })
         .unwrap();

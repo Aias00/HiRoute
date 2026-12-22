@@ -12,12 +12,11 @@ use pingora_core::{server::ShutdownWatch, services::background::BackgroundServic
 use tokio::sync::Mutex;
 
 use super::{
-    GatewayLauncherError, ProductionGatewayRuntime, UsageService, bundle::BundleInstaller,
-    channel::ManagementChannel, sync::SyncConfigClient,
+    GatewayLauncherError, ProductionGatewayRuntime, UsageDelivery, UsageService,
+    bundle::BundleInstaller, channel::ManagementChannel, sync::SyncConfigClient,
 };
 use crate::server::core_runtime::observation::GatewayObservation;
 use crate::server::core_runtime::observation::upstream_capture::UpstreamCaptureWorker;
-use crate::server::core_runtime::observation::wal::Tier1Wal;
 
 pub struct RemoteSyncOptions {
     pub channel: ManagementChannel,
@@ -42,7 +41,7 @@ pub(in crate::server) struct SyncService {
 
 pub(super) fn management_services(
     options: RemoteSyncOptions,
-    wal: Arc<Tier1Wal>,
+    delivery: UsageDelivery,
     installer: Arc<BundleInstaller>,
     runtime: &mut ProductionGatewayRuntime,
     upstream_capture: Option<UpstreamCaptureWorker>,
@@ -61,7 +60,7 @@ pub(super) fn management_services(
         runtime.local_mirror_invalidator(),
     )
     .map_err(|error| GatewayLauncherError::Listener(error.to_string()))?;
-    let usage = client.usage_service(wal);
+    let usage = client.usage_service(delivery);
     let registration = wal_registration::Publication::from_environment(&usage, observation)
         .map_err(|error| GatewayLauncherError::Listener(error.to_owned()))?;
     Ok((

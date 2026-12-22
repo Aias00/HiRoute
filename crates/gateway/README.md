@@ -747,6 +747,7 @@ listener and prints `gateway configuration source: files`, `fixture` or
 | `--fixture PATH`, optionally with `--lkg PATH` | Fixture. The existing Oracle fixture selects its own inputs and ignores the LKG argument. `--publication`, `--credentials` and `--planner` conflict with `--fixture`. |
 | Complete `--redis-url` / ACL / password-file / CA / prefix group with `--control-plane` | Attach the bounded asynchronous Redis transport. Local remains the default. See the [transport contract](../../docs/gateway-redis.md). |
 | `--wal-directory ABSOLUTE_PATH` with `--control-plane` | Persist only Tier 1 execution/timeline records in a private exclusive directory. This does not cache configuration; file/fixture modes reject this argument. |
+| Authenticated control plane without `--wal-directory` | Report Tier 1 batches directly from a bounded in-memory buffer. Management must be configured for direct ingestion. |
 | `--control-plane https://HOST[:PORT]` | Control plane. Use the remote assembly boundary. The implicit default LKG does not select or load a file source. |
 | `--control-plane` combined with `--fixture`, `--publication`, `--credentials`, `--planner` or explicit `--lkg` | Reject the conflicting arguments before assembly or listener startup. An explicit `--lkg hiroute-gateway-lkg.json` also conflicts. |
 
@@ -768,7 +769,8 @@ hirouted --role gateway --listen 127.0.0.1:18317 \
   --pod-name "$POD_NAME" --pod-uid "$POD_UID"
 ```
 
-Mount the exclusive retained WAL at the canonical path passed to `--wal-directory`.
+For WAL delivery, mount the exclusive retained WAL at the canonical path passed to
+`--wal-directory`. For direct delivery, omit this argument and the WAL mount.
 Mount the projected **directory** at `/var/run/hiroute/control` (omit `subPath`).
 Project the public CA bundle as `ca.pem` and a short-lived ServiceAccount token with
 audience `hiroute-control-v1` as `token`. Populate the four identity arguments
@@ -878,12 +880,14 @@ Gateway 包与产品 daemon 都生成名为 `hirouted` 的二进制，部署时�
 | `--fixture PATH`，可带 `--lkg PATH` | Fixture 源，沿用 Oracle fixture 输入并忽略 LKG 参数。`--publication`、`--credentials`、`--planner` 与 `--fixture` 冲突。 |
 | 完整 `--redis-url` / ACL 用户 / 密码文件 / CA / 前缀参数组与 `--control-plane` | 装配有界异步 Redis 连接，默认仍使用 Local。详见[连接约定](../../docs/gateway-redis.md)。 |
 | `--wal-directory ABSOLUTE_PATH` 与 `--control-plane` | 在私有独占目录持久化 Tier 1 执行和时间线事实，不缓存配置；文件和 fixture 模式拒绝该参数。 |
+| 启用认证控制面并省略 `--wal-directory` | 从有界内存缓冲区直接上报 Tier 1 批次，管理服务须启用直报接收。 |
 | `--control-plane https://HOST[:PORT]` | 控制面源，走远程装配边界。隐式默认 LKG 不参与来源选择或文件加载。 |
 | `--control-plane` 与 `--fixture`、`--publication`、`--credentials`、`--planner` 或显式 `--lkg` 组合 | 在装配和监听前报参数冲突。显式传入 `--lkg hiroute-gateway-lkg.json` 同样冲突。 |
 
 `--control-plane` 接受 HTTPS gRPC origin，允许末尾根路径 `/` 和显式端口，
 包括 `443`。用户信息、非根路径、query 和 fragment 在监听前被拒绝。
-上例中的 `--wal-directory` 是独占持久卷的规范绝对路径。管理 Service 的 DNS 名须包含在证书 SAN 内。将公开 CA 信任束（`ca.pem`）
+WAL 模式使用 `--wal-directory` 指定独占持久卷的规范绝对路径。直报模式省略该参数和 WAL 挂载。
+管理 Service 的 DNS 名须包含在证书 SAN 内。将公开 CA 信任束（`ca.pem`）
 和 audience 为 `hiroute-control-v1` 的短期 ServiceAccount Token（`token`）投射到
 `/var/run/hiroute/control`，挂载整个目录，省略 `subPath`。通过 Downward API
 从 `metadata.namespace`、`spec.serviceAccountName`、`metadata.name` 和 `metadata.uid`
@@ -1202,6 +1206,23 @@ workspace/control/key epochs and original expiry. See [shared identity](../../do
 for the T24 boundary and later Redis Store obligations. Local/file mode keeps
 its existing identity defaults.
 
+### Enterprise direct usage delivery
+
+Without `--wal-directory`, authenticated Gateways send Tier 1 execution facts,
+run relations, and native continuation evidence to Management over the same gRPC
+channel as SyncConfig. Set `--usage-buffer-max-bytes` (default 33,554,432) and
+`--usage-buffer-max-batches` (default 4,096) to tune the volatile backlog.
+An extended outage can evict queued batches. Process termination can lose
+unacknowledged batches. The optional Tier 2 Content directory still requires
+its own private mount disjoint from Replay.
+
+Add `--usage-metrics-listen 127.0.0.1:9090` for a dedicated private `GET /metrics`
+endpoint with queue size, oldest batch age, retries, rejections, drops, and the
+last ACK time. Restrict access before binding a Pod address. On SIGTERM or
+Ctrl-C the Gateway finishes admitted requests, then gives direct reports five
+seconds to drain. Stderr records `direct_usage=flushed` or
+`direct_usage=dropped:<record count>`.
+
 ### Enterprise Tier 1 WAL
 
 The explicit `--wal-directory /absolute/private/wal` option connects only the
@@ -1260,6 +1281,19 @@ An idle Gateway can have an old ACK without any pending work.
 作用域。缺少可靠标识时，观测可按同一授权和路由下首条完整用户文本的 HMAC 推断会话；共享执行状态仍按请求隔离，每次调用独立记录和计费。当前写与前代只读地址保留 workspace/control/key
 代次及原始期限。[共享身份说明](../../docs/gateway-shared-identity.md)区分 T24 身份边界
 与后续 Redis Store 接续验收；文件/Local 模式的既有身份默认行为不变。
+
+### 企业 Tier 1 用量直报
+
+认证控制面省略 `--wal-directory` 时，通过 SyncConfig 共用的 gRPC 通道发送
+执行事实、运行关系和原生续接证据。可用 `--usage-buffer-max-bytes`（默认
+33,554,432 字节）与 `--usage-buffer-max-batches`（默认 4,096 批）调节内存上限。
+持续故障可能导致排队批次被逐出，进程终止可能丢失尚未确认的批次。可选的 Tier 2
+Content 仍须使用与 Replay 隔离的私有挂载。
+
+`--usage-metrics-listen 127.0.0.1:9090` 提供独立的私有 `GET /metrics` 端点，
+包含积压大小、最早批次年龄、重试、拒绝、丢弃及最后确认时间。绑定 Pod 地址前须限制访问。
+收到 SIGTERM 或 Ctrl-C 时，先等待已接收请求结束，再为直报留出五秒排空窗口。
+stderr 记录 `direct_usage=flushed` 或 `direct_usage=dropped:<记录数>`。
 
 ### 企业 Tier 1 WAL
 

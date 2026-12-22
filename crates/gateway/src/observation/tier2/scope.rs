@@ -177,6 +177,40 @@ fn identities(streams: &StreamPair) -> Vec<ObservationFeedbackIdentityV1> {
 }
 
 impl GatewayObservation {
+    pub(crate) fn with_direct_usage_and_tier2(
+        buffer: Arc<super::direct_usage::DirectUsageBuffer>,
+        sink: Arc<dyn super::ObservationRecordSink>,
+        spill: super::tier2::spill::Tier2ContentSpill,
+    ) -> Self {
+        Self::with_enterprise_tier2(512 * 1024, 128 * 1024 * 1024, buffer.sinks(), sink, spill)
+    }
+
+    pub(super) fn with_enterprise_tier2(
+        queue_bytes: usize,
+        content_queue_bytes: usize,
+        mut sinks: super::GatewayObservationSinks,
+        sink: Arc<dyn super::ObservationRecordSink>,
+        spill: super::tier2::spill::Tier2ContentSpill,
+    ) -> Self {
+        sinks.lifecycle = sink.clone();
+        sinks.conversation_content = sink.clone();
+        let mut observation = Self::build_with_capacities(
+            true,
+            super::ObservationQueueCapacities {
+                facts_and_projection: queue_bytes,
+                content: content_queue_bytes,
+                canonical_capture: 32 * 1024 * 1024,
+            },
+            sinks,
+            super::OtelContentPolicy::Disabled,
+            super::crypto::random_key(),
+            Some(spill.factory()),
+        );
+        observation.report_tier1_capture = true;
+        observation.prepare_content_worker();
+        observation.with_tier2_scopes(queue_bytes, content_queue_bytes, sink)
+    }
+
     pub(crate) fn lifecycle_queue_snapshot(&self) -> Option<LifecycleQueueSnapshot> {
         let scopes = self.tier2_scopes.as_ref()?;
         let state = scopes

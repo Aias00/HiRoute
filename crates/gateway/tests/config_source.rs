@@ -90,6 +90,66 @@ fn remote_cold_start_without_lkg_creates_no_files() {
     assert_eq!(root.entries(), 0, "remote startup created a local LKG");
 }
 
+const AUTHENTICATED_REMOTE: &[&str] = &[
+    "--control-plane",
+    "https://localhost:1",
+    "--control-plane-ca-file",
+    "ca.pem",
+    "--control-plane-token-file",
+    "token",
+    "--pod-name",
+    "gateway-0",
+    "--pod-uid",
+    "gateway-uid",
+    "--pod-namespace",
+    "ns",
+    "--service-account",
+    "gateway",
+];
+
+#[test]
+fn authenticated_remote_starts_direct_usage_without_creating_local_state() {
+    let root = TestRoot::new();
+    let address = available_address();
+    let metrics = available_address();
+    let mut args = AUTHENTICATED_REMOTE.to_vec();
+    let metrics_addr = metrics.to_string();
+    args.extend(["--usage-metrics-listen", &metrics_addr]);
+    let mut process = Process::spawn(&root, address, &args);
+    assert!(
+        process
+            .wait_response(address, "/_hiroute/ready", "")
+            .starts_with("HTTP/1.1 503")
+    );
+    let response = process.wait_response(metrics, "/metrics", "");
+    assert!(response.starts_with("HTTP/1.1 200"));
+    assert!(response.contains("hiroute_usage_queue_batches 0\n"));
+    assert_eq!(root.entries(), 0);
+}
+
+#[test]
+fn tier2_starts_with_direct_usage_and_keeps_its_own_content_root() {
+    let root = TestRoot::new();
+    let address = available_address();
+    let content = root.path().canonicalize().unwrap().join("content");
+    let mut args = AUTHENTICATED_REMOTE.to_vec();
+    args.extend([
+        "--tier2-content-directory",
+        content.to_str().unwrap(),
+        "--tier2-timeout-ms",
+        "1000",
+        "--tier2-managed-content",
+    ]);
+    let mut process = Process::spawn(&root, address, &args);
+    assert!(
+        process
+            .wait_response(address, "/_hiroute/ready", "")
+            .starts_with("HTTP/1.1 503")
+    );
+    assert!(content.is_dir());
+    assert_eq!(root.entries(), 1);
+}
+
 #[test]
 fn wal_directory_requires_the_explicit_enterprise_source() {
     let root = TestRoot::new();

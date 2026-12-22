@@ -54,14 +54,24 @@ impl Tier2ContentSpill {
         tier1_root: &Path,
         replay_root: &Path,
     ) -> Result<Self, ContentSpillError> {
+        Self::open_with_roots(root, Some(tier1_root), replay_root)
+    }
+
+    pub(crate) fn open_with_roots(
+        root: &Path,
+        tier1_root: Option<&Path>,
+        replay_root: &Path,
+    ) -> Result<Self, ContentSpillError> {
         let root = canonical_target(root)?;
-        let tier1_root = resolved_target(tier1_root)?;
         let replay_root = resolved_target(replay_root)?;
-        if overlaps(&root, &tier1_root)?
-            || overlaps(&root, &replay_root)?
-            || overlaps(&tier1_root, &replay_root)?
-        {
+        if overlaps(&root, &replay_root)? {
             return Err(ContentSpillError::InvalidRoot);
+        }
+        if let Some(tier1_root) = tier1_root {
+            let tier1_root = resolved_target(tier1_root)?;
+            if overlaps(&root, &tier1_root)? || overlaps(&tier1_root, &replay_root)? {
+                return Err(ContentSpillError::InvalidRoot);
+            }
         }
         // The root-level lock covers startup orphan disposal and every clone of
         // the factory, including ranges surviving their original request.

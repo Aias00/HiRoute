@@ -303,7 +303,7 @@ impl Tier1Wal {
         sinks.run_relation = self.clone();
         sinks.native_continuation = self.clone();
         let mut observation = GatewayObservation::with_sinks(queue_bytes, sinks);
-        observation.tier1_wal = true;
+        observation.report_tier1_capture = true;
         self.register_observation(&observation)?;
         Ok(observation)
     }
@@ -326,24 +326,15 @@ impl Tier1Wal {
         sinks.execution_fact = self.clone();
         sinks.run_relation = self.clone();
         sinks.native_continuation = self.clone();
-        sinks.lifecycle = sink.clone();
-        sinks.conversation_content = sink.clone();
-        let mut observation = GatewayObservation::build_with_capacities(
-            true,
-            super::ObservationQueueCapacities {
-                facts_and_projection: queue_bytes,
-                content: content_queue_bytes,
-                canonical_capture: 32 * 1024 * 1024,
-            },
+        let observation = GatewayObservation::with_enterprise_tier2(
+            queue_bytes,
+            content_queue_bytes,
             sinks,
-            super::OtelContentPolicy::Disabled,
-            super::crypto::random_key(),
-            Some(spill.factory()),
+            sink,
+            spill,
         );
-        observation.tier1_wal = true;
         self.register_observation(&observation)?;
-        observation.prepare_content_worker();
-        Ok(observation.with_tier2_scopes(queue_bytes, content_queue_bytes, sink))
+        Ok(observation)
     }
 
     fn register_observation(&self, observation: &GatewayObservation) -> Result<(), WalError> {

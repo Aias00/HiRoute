@@ -6,8 +6,8 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
-use super::core_runtime::observation::{GatewayObservation, wal::reporter::ReporterDrain};
-use super::remote::Tier2Drain;
+use super::core_runtime::observation::GatewayObservation;
+use super::remote::{Tier2Drain, UsageDrain};
 use super::{GatewayLauncher, GatewayLauncherError, GatewayMode};
 
 // Leave time for both flush windows and listener shutdown in the 120s pod budget.
@@ -91,7 +91,7 @@ impl Drop for Request<'_> {
 pub(super) struct GatewayDrain {
     pub(super) admission: Arc<Admission>,
     observation: Arc<GatewayObservation>,
-    wal: Option<Arc<ReporterDrain>>,
+    usage: Option<UsageDrain>,
     tier2: Option<Tier2Drain>,
     flush_failed: AtomicBool,
 }
@@ -104,10 +104,10 @@ impl GatewayDrain {
         Arc::new(Self {
             admission: Arc::default(),
             observation: runtime.observation().clone(),
-            wal: launcher
+            usage: launcher
                 .control_sync
                 .as_ref()
-                .map(|(_, usage)| usage.drain.clone()),
+                .map(|(_, usage)| usage.drain_handle()),
             tier2: launcher
                 .tier2
                 .as_ref()
@@ -139,12 +139,11 @@ impl GatewayDrain {
                 eprintln!("gateway drain: drain_execution_facts=incomplete ({failure:?})");
             }
         }
-        let (wal, tier2) = tokio::join!(
+        let (usage, tier2) = tokio::join!(
             async {
-                match &self.wal {
-                    Some(sender) if sender.drain(REPORT_WINDOW).await => "empty",
-                    Some(_) => "retained",
-                    None => "reporter_disabled",
+                match &self.usage {
+                    Some(sender) => sender.finish(REPORT_WINDOW).await,
+                    None => "wal=reporter_disabled".into(),
                 }
             },
             async {
@@ -155,7 +154,7 @@ impl GatewayDrain {
                 }
             },
         );
-        eprintln!("gateway drain: wal={wal} tier2={tier2}");
+        eprintln!("gateway drain: {usage} tier2={tier2}");
     }
 
     pub(super) fn result(&self) -> Result<(), GatewayLauncherError> {
@@ -219,7 +218,7 @@ mod tests {
     use super::*;
     use crate::server::core_runtime::observation::{
         GatewayObservationSinks, ObservationAck, ObservationNack, ObservationRecord,
-        ObservationRecordSink, accounted_acknowledgement,
+        ObservationRecordSink, accounted_acknowledgement, wal::reporter::ReporterDrain,
     };
     use crate::server::request_plan::IngressProtocol;
     use std::sync::{Mutex as StdMutex, mpsc};
@@ -307,7 +306,10 @@ mod tests {
         let drain = GatewayDrain {
             admission: Arc::default(),
             observation,
-            wal: Some(wal.clone()),
+            usage: Some(UsageDrain {
+                reporter: wal.clone(),
+                direct: None,
+            }),
             tier2: None,
             flush_failed: AtomicBool::new(false),
         };

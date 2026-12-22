@@ -10,7 +10,9 @@ use hiroute_control_protocol::v1::{BundleVersion, InstanceIdentity};
 use pingora_core::{server::ShutdownWatch, services::background::BackgroundService};
 use tokio::sync::{Mutex, Notify, watch};
 
-use super::{GatewayLaunchIdentity, GatewayLauncher, GatewayLauncherError, RemoteSyncOptions};
+use super::{
+    GatewayLaunchIdentity, GatewayLauncher, GatewayLauncherError, RemoteSyncOptions, UsageDelivery,
+};
 use crate::server::core_runtime::observation::{
     ContentResourceSnapshot, GatewayObservation,
     tier2::{
@@ -64,6 +66,29 @@ impl GatewayLauncher {
             crate::server::test_control::E2eControlOptions,
         >,
     ) -> Result<(Self, Tier2SenderMonitor), GatewayLauncherError> {
+        Self::compose_remote_with_tier2(
+            listen,
+            launch_identity,
+            sync,
+            UsageDelivery::Wal(wal),
+            redis,
+            options,
+            #[cfg(feature = "e2e-test-control")]
+            test_control,
+        )
+    }
+
+    pub(super) fn compose_remote_with_tier2(
+        listen: std::net::SocketAddr,
+        launch_identity: GatewayLaunchIdentity,
+        sync: RemoteSyncOptions,
+        delivery: UsageDelivery,
+        redis: Option<Arc<crate::shared_redis::SharedRedis>>,
+        options: Tier2SenderOptions,
+        #[cfg(feature = "e2e-test-control")] test_control: Option<
+            crate::server::test_control::E2eControlOptions,
+        >,
+    ) -> Result<(Self, Tier2SenderMonitor), GatewayLauncherError> {
         if options.capture_content && options.managed_capture {
             return Err(GatewayLauncherError::Listener(
                 "legacy and managed Tier 2 content capture are mutually exclusive".into(),
@@ -80,16 +105,25 @@ impl GatewayLauncher {
         }
         let replay = crate::replay::ReplayConfig::from_environment()
             .map_err(|error| GatewayLauncherError::Listener(error.to_string()))?;
+        let wal_root = match &delivery {
+            UsageDelivery::Wal(wal) => Some(wal.root()),
+            UsageDelivery::Direct(_) => None,
+        };
         let spill =
-            Tier2ContentSpill::open_isolated(&options.content_directory, wal.root(), &replay.root)
+            Tier2ContentSpill::open_with_roots(&options.content_directory, wal_root, &replay.root)
                 .map_err(|error| GatewayLauncherError::Listener(error.to_string()))?;
         let recovery = spill.recovery();
         let provision_content = options.capture_content || options.managed_capture;
         let (sink, lanes) = lanes(provision_content);
         let retired = sink.retired.clone();
-        let mut observation = wal
-            .observation_with_tier2(512 * 1024, 128 * 1024 * 1024, sink, spill)
-            .map_err(|error| GatewayLauncherError::Listener(error.to_string()))?;
+        let mut observation = match &delivery {
+            UsageDelivery::Wal(wal) => wal
+                .observation_with_tier2(512 * 1024, 128 * 1024 * 1024, sink, spill)
+                .map_err(|error| GatewayLauncherError::Listener(error.to_string()))?,
+            UsageDelivery::Direct(buffer) => {
+                GatewayObservation::with_direct_usage_and_tier2(buffer.clone(), sink, spill)
+            }
+        };
         if options.managed_capture {
             observation.require_managed_content_policy();
         }
@@ -106,7 +140,7 @@ impl GatewayLauncher {
         let mut launcher = Self::compose_remote(
             listen,
             launch_identity,
-            Some((sync, wal)),
+            Some((sync, delivery)),
             Some(observation),
             redis,
             Some((options.capture_content, scope)),

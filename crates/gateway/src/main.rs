@@ -3,7 +3,9 @@
 mod wal_metrics_http;
 
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
@@ -16,9 +18,13 @@ use hiroute_diagnostics::{
 };
 use hiroute_domain::WorkspaceId;
 use hiroute_gateway::replay::ReplayConfig;
-use hiroute_gateway::server::core_runtime::observation::wal::Tier1Wal;
+use hiroute_gateway::server::core_runtime::observation::{
+    direct_usage::{DEFAULT_MAX_BATCHES, DEFAULT_MAX_BYTES, DirectUsageBuffer},
+    wal::Tier1Wal,
+};
 use hiroute_gateway::server::remote::{
-    ControlPlaneOrigin, RemoteSyncOptions, Tier2SenderOptions, channel::ManagementChannel,
+    ControlPlaneOrigin, RemoteSyncOptions, Tier2SenderOptions, UsageDelivery,
+    channel::ManagementChannel,
 };
 #[cfg(feature = "e2e-test-control")]
 use hiroute_gateway::server::test_control::E2eControlOptions;
@@ -43,7 +49,7 @@ struct Cli {
     #[arg(long, conflicts_with_all = ["fixture", "publication", "credentials", "planner", "lkg"])]
     control_plane: Option<ControlPlaneOrigin>,
     /// Public CA bundle in the mounted management trust directory.
-    #[arg(long, requires_all = ["control_plane", "wal_directory", "control_plane_token_file", "pod_name", "pod_uid", "pod_namespace", "service_account"])]
+    #[arg(long, requires_all = ["control_plane", "control_plane_token_file", "pod_name", "pod_uid", "pod_namespace", "service_account"])]
     control_plane_ca_file: Option<PathBuf>,
     /// Short-lived ServiceAccount token in the projected volume.
     #[arg(long, requires = "control_plane_ca_file")]
@@ -72,8 +78,29 @@ struct Cli {
     /// Optional private Prometheus listener for durable WAL delivery statistics.
     #[arg(long, requires_all = ["control_plane_ca_file", "wal_directory"])]
     wal_metrics_listen: Option<SocketAddr>,
+    /// Maximum in-memory direct usage buffer size in bytes.
+    #[arg(
+        long,
+        requires = "control_plane_ca_file",
+        conflicts_with = "wal_directory"
+    )]
+    usage_buffer_max_bytes: Option<NonZeroUsize>,
+    /// Maximum number of sealed batches retained by direct usage delivery.
+    #[arg(
+        long,
+        requires = "control_plane_ca_file",
+        conflicts_with = "wal_directory"
+    )]
+    usage_buffer_max_batches: Option<NonZeroUsize>,
+    /// Optional private Prometheus listener for direct usage delivery metrics.
+    #[arg(
+        long,
+        requires = "control_plane_ca_file",
+        conflicts_with = "wal_directory"
+    )]
+    usage_metrics_listen: Option<SocketAddr>,
     /// Enable optional telemetry with a separate exclusive Content emptyDir.
-    #[arg(long, requires_all = ["control_plane_ca_file", "wal_directory", "tier2_timeout_ms"])]
+    #[arg(long, requires_all = ["control_plane_ca_file", "tier2_timeout_ms"])]
     tier2_content_directory: Option<PathBuf>,
     /// Capture permitted conversation content; lifecycle alone remains enabled otherwise.
     #[arg(long, requires = "tier2_content_directory")]
@@ -240,13 +267,33 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         None => None,
     };
     let _wal_metrics = match (cli.wal_metrics_listen, wal.as_ref()) {
-        (Some(listen), Some(wal)) => Some(wal_metrics_http::WalMetricsListener::start(
+        (Some(listen), Some(wal)) => Some(wal_metrics_http::MetricsListener::start(
             listen,
             wal.metrics()?,
         )?),
         (Some(_), None) => return Err("WAL metrics require an exclusive WAL".into()),
         (None, _) => None,
     };
+    let direct = if sync.is_some() && wal.is_none() {
+        Some(Arc::new(DirectUsageBuffer::new(
+            cli.usage_buffer_max_bytes
+                .map_or(DEFAULT_MAX_BYTES, NonZeroUsize::get),
+            cli.usage_buffer_max_batches
+                .map_or(DEFAULT_MAX_BATCHES, NonZeroUsize::get),
+        )))
+    } else {
+        None
+    };
+    let _usage_metrics = cli
+        .usage_metrics_listen
+        .zip(direct.as_ref())
+        .map(|(listen, buffer)| {
+            let metrics = buffer.metrics();
+            wal_metrics_http::MetricsListener::start_renderer(listen, move || {
+                metrics.render_prometheus()
+            })
+        })
+        .transpose()?;
     let diagnostics = cli.diagnostics_root.as_ref().map(|root| {
         DiagnosticRuntime::start(RuntimeConfig {
             root: root.clone(),
@@ -263,43 +310,51 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let launcher = match (cli.control_plane, cli.fixture) {
         (Some(_), None) => {
             eprintln!("gateway configuration source: control-plane");
-            if let Some(content_directory) = cli.tier2_content_directory {
-                let sync =
-                    sync.ok_or("Tier 2 requires authenticated control-plane synchronization")?;
-                let options = Tier2SenderOptions {
-                    content_directory,
-                    capture_content: cli.tier2_capture_content,
-                    managed_capture: cli.tier2_managed_content,
-                    rpc_timeout: Duration::from_millis(
-                        cli.tier2_timeout_ms.ok_or("missing Tier 2 timeout")?,
-                    ),
-                    port: std::sync::Arc::new(sync.channel.clone()),
-                };
-                GatewayLauncher::standalone_control_plane_with_tier2(
+            #[cfg(feature = "e2e-test-control")]
+            let test_control = cli
+                .e2e_control_listen
+                .zip(cli.e2e_control_nonce_file)
+                .map(|(listen, nonce_file)| E2eControlOptions { listen, nonce_file });
+            match sync {
+                Some(sync) => {
+                    let tier2 =
+                        cli.tier2_content_directory
+                            .map(|content_directory| Tier2SenderOptions {
+                                content_directory,
+                                capture_content: cli.tier2_capture_content,
+                                managed_capture: cli.tier2_managed_content,
+                                rpc_timeout: Duration::from_millis(
+                                    cli.tier2_timeout_ms
+                                        .expect("required with Tier 2 directory"),
+                                ),
+                                port: Arc::new(sync.channel.clone()),
+                            });
+                    let delivery = match wal {
+                        Some(wal) => UsageDelivery::Wal(wal),
+                        None => {
+                            UsageDelivery::Direct(direct.expect("authenticated sync without WAL"))
+                        }
+                    };
+                    GatewayLauncher::standalone_authenticated_control_plane(
+                        cli.listen,
+                        launch_identity,
+                        sync,
+                        delivery,
+                        redis,
+                        tier2,
+                        #[cfg(feature = "e2e-test-control")]
+                        test_control,
+                    )?
+                }
+                None => GatewayLauncher::standalone_control_plane(
                     cli.listen,
                     launch_identity,
-                    sync,
-                    wal.ok_or("Tier 2 requires an exclusive Tier 1 WAL")?,
-                    redis,
-                    options,
-                    #[cfg(feature = "e2e-test-control")]
-                    cli.e2e_control_listen
-                        .zip(cli.e2e_control_nonce_file)
-                        .map(|(listen, nonce_file)| E2eControlOptions { listen, nonce_file }),
-                )?
-                .0
-            } else {
-                GatewayLauncher::standalone_control_plane(
-                    cli.listen,
-                    launch_identity,
-                    sync,
+                    None,
                     wal,
                     redis,
                     #[cfg(feature = "e2e-test-control")]
-                    cli.e2e_control_listen
-                        .zip(cli.e2e_control_nonce_file)
-                        .map(|(listen, nonce_file)| E2eControlOptions { listen, nonce_file }),
-                )?
+                    test_control,
+                )?,
             }
         }
         (_, Some(fixture)) => {
@@ -440,7 +495,7 @@ mod tests {
     }
 
     #[test]
-    fn active_sync_requires_complete_workload_identity_trust_and_wal() {
+    fn active_sync_requires_complete_workload_identity_and_trust() {
         let inputs = [
             ("--control-plane", "https://management.ns.svc"),
             ("--control-plane-ca-file", "trust/ca.pem"),
@@ -449,7 +504,6 @@ mod tests {
             ("--pod-uid", "uid"),
             ("--pod-namespace", "ns"),
             ("--service-account", "gateway"),
-            ("--wal-directory", "/gateway/wal"),
         ];
         let args = |omit: usize| {
             std::iter::once("hirouted").chain(
@@ -463,11 +517,29 @@ mod tests {
         for (index, (flag, _)) in inputs.iter().enumerate() {
             assert!(Cli::try_parse_from(args(index)).is_err(), "missing {flag}");
         }
-        let sync = Cli::try_parse_from(args(inputs.len()))
-            .unwrap()
-            .sync_options()
-            .unwrap()
-            .unwrap();
+        let cli = Cli::try_parse_from(args(inputs.len())).unwrap();
+        assert!(cli.wal_directory.is_none());
+        for (flag, value) in [
+            ("--usage-metrics-listen", "127.0.0.1:0"),
+            ("--usage-buffer-max-bytes", "8192"),
+            ("--usage-buffer-max-batches", "5"),
+        ] {
+            assert!(Cli::try_parse_from(["hirouted", flag, value]).is_err());
+            assert!(Cli::try_parse_from(args(inputs.len()).chain([flag, value])).is_ok());
+            assert!(
+                Cli::try_parse_from(args(inputs.len()).chain([
+                    "--wal-directory",
+                    "/gateway/wal",
+                    flag,
+                    value
+                ]))
+                .is_err()
+            );
+        }
+        for flag in ["--usage-buffer-max-bytes", "--usage-buffer-max-batches"] {
+            assert!(Cli::try_parse_from(args(inputs.len()).chain([flag, "0"])).is_err());
+        }
+        let sync = cli.sync_options().unwrap().unwrap();
         assert_eq!(sync.workspace, WorkspaceId::default());
         assert_eq!(sync.interval, Duration::from_secs(5));
         assert_eq!(sync.instance.pod_uid, "uid");
@@ -502,8 +574,6 @@ mod tests {
             "ns",
             "--service-account",
             "gateway",
-            "--wal-directory",
-            "/gateway/wal",
             "--tier2-content-directory",
             "/gateway/content",
             "--tier2-timeout-ms",

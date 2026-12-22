@@ -175,6 +175,9 @@ impl GatewayControl for Peer {
                 "controlled peer rejected projected token",
             ));
         }
+        if fs::remove_file(self.root.join("reject-next-usage")).is_ok() {
+            return Err(Status::invalid_argument("controlled malformed batch"));
+        }
         if self.root.join("refuse-usage").exists() {
             return Err(Status::unavailable("controlled accounting outage"));
         }

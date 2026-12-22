@@ -13,6 +13,8 @@ mod content_work;
 mod contracts;
 #[path = "observation/crypto.rs"]
 mod crypto;
+#[path = "observation/direct_usage.rs"]
+pub mod direct_usage;
 #[path = "observation/drain.rs"]
 mod drain;
 #[path = "observation/execution_failure.rs"]
@@ -117,7 +119,7 @@ pub struct GatewayObservation {
     content_policy: OtelContentPolicy,
     diagnostics: Arc<Mutex<DiagnosticsPort>>,
     tier2_scopes: Option<tier2_scope::Tier2Scopes>,
-    tier1_wal: bool,
+    report_tier1_capture: bool,
     require_managed_content_policy: bool,
 }
 
@@ -387,6 +389,12 @@ impl GatewayObservation {
         observation
     }
 
+    pub(crate) fn with_direct_usage(buffer: Arc<direct_usage::DirectUsageBuffer>) -> Self {
+        let mut observation = Self::with_sinks(512 * 1024, buffer.sinks());
+        observation.report_tier1_capture = true;
+        observation
+    }
+
     pub fn with_sinks(queue_bytes: usize, sinks: GatewayObservationSinks) -> Self {
         Self::with_sinks_and_policy(true, queue_bytes, sinks, OtelContentPolicy::Disabled)
     }
@@ -583,7 +591,7 @@ impl GatewayObservation {
             content_policy,
             diagnostics,
             tier2_scopes: None,
-            tier1_wal: false,
+            report_tier1_capture: false,
             require_managed_content_policy: false,
         }
     }
@@ -617,7 +625,7 @@ impl GatewayObservation {
         let bundle =
             snapshot.map(|snapshot| Arc::new(wal::WalBundleVersion::from(&snapshot.version)));
         let report_content_capture =
-            self.tier1_wal && (bundle.is_some() || self.require_managed_content_policy);
+            self.report_tier1_capture && (bundle.is_some() || self.require_managed_content_policy);
         let mut channels = self.channels.clone();
         let capture_content = if let Some(scopes) = &self.tier2_scopes {
             if let Some(snapshot) = snapshot

@@ -527,10 +527,7 @@ impl GatewayLauncher {
         }
         if let Some((sync, usage)) = control_sync {
             services.push(Box::new(
-                pingora_core::services::background::background_service(
-                    "management WAL reporting",
-                    usage,
-                ),
+                pingora_core::services::background::background_service(usage.service_name(), usage),
             ));
             services.push(Box::new(
                 pingora_core::services::background::background_service(

@@ -314,23 +314,32 @@ fn start_gateway(
     uid: &str,
     ca: &str,
 ) -> Process {
-    start_gateway_with_metrics(root, peer, listen, uid, ca, None)
+    start_gateway_with_delivery(root, peer, listen, uid, ca, None, false)
 }
 
-fn start_gateway_with_metrics(
+fn start_gateway_with_delivery(
     root: &Path,
     peer: SocketAddr,
     listen: SocketAddr,
     uid: &str,
     ca: &str,
     metrics: Option<SocketAddr>,
+    direct: bool,
 ) -> Process {
     let state = root.join(format!("gateway-{uid}"));
     fs::create_dir_all(&state).unwrap();
     let state = state.canonicalize().unwrap();
-    let wal = state.join("wal");
+    let mut command = Command::new(gateway_executable());
+    if direct {
+        command.env(
+            "HIROUTE_WAL_REGISTRATION_FILE",
+            state.join("registration.json"),
+        );
+    } else {
+        command.arg("--wal-directory").arg(state.join("wal"));
+    }
     Process(
-        Command::new(gateway_executable())
+        command
             .args([
                 "--listen",
                 &listen.to_string(),
@@ -350,10 +359,11 @@ fn start_gateway_with_metrics(
                 "gateway",
                 "--sync-interval-ms",
                 "100",
-                "--wal-directory",
-                wal.to_str().unwrap(),
             ])
-            .args(metrics.map(|addr| format!("--wal-metrics-listen={addr}")))
+            .args(metrics.map(|addr| {
+                let option = if direct { "usage" } else { "wal" };
+                format!("--{option}-metrics-listen={addr}")
+            }))
             .env("HIROUTE_REPLAY_ROOT", state.join("replay"))
             .current_dir(state)
             .env_remove("HIROUTE_LAUNCHER_EXECUTABLE_SHA256")

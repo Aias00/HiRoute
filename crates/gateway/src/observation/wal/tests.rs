@@ -510,7 +510,7 @@ fn terminal_capture_policy_is_pinned_to_the_admitted_request() {
     let disabled = admit(&tier2, &remote, false);
     let enabled = admit(&tier2, &remote, true);
     tier2.require_managed_content_policy();
-    unscoped.tier1_wal = true;
+    unscoped.report_tier1_capture = true;
     unscoped.require_managed_content_policy();
     let cold = admit(&unscoped, &legacy, false);
     let on = install_policy(2, true);

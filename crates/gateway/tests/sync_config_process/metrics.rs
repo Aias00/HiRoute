@@ -70,8 +70,15 @@ fn reports_backlog_and_recovery_on_a_separate_listener() {
     let _peer = start_peer(dir, peer, &authority.leaf("localhost"));
     let address = available_address();
     let metrics = available_address();
-    let mut gateway =
-        start_gateway_with_metrics(dir, peer, address, "main", "client-ca.pem", Some(metrics));
+    let mut gateway = start_gateway_with_delivery(
+        dir,
+        peer,
+        address,
+        "main",
+        "client-ca.pem",
+        Some(metrics),
+        false,
+    );
     wait_for(|| {
         gateway.ensure_running();
         records(dir, "online", "main")
@@ -131,4 +138,76 @@ fn reports_backlog_and_recovery_on_a_separate_listener() {
     let final_state = scrape(metrics);
     assert!(sample(&final_state, failures) >= sample(&backlog, failures));
     eprintln!("restored\n{final_state}");
+}
+
+#[cfg(unix)]
+#[test]
+fn direct_usage_retries_over_tls_and_flushes_on_sigterm() {
+    let root = EvidenceRoot::new();
+    let dir = root.path();
+    let authority = Authority::new();
+    rotate_ca(dir, authority.certificate.pem().as_bytes());
+    fs::write(dir.join("token"), "metrics-token\n").unwrap();
+    fs::write(dir.join("accepted-token"), "Bearer metrics-token").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let config = fixture::loopback_response(now, listener.local_addr().unwrap());
+    atomic_write(dir, "response.pb", &encode_sync_response(&config));
+    let provider = std::thread::spawn(move || upstream(listener));
+    let peer = available_address();
+    stage(dir, "reject");
+    let _peer = start_peer(dir, peer, &authority.leaf("localhost"));
+    let address = available_address();
+    let metrics = available_address();
+    let mut gateway = start_gateway_with_delivery(
+        dir,
+        peer,
+        address,
+        "main",
+        "client-ca.pem",
+        Some(metrics),
+        true,
+    );
+    wait_for(|| {
+        gateway.ensure_running();
+        records(dir, "reject", "main")
+            .iter()
+            .any(|r| r["confirmed"] == 1)
+    });
+    assert_ready(address, true);
+    fs::write(dir.join("reject-next-usage"), b"").unwrap();
+    request(address);
+    wait_for(|| sample(&scrape(metrics), "hiroute_usage_rejected_total") == Some(1.0));
+
+    fs::write(dir.join("refuse-usage"), b"").unwrap();
+    stage(dir, "outage");
+    request(address);
+    provider.join().unwrap();
+    wait_for(|| {
+        let reports = usage_records(dir, "outage");
+        reports.len() >= 2 && sample(&scrape(metrics), "hiroute_usage_retries_total") > Some(0.0)
+    });
+    let reports = usage_records(dir, "outage");
+    assert_eq!(reports[0]["batch_id"], reports[1]["batch_id"]);
+    assert_eq!(reports[0]["records"], reports[1]["records"]);
+    assert_eq!(reports[0]["accepted"], true);
+    assert!(sample(&scrape(metrics), "hiroute_usage_queue_bytes") > Some(0.0));
+    assert_ready(address, true);
+
+    stage(dir, "drain");
+    fs::remove_file(dir.join("refuse-usage")).unwrap();
+    let pid = rustix::process::Pid::from_raw(gateway.0.id().try_into().unwrap()).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    wait_for(|| gateway.0.try_wait().unwrap().is_some());
+    assert!(gateway.0.wait().unwrap().success());
+    let stderr = fs::read_to_string(dir.join("gateway-main.stderr")).unwrap();
+    assert!(stderr.contains("direct_usage=flushed"), "{stderr}");
+    assert!(usage_records(dir, "drain").iter().any(|report| {
+        report["batch_id"] == reports[0]["batch_id"] && report["records"] == reports[0]["records"]
+    }));
+    assert!(!dir.join("gateway-main/wal").exists());
+    assert!(!dir.join("gateway-main/registration.json").exists());
 }

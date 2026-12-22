@@ -5,7 +5,7 @@ use hiroute_control_protocol::v1::InstanceIdentity;
 use serde_json::json;
 use tokio::sync::watch;
 
-use super::UsageService;
+use super::{UsageDelivery, UsageService};
 use crate::server::core_runtime::observation::{
     GatewayObservation, wal::reporter::ReportGeneration,
 };
@@ -26,21 +26,23 @@ impl Publication {
         usage: &UsageService,
         observation: Option<&GatewayObservation>,
     ) -> Result<Option<Self>, &'static str> {
+        let UsageDelivery::Wal(wal) = &usage.delivery else {
+            return Ok(None);
+        };
         let Some(path) = std::env::var_os("HIROUTE_WAL_REGISTRATION_FILE").map(PathBuf::from)
         else {
             return Ok(None);
         };
         if !path.is_absolute()
             || path.file_name().is_none()
-            || path == usage.wal.root()
-            || path.parent() != usage.wal.root().parent()
+            || path == wal.root()
+            || path.parent() != wal.root().parent()
         {
             return Err(
                 "WAL registration pointer requires an absolute path beside the records directory",
             );
         }
-        let filename = usage
-            .wal
+        let filename = wal
             .observation_registration_filename(
                 observation.ok_or("WAL registration requires tier1 observation")?,
             )

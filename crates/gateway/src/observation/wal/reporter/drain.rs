@@ -6,7 +6,7 @@ use tokio::sync::{Notify, oneshot};
 #[derive(Default)]
 pub(crate) struct ReporterDrain {
     request: Mutex<Option<oneshot::Sender<bool>>>,
-    pub(super) wake: Notify,
+    pub(crate) wake: Notify,
 }
 
 impl ReporterDrain {
@@ -22,14 +22,14 @@ impl ReporterDrain {
             .is_ok_and(|result| result.unwrap_or(false))
     }
 
-    pub(super) fn take(&self) -> Option<oneshot::Sender<bool>> {
+    pub(crate) fn take(&self) -> Option<oneshot::Sender<bool>> {
         self.request
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take()
     }
 
-    pub(super) fn pending(&self) -> bool {
+    pub(crate) fn pending(&self) -> bool {
         self.request
             .lock()
             .unwrap_or_else(|error| error.into_inner())
