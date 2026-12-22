@@ -21,6 +21,7 @@
     "deploy/helm/hiroute/Chart.yaml",
     "deploy/helm/hiroute/examples/bundled.yaml",
     "deploy/helm/hiroute/examples/external.yaml",
+    "deploy/helm/hiroute/examples/stateless.yaml",
     "deploy/helm/hiroute/examples/workloads.yaml",
     "deploy/helm/hiroute/files/postgres-init.sh",
     "deploy/helm/hiroute/files/postgres-roles.sql",

@@ -109,18 +109,18 @@ Operators remove a retained orphan only after its durable ACK obligations are
 resolved. A lock is not a distributed storage fencing guarantee: the cluster must
 prevent concurrent attachment/writers, and PVC takeover is validated in T52/T54.
 
-### Proposed loss-tolerant usage delivery: bounded memory buffer with async direct gRPC
+### Opt-in loss-tolerant usage delivery: bounded memory buffer with async direct gRPC
 
-> **Status: Proposed design (not yet implemented in PR #543).**
-> PR #543 currently ships the per-replica WAL implementation above. This
-> section specifies a **bounded, retryable, loss-tolerant usage delivery**
-> transport — **not** a strict WAL durability equivalent. When a cluster adopts
-> this model, Gateways deploy as stateless, arbitrary-replica Kubernetes
-> `Deployment`s without per-Pod WAL PVCs, `wal-authority.json` ConfigMaps,
-> `hiroute-wal-registrar` (`pods/exec`), or any Redis usage queue layer: usage
-> batches go directly from Gateway's bounded in-memory buffer to Management's
-> `ReportUsageBatch` gRPC endpoint, and PostgreSQL remains the sole source of
-> truth for committed accounting records.
+> **Status: Implemented opt-in stateless mode alongside retained WAL in PR #543.**
+> PR #543 retains the per-replica WAL implementation above and also ships this
+> **bounded, retryable, loss-tolerant usage delivery** transport (not a strict
+> WAL durability equivalent). When a cluster selects `gateway.usageDelivery=direct`
+> and `management.walAuthority=direct`, Gateways deploy as stateless,
+> arbitrary-replica Kubernetes `Deployment`s without per-Pod WAL PVCs,
+> `wal-authority.json` ConfigMaps, `hiroute-wal-registrar` (`pods/exec`), or any
+> Redis usage queue layer: usage batches go directly from Gateway's bounded
+> in-memory buffer to Management's `ReportUsageBatch` gRPC endpoint, and
+> PostgreSQL remains the sole source of truth for committed accounting records.
 
 #### Motivation and accepted trade-offs
 

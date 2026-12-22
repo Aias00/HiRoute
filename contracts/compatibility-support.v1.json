@@ -533,6 +533,7 @@
     "hiroute.upgrade-source-backup/v2",
     "hiroute.upgrade-source-backup/v3",
     "hiroute.upstream-wire-capture/v1",
+    "hiroute.usage.batch/v1",
     "hiroute.value-ledger-entry/v1",
     "hiroute.value-query/v1",
     "hiroute.value-view/v1",

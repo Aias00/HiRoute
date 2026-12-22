@@ -366,3 +366,40 @@ async fn cancelled_managed_reload_leaves_the_previous_holder_fenced() {
         Err(Code::FailedPrecondition)
     );
 }
+
+#[test]
+fn direct_managed_validation_checks_scope_and_producer_coordinates() {
+    let authority = Authority::new("workspace", "accounting", Vec::new()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let valid = record("workspace", "accounting", "prod-1", "stream-1");
+    authority
+        .validate_direct_records(&[valid], deadline)
+        .unwrap();
+
+    let wrong_epoch = record("workspace", "other-epoch", "prod-1", "stream-1");
+    assert_eq!(
+        authority
+            .validate_direct_records(&[wrong_epoch], deadline)
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+
+    let wrong_workspace = record("other-ws", "accounting", "prod-1", "stream-1");
+    assert_eq!(
+        authority
+            .validate_direct_records(&[wrong_workspace], deadline)
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+
+    let bad_coords = record("workspace", "accounting", "bad producer", "stream-1");
+    assert_eq!(
+        authority
+            .validate_direct_records(&[bad_coords], deadline)
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+}

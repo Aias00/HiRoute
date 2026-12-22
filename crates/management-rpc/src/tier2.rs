@@ -210,16 +210,28 @@ impl Tier2Receiver {
             let guard = self.admission.read().await;
             let authority = guard.authority()?;
             let grants = if self.direct_managed {
+                authority.validate_direct_records(&records, deadline)?;
+                let mut by_channel: HashMap<Tier2Channel, Tier2HolderGrant> = HashMap::new();
                 let mut grants = Vec::with_capacity(records.len());
                 for record in &records {
-                    grants.push(Some(
-                        self.store
-                            .ensure_direct_holder_grant(&instance, record.channel())
-                            .await
-                            .map_err(|_| {
-                                Status::unavailable("Tier2 direct holder admission unconfirmed")
-                            })?,
-                    ));
+                    let channel = record.channel();
+                    let grant = match by_channel.get(&channel) {
+                        Some(existing) => existing.clone(),
+                        None => {
+                            let created = self
+                                .store
+                                .ensure_direct_holder_grant(&instance, channel)
+                                .await
+                                .map_err(|_| {
+                                    Status::unavailable(
+                                        "Tier2 direct holder admission unconfirmed",
+                                    )
+                                })?;
+                            by_channel.insert(channel, created.clone());
+                            created
+                        }
+                    };
+                    grants.push(Some(grant));
                 }
                 grants
             } else {
@@ -455,6 +467,11 @@ impl Tier2Receiver {
                     return Err(Status::invalid_argument("duplicate Tier2 channel"));
                 }
                 let grant = if self.direct_managed {
+                    check_producer_coordinates(
+                        &stream.producer_id,
+                        &stream.producer_epoch,
+                        &stream.stream_id,
+                    )?;
                     Some(
                         self.store
                             .ensure_direct_holder_grant(&instance, channel)
@@ -731,4 +748,44 @@ impl Authority {
             })
             .collect()
     }
+
+    fn validate_direct_records(
+        &self,
+        records: &[Tier2Record],
+        deadline: Instant,
+    ) -> Result<(), Status> {
+        for record in records {
+            check_deadline(deadline)?;
+            let source = record.source();
+            if source.workspace_id != self.workspace || source.control_epoch != self.epoch {
+                return Err(quarantined());
+            }
+            if source.bundle_revision == 0 || source.bundle_sha256.len() != 32 {
+                return Err(Status::invalid_argument("invalid Tier2 source version"));
+            }
+            let stream = record.stream();
+            check_producer_coordinates(
+                stream.producer_id.as_str(),
+                stream.producer_epoch.as_str(),
+                stream.stream_id.as_str(),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn check_producer_coordinates(
+    producer_id: &str,
+    producer_epoch: &str,
+    stream_id: &str,
+) -> Result<(), Status> {
+    if [producer_id, producer_epoch, stream_id]
+        .into_iter()
+        .any(|value| !portable(value))
+    {
+        return Err(Status::invalid_argument(
+            "invalid Tier2 producer coordinates",
+        ));
+    }
+    Ok(())
 }
