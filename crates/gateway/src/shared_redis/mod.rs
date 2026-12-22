@@ -68,7 +68,7 @@ impl SharedRedis {
     pub fn new(config: RedisConfig) -> Result<Arc<Self>, RedisConfigError> {
         config.validate()?;
         if rustls::crypto::CryptoProvider::get_default().is_none() {
-            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let _ = rustls::crypto::ring::default_provider().install_default();
         }
         let content_cipher = config
             .content_key_file

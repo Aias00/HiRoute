@@ -42,9 +42,14 @@ Do not log Protobuf payloads or serialize full configuration into evidence.
 All RPCs require management Service DNS verification with TLS and an
 `authorization` metadata value containing `Bearer <projected token>`. The
 projected token uses a dedicated audience, `hiroute-control-v1`. The management
-service invokes TokenReview for every RPC with that audience and validates
-`authenticated`, the returned audience and the exact allowed namespace/SA
-subject `system:serviceaccount:<namespace>:<service_account>`.
+service validates `authenticated`, the returned audience and the exact allowed
+namespace/SA subject `system:serviceaccount:<namespace>:<service_account>`
+through TokenReview. Management may reuse only positive decisions for the exact
+opaque token, allowed account and declared Pod name/UID with a fixed short TTL
+(default five seconds, maximum ten seconds). Revocations become visible when
+that lifetime expires. Setting `token_review_cache.positive_ttl_ms=0` requires a
+fresh review for every RPC. Unverified JWT payload claims never determine cache
+lifetime or authority. Negative results are not cached.
 
 `authentication.kubernetes.io/pod-name` and
 `authentication.kubernetes.io/pod-uid` extras must each contain exactly one value

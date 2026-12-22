@@ -320,6 +320,7 @@ impl Harness {
             effects.clone(),
             effects.clone(),
             Some(Arc::new(effects)),
+            None,
         )
         .await
     }
@@ -330,7 +331,7 @@ impl Harness {
         timeout: Duration,
         handlers: H,
     ) -> Self {
-        Self::start_inner(api, timeout, handlers, Effects::default(), None).await
+        Self::start_inner(api, timeout, handlers, Effects::default(), None, None).await
     }
 
     #[allow(dead_code)]
@@ -340,7 +341,24 @@ impl Harness {
         handlers: H,
         loss: Arc<dyn hiroute_management_rpc::loss::LossHandlers>,
     ) -> Self {
-        Self::start_inner(api, timeout, handlers, Effects::default(), Some(loss)).await
+        Self::start_inner(api, timeout, handlers, Effects::default(), Some(loss), None).await
+    }
+
+    #[allow(dead_code)]
+    pub async fn start_with_cache(
+        api: &ApiFixture,
+        cache: hiroute_management_rpc::KubeReviewCacheConfig,
+    ) -> Self {
+        let effects = Effects::default();
+        Self::start_inner(
+            api,
+            Duration::from_secs(2),
+            effects.clone(),
+            effects,
+            None,
+            Some(cache),
+        )
+        .await
     }
 
     async fn start_inner<H: ManagementHandlers>(
@@ -349,6 +367,7 @@ impl Harness {
         handlers: H,
         effects: Effects,
         loss: Option<Arc<dyn hiroute_management_rpc::loss::LossHandlers>>,
+        cache: Option<hiroute_management_rpc::KubeReviewCacheConfig>,
     ) -> Self {
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let files = tempfile::tempdir().unwrap();
@@ -363,11 +382,15 @@ impl Harness {
         #[cfg(unix)]
         std::os::unix::fs::symlink("generation-1", files.path().join("..data")).unwrap();
         let tls = ProjectedTls::load(files.path(), Arc::new(|_| {})).unwrap();
-        let reviewer = KubeTokenReviewer::new(KubeReviewConfig {
+        let config = KubeReviewConfig {
             api_server: api.url.clone(),
             ca_pem: api.ca_pem.clone(),
             bearer_token_file: api.token_file.clone(),
-        })
+        };
+        let reviewer = match cache {
+            Some(cache) => KubeTokenReviewer::new_with_cache(config, cache),
+            None => KubeTokenReviewer::new(config),
+        }
         .unwrap();
         let auth = AuthBoundary::new(
             reviewer,

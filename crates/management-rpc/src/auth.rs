@@ -78,10 +78,24 @@ impl AuthBoundary {
     ) -> Result<WorkloadIdentity, Status> {
         let token = bearer(req.metadata())?;
         let deadline = review_deadline(req, self.0.timeout)?;
+        if Instant::now() >= deadline {
+            return Err(review_timeout());
+        }
+        if let Some(identity) = self
+            .0
+            .reviewer
+            .cached_identity(token, &self.0.allowed, claimed)
+        {
+            return if Instant::now() < deadline {
+                Ok(identity)
+            } else {
+                Err(review_timeout())
+            };
+        }
         let review = self
             .0
             .reviewer
-            .authenticate(token, &self.0.allowed, claimed);
+            .authenticate(token, &self.0.allowed, claimed, deadline);
         bounded_review(&self.0.permits, deadline, review).await
     }
 }

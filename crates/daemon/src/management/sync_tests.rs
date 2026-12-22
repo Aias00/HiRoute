@@ -391,3 +391,23 @@ fn direct_usage_rejects_wal_authority_inputs() {
     let error = validate_usage_mode(&config).unwrap_err();
     assert!(error.contains("direct_usage"));
 }
+
+#[test]
+fn token_review_cache_defaults_and_explicit_bounds() {
+    let config: GatewaySyncDeployment = serde_json::from_value(deployment_config()).unwrap();
+    assert_eq!(config.token_review_cache.positive_ttl_ms, 5_000);
+    assert_eq!(config.token_review_cache.capacity, 1_024);
+    assert_eq!(config.token_review_cache.bearer_refresh_ms, 1_000);
+    config.token_review_cache.validate().unwrap();
+    for (key, value) in [
+        ("positive_ttl_ms", 10_001),
+        ("capacity", 0),
+        ("capacity", 65_537),
+        ("bearer_refresh_ms", 5_001),
+    ] {
+        let mut input = deployment_config();
+        input["token_review_cache"] = json!({ key: value });
+        let config: GatewaySyncDeployment = serde_json::from_value(input).unwrap();
+        assert!(config.token_review_cache.validate().is_err());
+    }
+}

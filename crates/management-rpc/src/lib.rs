@@ -9,8 +9,8 @@ pub mod usage;
 
 pub use auth::AuthBoundary;
 pub use review::{
-    AUDIENCE, AllowedServiceAccount, KubeReviewConfig, KubeTokenReviewer, ReviewError,
-    WorkloadIdentity,
+    AUDIENCE, AllowedServiceAccount, KubeReviewCacheConfig, KubeReviewConfig, KubeTokenReviewer,
+    ReviewError, WorkloadIdentity,
 };
 pub use tls::{ProjectedTls, TlsEvent};
 

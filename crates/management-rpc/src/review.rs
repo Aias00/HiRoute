@@ -1,8 +1,18 @@
-//! Per-call Kubernetes authentication. The API server verifies the token's issuer,
+//! Kubernetes authentication with explicitly bounded positive-decision caching. The API server verifies the token's issuer,
 //! signature, expiry, audience and object binding. Only its authenticated response
 //! supplies workload authority; unverified JWT claims are never identity input.
 
-use std::{collections::BTreeMap, io::Cursor, path::PathBuf, sync::Arc};
+mod cache;
+pub use cache::KubeReviewCacheConfig;
+use cache::{CachedBearer, PositiveCache, cache_key};
+
+use std::{
+    collections::BTreeMap,
+    io::Cursor,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use hiroute_control_protocol::v1::InstanceIdentity;
 use serde::{Deserialize, Serialize};
@@ -37,7 +47,7 @@ pub struct KubeReviewConfig {
     pub api_server: String,
     /// Cluster trust bundle. Public/system trust roots are excluded.
     pub ca_pem: Vec<u8>,
-    /// Management SA's projected token, reopened for every TokenReview.
+    /// Management SA's projected token; refresh policy is local to the reviewer.
     pub bearer_token_file: PathBuf,
 }
 
@@ -51,15 +61,27 @@ pub enum ReviewError {
     Client,
 }
 
-/// Owns reusable HTTP transport, never a cached authentication decision.
+/// Owns reusable HTTPS transport and a bounded cache of API-verified Pod identities.
 pub struct KubeTokenReviewer {
     client: reqwest::Client,
     endpoint: reqwest::Url,
     bearer_token_file: PathBuf,
+    cache_config: KubeReviewCacheConfig,
+    positive: Mutex<PositiveCache>,
+    management_token: tokio::sync::Mutex<Option<CachedBearer>>,
 }
 
 impl KubeTokenReviewer {
+    /// Preserve the original per-call admission contract for library embeddings.
     pub fn new(config: KubeReviewConfig) -> Result<Self, ReviewError> {
+        Self::new_with_cache(config, KubeReviewCacheConfig::disabled())
+    }
+
+    pub fn new_with_cache(
+        config: KubeReviewConfig,
+        cache_config: KubeReviewCacheConfig,
+    ) -> Result<Self, ReviewError> {
+        cache_config.validate()?;
         let mut endpoint =
             reqwest::Url::parse(&config.api_server).map_err(|_| ReviewError::Configuration)?;
         if endpoint.scheme() != "https"
@@ -103,6 +125,9 @@ impl KubeTokenReviewer {
             client,
             endpoint,
             bearer_token_file: config.bearer_token_file,
+            cache_config,
+            positive: Mutex::default(),
+            management_token: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -114,10 +139,65 @@ impl KubeTokenReviewer {
         token: &str,
         allowed: &AllowedServiceAccount,
         claimed: Option<&InstanceIdentity>,
+        deadline: tokio::time::Instant,
     ) -> Result<WorkloadIdentity, Status> {
         if !valid_bearer(token) {
             return Err(Status::unauthenticated("invalid workload bearer token"));
         }
+        let started = Instant::now();
+        let key = (self.cache_config.positive_ttl_ms > 0)
+            .then(|| cache_key(token, allowed, claimed))
+            .flatten();
+        if let Some(identity) = self.cached_identity(token, allowed, claimed) {
+            return Ok(identity);
+        }
+        let result = self.review_token(token, allowed, claimed).await;
+        if let Some(key) = key {
+            let mut cache = self
+                .positive
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            match &result {
+                Ok(identity)
+                    if self.cache_config.positive_ttl_ms > 0
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    cache.insert(
+                        key,
+                        identity.clone(),
+                        started + Duration::from_millis(self.cache_config.positive_ttl_ms),
+                        Instant::now(),
+                        self.cache_config.capacity,
+                    );
+                }
+                _ => cache.remove(&key),
+            }
+        }
+        result
+    }
+
+    pub(crate) fn cached_identity(
+        &self,
+        token: &str,
+        allowed: &AllowedServiceAccount,
+        claimed: Option<&InstanceIdentity>,
+    ) -> Option<WorkloadIdentity> {
+        if self.cache_config.positive_ttl_ms == 0 || !valid_bearer(token) {
+            return None;
+        }
+        let key = cache_key(token, allowed, claimed)?;
+        self.positive
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&key, Instant::now())
+    }
+
+    async fn review_token(
+        &self,
+        token: &str,
+        allowed: &AllowedServiceAccount,
+        claimed: Option<&InstanceIdentity>,
+    ) -> Result<WorkloadIdentity, Status> {
         let bearer = self.management_bearer().await?;
         let request = ReviewRequest {
             api_version: "authentication.k8s.io/v1",
@@ -135,6 +215,9 @@ impl KubeTokenReviewer {
         drop(bearer);
         let mut response = request.send().await.map_err(|_| unavailable())?;
         if !response.status().is_success() {
+            if matches!(response.status().as_u16(), 401 | 403) {
+                *self.management_token.lock().await = None;
+            }
             return Err(unavailable());
         }
         let mut body = Vec::new();
@@ -148,7 +231,28 @@ impl KubeTokenReviewer {
         validate_review(response, allowed, claimed)
     }
 
-    async fn management_bearer(&self) -> Result<Zeroizing<String>, Status> {
+    async fn management_bearer(&self) -> Result<Arc<Zeroizing<String>>, Status> {
+        if self.cache_config.bearer_refresh_ms == 0 {
+            return self.read_management_bearer().await.map(Arc::new);
+        }
+        let mut cached = self.management_token.lock().await;
+        let now = Instant::now();
+        if let Some(token) = cached.as_ref().filter(|token| now < token.expires) {
+            return Ok(token.value.clone());
+        }
+        // Failed refreshes cannot fall back to a retained credential or get cached.
+        *cached = None;
+        let bearer = Arc::new(self.read_management_bearer().await?);
+        if self.cache_config.bearer_refresh_ms > 0 {
+            *cached = Some(CachedBearer {
+                value: bearer.clone(),
+                expires: now + Duration::from_millis(self.cache_config.bearer_refresh_ms),
+            });
+        }
+        Ok(bearer)
+    }
+
+    async fn read_management_bearer(&self) -> Result<Zeroizing<String>, Status> {
         let file = tokio::fs::File::open(&self.bearer_token_file)
             .await
             .map_err(|_| unavailable())?;
@@ -160,8 +264,9 @@ impl KubeTokenReviewer {
         if bytes.len() > MAX_TOKEN_BYTES {
             return Err(unavailable());
         }
-        let bearer = std::str::from_utf8(&bytes).map_err(|_| unavailable())?;
-        let bearer = bearer.trim();
+        let bearer = std::str::from_utf8(&bytes)
+            .map_err(|_| unavailable())?
+            .trim();
         if !valid_bearer(bearer) {
             return Err(unavailable());
         }
@@ -279,13 +384,60 @@ mod mounted_token_tests {
     use super::*;
 
     fn reviewer(path: PathBuf) -> KubeTokenReviewer {
+        reviewer_with_cache(path, KubeReviewCacheConfig::disabled())
+    }
+
+    fn reviewer_with_cache(path: PathBuf, cache: KubeReviewCacheConfig) -> KubeTokenReviewer {
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        KubeTokenReviewer::new(KubeReviewConfig {
-            api_server: "https://kubernetes.default.svc".to_owned(),
-            ca_pem: certified.cert.pem().into_bytes(),
-            bearer_token_file: path,
-        })
+        KubeTokenReviewer::new_with_cache(
+            KubeReviewConfig {
+                api_server: "https://kubernetes.default.svc".to_owned(),
+                ca_pem: certified.cert.pem().into_bytes(),
+                bearer_token_file: path,
+            },
+            cache,
+        )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn bearer_cache_reuses_only_within_its_refresh_window_and_never_keeps_a_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("token");
+        let reviewer = reviewer_with_cache(path.clone(), KubeReviewCacheConfig::default());
+        std::fs::write(&path, "original-token").unwrap();
+        let first = reviewer.management_bearer().await.unwrap();
+        std::fs::write(&path, "rotated-token").unwrap();
+        assert!(Arc::ptr_eq(
+            &first,
+            &reviewer.management_bearer().await.unwrap()
+        ));
+        reviewer
+            .management_token
+            .lock()
+            .await
+            .as_mut()
+            .unwrap()
+            .expires = Instant::now();
+        assert_eq!(
+            reviewer.management_bearer().await.unwrap().as_str(),
+            "rotated-token"
+        );
+        reviewer
+            .management_token
+            .lock()
+            .await
+            .as_mut()
+            .unwrap()
+            .expires = Instant::now();
+        std::fs::remove_file(&path).unwrap();
+        assert!(reviewer.management_bearer().await.is_err());
+        assert!(reviewer.management_token.lock().await.is_none());
+        std::fs::write(&path, "restored-token").unwrap();
+        assert_eq!(
+            reviewer.management_bearer().await.unwrap().as_str(),
+            "restored-token"
+        );
     }
 
     #[tokio::test]
@@ -294,7 +446,7 @@ mod mounted_token_tests {
         let path = directory.path().join("token");
         let reviewer = reviewer(path.clone());
         std::fs::write(&path, b" test-token\r\n").unwrap();
-        let bearer: Zeroizing<String> = reviewer.management_bearer().await.unwrap();
+        let bearer: Arc<Zeroizing<String>> = reviewer.management_bearer().await.unwrap();
         assert_eq!(bearer.as_str(), "test-token");
         std::fs::write(&path, b"rotated-token").unwrap();
         assert_eq!(

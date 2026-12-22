@@ -2,8 +2,8 @@
 mod usage;
 pub use crate::control::runtime::enterprise_sync::{GatewaySyncPolicy, ManagementSync};
 use hiroute_management_rpc::{
-    AllowedServiceAccount, AuthBoundary, KubeReviewConfig, KubeTokenReviewer, ProjectedTls,
-    TlsEvent,
+    AllowedServiceAccount, AuthBoundary, KubeReviewCacheConfig, KubeReviewConfig,
+    KubeTokenReviewer, ProjectedTls, TlsEvent,
 };
 use hiroute_management_storage::snapshot::SnapshotProtectionKey;
 use serde::Deserialize;
@@ -17,7 +17,7 @@ use std::{
 pub use usage::live::WalAuthorityReloadDeployment;
 
 /// Every policy value is supplied by deployment calibration; no implicit listener,
-/// ambient root key or cached Kubernetes authentication is enabled.
+/// or ambient root key is enabled. Authentication cache bounds are local to the listener.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatewaySyncDeployment {
@@ -32,6 +32,9 @@ pub struct GatewaySyncDeployment {
     pub gateway_service_account: String,
     pub token_review_timeout_ms: u64,
     pub token_review_concurrency: usize,
+    /// Bounded positive review and projected management-token caches.
+    #[serde(default)]
+    pub token_review_cache: KubeReviewCacheConfig,
     pub policy: GatewaySyncPolicy,
     /// Enable stateless workload-authenticated usage delivery.
     #[serde(default)]
@@ -153,11 +156,14 @@ impl super::ManagementHandle {
         let service = self.gateway_sync(key, config.policy)?;
         let tls = ProjectedTls::load(&config.tls_directory, tls_alerts())
             .map_err(|_| "management RPC TLS unavailable")?;
-        let reviewer = KubeTokenReviewer::new(KubeReviewConfig {
-            api_server: config.kube_api_server,
-            ca_pem: read_mount(&config.kube_ca_file, 1024 * 1024)?,
-            bearer_token_file: config.kube_bearer_token_file,
-        })
+        let reviewer = KubeTokenReviewer::new_with_cache(
+            KubeReviewConfig {
+                api_server: config.kube_api_server,
+                ca_pem: read_mount(&config.kube_ca_file, 1024 * 1024)?,
+                bearer_token_file: config.kube_bearer_token_file,
+            },
+            config.token_review_cache,
+        )
         .map_err(|_| "management TokenReview configuration invalid")?;
         let auth = AuthBoundary::new(
             reviewer,

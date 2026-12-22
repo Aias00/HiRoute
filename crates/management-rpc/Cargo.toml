@@ -17,6 +17,7 @@ rustls = { version = "=0.23.43", default-features = false, features = ["ring", "
 rustls-pemfile = "=2.2.0"
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs"] }
 tokio-rustls = { version = "=0.26.4", default-features = false, features = ["ring", "tls12"] }
@@ -43,6 +44,5 @@ hiroute-integrations = { path = "../integrations" }
 hiroute-observation = { path = "../observation" }
 prost = "=0.14.4"
 rcgen = "=0.13.2"
-sha2.workspace = true
 tempfile.workspace = true
 time = "=0.3.55"

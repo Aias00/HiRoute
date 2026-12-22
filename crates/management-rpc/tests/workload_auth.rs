@@ -369,3 +369,63 @@ async fn inbound_deadline_and_caller_cancel_release_review_and_allow_follow_up()
     }
     harness.finish().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn positive_review_cache_reuses_pod_identity_but_not_denials_or_changed_scope() {
+    let api = ApiFixture::start().await;
+    let mut harness = Harness::start_with_cache(
+        &api,
+        hiroute_management_rpc::KubeReviewCacheConfig {
+            bearer_refresh_ms: 0,
+            ..Default::default()
+        },
+    )
+    .await;
+    call(&mut harness.client, false, "valid", Some(instance()), None)
+        .await
+        .unwrap();
+    call(&mut harness.client, true, "valid", Some(instance()), None)
+        .await
+        .unwrap();
+    assert_eq!(api.count("valid").entered, 1);
+    let mut changed = instance();
+    changed.process_epoch = "next-process".into();
+    call(&mut harness.client, false, "valid", Some(changed), None)
+        .await
+        .unwrap();
+    assert_eq!(api.count("valid").entered, 1);
+    for _ in 0..2 {
+        let mut changed = instance();
+        changed.pod_uid = "other-uid".into();
+        assert_eq!(
+            call(&mut harness.client, false, "valid", Some(changed), None)
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+        assert_eq!(
+            call(
+                &mut harness.client,
+                false,
+                "expired",
+                Some(instance()),
+                None
+            )
+            .await
+            .unwrap_err()
+            .code(),
+            Code::Unauthenticated
+        );
+    }
+    assert_eq!(api.count("valid").entered, 3);
+    assert_eq!(api.count("expired").entered, 2);
+    let effects = harness.effects.count();
+    assert!(matches!(
+        call(&mut harness.client, false, "valid", Some(instance()), Some(Duration::ZERO))
+            .await.unwrap_err().code(),
+        Code::DeadlineExceeded | Code::Cancelled
+    ));
+    assert_eq!(harness.effects.count(), effects);
+    harness.finish().await;
+}

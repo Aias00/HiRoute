@@ -33,7 +33,7 @@ sha2.workspace = true
 hiroute-domain = { path = "../domain" }
 deadpool-postgres = { version = "=0.15.0", default-features = false, features = ["rt_tokio_1"] }
 hiroute-platform = { path = "../platform" }
-rustls = { version = "=0.23.43", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls = { version = "=0.23.43", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "=2.2.0"
 serde.workspace = true
 serde_json.workspace = true

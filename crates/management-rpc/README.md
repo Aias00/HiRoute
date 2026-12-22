@@ -16,8 +16,10 @@ address, health/lifecycle, diagnostics and the business handlers.
 2. Construct `KubeTokenReviewer` with the kube-apiserver HTTPS origin, the
    cluster CA PEM bytes and the **management** SA token file. This credential
    authenticates the TokenReview POST and must have RBAC permission to
-   `create` `tokenreviews.authentication.k8s.io`. The client reopens the
-   credential file on each review.
+   `create` `tokenreviews.authentication.k8s.io`. `new` preserves per-call
+   review and file reads. `new_with_cache` accepts `KubeReviewCacheConfig`,
+   used by the management deployment with a default five-second positive cache
+   and one-second management credential refresh.
 3. Construct `AuthBoundary` with the exact allowed Gateway namespace and SA,
    the configured short TokenReview timeout and concurrency limit. A clone
    shares the same permits and exposes `in_flight()` for diagnostics.
@@ -32,9 +34,13 @@ address, health/lifecycle, diagnostics and the business handlers.
 The client sends its own projected **Gateway** SA token in each RPC's
 `authorization: Bearer …` metadata. The dedicated audience is
 `hiroute-control-v1`. Kubernetes authenticates the issuer, signature, expiry
-and bound object on every TokenReview. Every RPC requires a matching returned
-audience, exact SA subject and singleton Pod name and UID extras that agree
-with the declared instance. Review failures return a gRPC error before the
+and bound object on every TokenReview. Every RPC requires either a successful
+review or an unexpired positive decision for the exact token, audience, allowed
+SA and declared Pod. A matching returned audience, exact SA subject and singleton
+Pod name and UID extras are checked before a decision enters the cache. Negative
+results are never cached. The bounded cache never trusts JWT payload claims.
+Positive TTL is fixed at admission, with at most a ten-second configured bound.
+Revocation visibility follows that TTL; zero disables reuse. Review failures return a gRPC error before the
 business handler can read configuration, update an instance or post usage.
 See the [wire and status contract](../control-protocol/README.md#identity-and-transport).
 
