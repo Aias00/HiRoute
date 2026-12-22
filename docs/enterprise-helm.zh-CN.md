@@ -136,6 +136,13 @@ k get endpointslices -l kubernetes.io/service-name=hiroute-gateway -o wide
 
 需要持续跟踪同 Pod 重启时，按[受信执行器流程](enterprise-wal-registration.zh-CN.md#4-启用自动登记与热刷新)把外部权威 ConfigMap 转为 v2。在关闭流量的窗口内以 `phase=gateway,management.walAuthority=reload` 启用热刷新，保留 `/state/runtime/wal-authority-checkpoint.json` 所在卷。仅受信执行器可以运行 registrar `watch`。v2 权威发布、热刷新、替换 holder 的围栏与接管以及恢复后的持久 ACK 都应验收。更换 Pod 前保留旧进程、PVC/PV、控制代和必要的独立接管证明。
 
+### Gateway 监听线程
+
+两种部署都可以用 `gateway.listenerWorkerThreads` 设置每个 Gateway 的 HTTP 监听线程数。
+默认 2，允许 1–255 的整数。默认值不增加启动参数，其他值传给
+`--listener-worker-threads`，需使用支持该参数的镜像。修改 CPU limit 不会自动调整线程数。
+请结合 CPU 占用和请求延迟调优。新值在进程启动时生效，采用 OnDelete 的部署需按原有流程逐台更新。
+
 ### 无 WAL 的 direct 用量投递
 
 需要无 per-Pod WAL 卷时，使用 `gateway.usageDelivery: direct` 和

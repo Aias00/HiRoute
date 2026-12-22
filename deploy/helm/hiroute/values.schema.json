@@ -125,6 +125,7 @@
         "image": {"$ref": "#/definitions/appImage"},
         "imagePullPolicy": {"$ref": "#/definitions/pullPolicy"},
         "usageDelivery": {"enum": ["direct", "wal"]},
+        "listenerWorkerThreads": {"type": "integer", "minimum": 1, "maximum": 255},
         "replicas": {"type": "integer", "minimum": 1, "maximum": 2147483647},
         "wal": {
           "type": "object",

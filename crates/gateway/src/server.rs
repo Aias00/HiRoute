@@ -21,6 +21,7 @@ use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::SocketAddr;
+use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -59,9 +60,10 @@ pub const NOT_IMPLEMENTED_CODE: &str = "GATEWAY_EXECUTION_NOT_IMPLEMENTED";
 pub const LAUNCHER_EXECUTABLE_SHA256_ENV: &str = "HIROUTE_LAUNCHER_EXECUTABLE_SHA256";
 
 const NOT_IMPLEMENTED_BODY: &[u8] = br#"{"schema_version":"hiroute.gateway.error/v1","code":"GATEWAY_EXECUTION_NOT_IMPLEMENTED","phase":"oracle_frozen_before_product"}"#;
-const LISTENER_WORKER_THREADS: usize = 2;
+pub const DEFAULT_LISTENER_WORKER_THREADS: NonZeroU8 = NonZeroU8::new(2).unwrap();
 
 pub struct GatewayLauncher {
+    listener_worker_threads: NonZeroU8,
     listen: SocketAddr,
     mode: GatewayMode,
     launch_identity: GatewayLaunchIdentity,
@@ -209,6 +211,7 @@ impl GatewayLauncher {
             listen,
             mode: GatewayMode::Oracle(Box::new(fixture)),
             launch_identity,
+            listener_worker_threads: DEFAULT_LISTENER_WORKER_THREADS,
             control_sync: None,
             tier2: None,
         })
@@ -396,6 +399,7 @@ impl GatewayLauncher {
                 test_control,
             },
             launch_identity,
+            listener_worker_threads: DEFAULT_LISTENER_WORKER_THREADS,
             control_sync: None,
             tier2: None,
         })
@@ -413,9 +417,16 @@ impl GatewayLauncher {
                 test_control: None,
             },
             launch_identity: GatewayLaunchIdentity::default(),
+            listener_worker_threads: DEFAULT_LISTENER_WORKER_THREADS,
             control_sync: None,
             tier2: None,
         })
+    }
+
+    /// Override the HTTP listener pool without resizing background services.
+    pub fn with_listener_worker_threads(mut self, threads: NonZeroU8) -> Self {
+        self.listener_worker_threads = threads;
+        self
     }
 
     /// Attach safe local diagnostics before the standalone production listener starts.
@@ -478,6 +489,7 @@ impl GatewayLauncher {
         drain: Option<Arc<drain::Admission>>,
     ) -> Vec<Box<dyn pingora_core::services::ServiceWithDependents>> {
         let Self {
+            listener_worker_threads,
             listen,
             mode,
             launch_identity,
@@ -513,7 +525,7 @@ impl GatewayLauncher {
         let app = GatewayHttpApp::new(Arc::new(lifecycle));
         let mut service =
             pingora_core::services::listening::Service::new("hirouted".to_owned(), app);
-        service.threads = Some(LISTENER_WORKER_THREADS);
+        service.threads = Some(usize::from(listener_worker_threads.get()));
         service.add_tcp(&listen.to_string());
         let mut services: Vec<Box<dyn pingora_core::services::ServiceWithDependents>> =
             vec![Box::new(service)];
@@ -789,6 +801,26 @@ pub enum GatewayLauncherError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listener_worker_threads_reach_pingora() {
+        let lkg = std::env::temp_dir().join(format!(
+            "missing-worker-threads-{}.json",
+            std::process::id()
+        ));
+        for count in [None, NonZeroU8::new(4)] {
+            let mut launcher =
+                GatewayLauncher::production("127.0.0.1:18317".parse().unwrap(), &lkg).unwrap();
+            if let Some(threads) = count {
+                launcher = launcher.with_listener_worker_threads(threads);
+            }
+            let services = launcher.into_services(None);
+            assert_eq!(
+                services[0].threads(),
+                Some(count.map_or(2, |n| usize::from(n.get())))
+            );
+        }
+    }
 
     #[test]
     fn not_implemented_body_is_exact_typed_json() {

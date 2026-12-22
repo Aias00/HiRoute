@@ -65,6 +65,7 @@ gateway:
   image: ""
   imagePullPolicy: IfNotPresent
   usageDelivery: wal # wal or direct
+  listenerWorkerThreads: 2 # HTTP listener workers per Gateway (1–255)
   replicas: 2
   wal:
     # Disabled at zero. A nonzero port binds /metrics on the Pod only. Restrict scrape access first.

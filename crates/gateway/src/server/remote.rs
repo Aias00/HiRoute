@@ -354,6 +354,7 @@ impl GatewayLauncher {
                 test_control,
             },
             launch_identity,
+            listener_worker_threads: super::DEFAULT_LISTENER_WORKER_THREADS,
             control_sync,
             tier2: None,
         })

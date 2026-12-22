@@ -301,6 +301,19 @@ class ChartTest(unittest.TestCase):
                          [{"apiGroups": ["authentication.k8s.io"], "resources": ["tokenreviews"],
                            "verbs": ["create"]}])
 
+    def test_gateway_listener_worker_threads(self):
+        for values, kind in [(("external", "workloads"), "StatefulSet"), (("external", "stateless"), "Deployment")]:
+            base = self.values(*values) + list(IMAGES) + ["--is-upgrade", "--set", "phase=gateway"]
+            original = self.render(*base)[kind, "hiroute-gateway"]
+            self.assertNotIn("--listener-worker-threads", pod(original)["containers"][0]["args"])
+            custom = self.render(*base, "--set", "gateway.listenerWorkerThreads=4")[kind, "hiroute-gateway"]
+            args = pod(custom)["containers"][0]["args"]
+            self.assertEqual(args[args.index("--listener-worker-threads") + 1], "4")
+            for invalid in ("0", "256", "0.5"):
+                result = self.template(*base, "--set", f"gateway.listenerWorkerThreads={invalid}")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("listenerWorkerThreads", result.stderr)
+
     def test_stateless_direct_usage_deployment(self):
         base = self.values("external", "stateless") + list(IMAGES) + [
             "--is-upgrade", "--set", "phase=serving,gateway.replicas=3,gateway.directUsage.metricsPort=9090,"

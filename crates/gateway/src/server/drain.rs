@@ -204,12 +204,16 @@ pub(super) fn serve(launcher: GatewayLauncher) -> Result<(), GatewayLauncherErro
             shutdown_signal: Box::new(ProcessSignal(drain.clone())),
         });
     #[cfg(windows)]
-    super::managed::run_windows_services(launcher.into_services(admission), async {
-        let mut interrupt = tokio::signal::windows::ctrl_c().expect("cannot watch Ctrl-C");
-        drain.admission.open();
-        interrupt.recv().await;
-        drain.finish().await;
-    });
+    super::managed::run_windows_services(
+        launcher.listener_worker_threads,
+        launcher.into_services(admission),
+        async {
+            let mut interrupt = tokio::signal::windows::ctrl_c().expect("cannot watch Ctrl-C");
+            drain.admission.open();
+            interrupt.recv().await;
+            drain.finish().await;
+        },
+    );
     drain.result()
 }
 

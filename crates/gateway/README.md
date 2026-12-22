@@ -733,6 +733,9 @@ Build this entry with `cargo build --locked -p hiroute-gateway --bin hirouted`.
 The Gateway package and the product daemon both produce a binary named
 `hirouted`, so identify the package when preparing a deployment. This entry
 accepts `--role gateway` and defaults to `--listen 127.0.0.1:8317`.
+`--listener-worker-threads N` selects 1–255 HTTP listener workers at startup
+(default 2). The count does not change automatically with CPU limits or cap
+the number of concurrent requests. Tune it against measured CPU and latency.
 [main.rs](src/main.rs) selects one configuration source before starting the
 listener and prints `gateway configuration source: files`, `fixture` or
 `control-plane` to stderr.

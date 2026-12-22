@@ -222,6 +222,8 @@ pub(super) fn start(
     #[cfg(unix)]
     let server = launcher.into_server(ListenerRunStyle::OwnedShutdown, admission.clone())?;
     #[cfg(windows)]
+    let threads = launcher.listener_worker_threads;
+    #[cfg(windows)]
     let services = launcher.into_services(admission.clone());
     let phase = Arc::new(Mutex::new(ManagedGatewayPhase::Starting));
     let shutdown = Arc::new(ShutdownRequest::default());
@@ -240,7 +242,7 @@ pub(super) fn start(
                     }),
                 });
                 #[cfg(windows)]
-                run_windows_services(services, async {
+                run_windows_services(threads, services, async {
                     worker_shutdown.wait().await;
                     if let Some(drain) = &drain {
                         drain.finish().await;
@@ -289,6 +291,7 @@ pub(super) fn start(
 
 #[cfg(windows)]
 pub(super) fn run_windows_services(
+    threads: std::num::NonZeroU8,
     services: Vec<Box<dyn pingora_core::services::ServiceWithDependents>>,
     shutdown: impl std::future::Future<Output = ()>,
 ) {
@@ -296,7 +299,7 @@ pub(super) fn run_windows_services(
     // Its Server Windows loop ignores RunArgs and waits for process Ctrl-C, so embedding it
     // would leave RoleAll.shutdown()/join() unable to stop this listener.
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(super::LISTENER_WORKER_THREADS)
+        .worker_threads(usize::from(threads.get()))
         .thread_name("hiroute-gateway-io")
         .enable_all()
         .build()

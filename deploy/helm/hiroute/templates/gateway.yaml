@@ -92,6 +92,10 @@ spec:
             - gateway
             - --listen
             - 0.0.0.0:8317
+            {{- if ne (int (.Values.gateway.listenerWorkerThreads | default 2)) 2 }}
+            - --listener-worker-threads
+            - {{ .Values.gateway.listenerWorkerThreads | quote }}
+            {{- end }}
             - --control-plane
             - {{ printf "https://management.%s.svc:7443" .Release.Namespace | quote }}
             - --control-plane-ca-file
