@@ -44,7 +44,7 @@ management:
     requests: {cpu: 100m, memory: 256Mi}
     limits: {cpu: "2", memory: 1Gi}
   # The trusted WAL tool owns the external hiroute-wal-authority ConfigMap.
-  walAuthority: sync-only # sync-only, static, or reload
+  walAuthority: sync-only # sync-only, static, reload, or direct
 
 # Optional trusted registrar. The image must contain python3, kubectl and the matching registration script.
 walRegistrar:
@@ -64,11 +64,17 @@ walRegistrar:
 gateway:
   image: ""
   imagePullPolicy: IfNotPresent
+  usageDelivery: wal # wal or direct
+  replicas: 2
   wal:
     # Disabled at zero. A nonzero port binds /metrics on the Pod only. Restrict scrape access first.
     metricsPort: 0
     storageClassName: ""
     size: 1Gi
+  directUsage:
+    metricsPort: 0
+    maxBufferBytes: 33554432
+    maxBufferBatches: 4096
   replaySizeLimit: 512Mi
   contentSizeLimit: 512Mi
   resources:

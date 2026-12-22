@@ -301,6 +301,40 @@ class ChartTest(unittest.TestCase):
                          [{"apiGroups": ["authentication.k8s.io"], "resources": ["tokenreviews"],
                            "verbs": ["create"]}])
 
+    def test_stateless_direct_usage_deployment(self):
+        base = self.values("external", "stateless") + list(IMAGES) + [
+            "--is-upgrade", "--set", "phase=serving,gateway.replicas=3,gateway.directUsage.metricsPort=9090,"
+            "management.storage.existingClaim=held-management"
+        ]
+        objects = self.render(*base, namespace=NAMESPACE)
+        self.assertIn(("Deployment", "hiroute-gateway"), objects)
+        self.assertNotIn(("StatefulSet", "hiroute-gateway"), objects)
+        self.assertNotIn(("Service", "hiroute-gateway-headless"), objects)
+        self.assertFalse(any(kind == "PersistentVolumeClaim" for kind, _ in objects))
+        self.assertFalse(any(name == "hiroute-wal-registrar" for _, name in objects))
+        self.assertFalse(any("pods/exec" in json.dumps(item) for item in objects.values()))
+
+        gateway = objects["Deployment", "hiroute-gateway"]
+        self.assertEqual(gateway["spec"]["replicas"], 3)
+        self.assertEqual(gateway["spec"]["strategy"], {"type": "RollingUpdate"})
+        self.assertEqual(gateway["spec"]["template"]["metadata"]["labels"]["hiroute.io/traffic"], "accepted")
+        container = pod(gateway)["containers"][0]
+        args = container["args"]
+        self.assertNotIn("--wal-directory", args)
+        self.assertNotIn("HIROUTE_WAL_REGISTRATION_FILE", json.dumps(container))
+        self.assertEqual(args[args.index("--usage-buffer-max-bytes") + 1], "33554432")
+        self.assertEqual(args[args.index("--usage-buffer-max-batches") + 1], "4096")
+        self.assertEqual(args[args.index("--usage-metrics-listen") + 1], "0.0.0.0:9090")
+        self.assertEqual(by_name(container["ports"])["usage-metrics"]["containerPort"], 9090)
+
+        sync = json.loads(objects["ConfigMap", "hiroute-management-config"]["data"]["sync.json"])
+        self.assertTrue(sync["direct_usage"])
+        self.assertTrue(sync["tier2"]["managed_capture"])
+        self.assertNotIn("usage_authority_file", sync)
+        self.assertNotIn("usage_authority_reload", sync)
+        management = pod(objects["Deployment", "hiroute-management"])
+        self.assertNotIn("wal-authority", by_name(management["volumes"]))
+
     def test_independent_app_identity_and_content_encryption(self):
         for mode in ("bundled", "external"):
             base = self.values(mode, "workloads") + list(IMAGES)
@@ -527,6 +561,13 @@ class ChartTest(unittest.TestCase):
             ("serving before authority", base + ["--is-upgrade", "--set", "phase=serving"], "installed WAL authority"),
             ("serving on fresh install", base + ["--set", "phase=serving,management.walAuthority=static"],
              "upgrade after staged WAL acceptance"),
+            ("direct delivery needs direct authority", base + ["--is-upgrade", "--set",
+             "phase=serving,gateway.usageDelivery=direct"], "requires management.walAuthority=direct"),
+            ("direct authority needs direct delivery", base + ["--is-upgrade", "--set",
+             "phase=serving,management.walAuthority=direct"], "requires gateway.usageDelivery=direct"),
+            ("direct mode rejects registrar", base + ["--is-upgrade", "--set",
+             "phase=gateway,gateway.usageDelivery=direct,management.walAuthority=direct,walRegistrar.enabled=true"],
+             "incompatible with direct usage delivery"),
             ("invalid storage", base + ["--set", "gateway.wal.size=0Gi"], "gateway.wal.size"),
         ]
         for description, args, error in cases:

@@ -1,12 +1,12 @@
 # 用 Helm 安装全新 HiRoute 集群
 
-本 Chart 安装 1 个管理端和 2 个独立 Gateway。选择随包 PostgreSQL 或外接 PostgreSQL，两种模式都使用 TLS、独立迁移/运行身份及外接 TLS Redis。先引导数据库、启动管理端并发布 Plan，再启动 Gateway。两台 Gateway 的真实请求、计费收据及持久 WAL ACK 均通过验收后，才开启客户端 Service。适用于全新工作区，已有数据库接管、Higress 和证书签发由各自的交付流程负责。
+本 Chart 安装 1 个管理端和 2 个独立 Gateway。选择随包 PostgreSQL 或外接 PostgreSQL，两种模式都使用 TLS、独立迁移/运行身份及外接 TLS Redis。Gateway 可选择保留 WAL 的可靠投递，或使用无 WAL 的 direct 用量投递。先引导数据库、启动管理端并发布 Plan，再按所选模式验收 Gateway。适用于全新工作区，已有数据库接管、Higress 和证书签发由各自的交付流程负责。
 
 ## 环境与输入
 
 - 使用 Helm 3.16+、Kubernetes 1.32+ 和支持同版本 API 的 kubectl。使用专用 namespace，每个 namespace 安装一个 release。工作负载和 ServiceAccount 名称与 [WAL 工具](enterprise-wal-registration.zh-CN.md)一致。部署身份需要创建 namespace 内对象及只允许 Management SA 执行 TokenReview 的 ClusterRole 和绑定。Gateway 仅获得显式投射的 Pod 绑定 Token。
 - 按[镜像准备与核验](enterprise-container-images.zh-CN.md)提供同一候选提交的 Management、CLI、数据库工具、Console 和 Gateway。默认以 UID/GID 10001 运行 HiRoute 工作负载。确认该用户可读 Console 首页和所有静态资源，且层内包含清单使用的命令。用实际 registry digest 或已经核验并载入各节点的标签。可在 values 设置 `imagePullSecrets` 名称及镜像拉取策略。
-- 两个可调度 worker 用于验收双副本分布，调度器优先将 Gateway 分散到不同节点，部署后核对实际节点。准备支持 `ReadWriteOnce` 和 `fsGroup` 的 CSI StorageClass，确认匹配应用 UID/GID。PG 与 Management 使用独占的专用卷。每个 Gateway ordinal 使用自己的 WAL PVC。
+- 两个可调度 worker 用于验收双副本分布，调度器优先将 Gateway 分散到不同节点，部署后核对实际节点。WAL 模式还需要支持 `ReadWriteOnce` 和 `fsGroup` 的 CSI StorageClass，并为每个 Gateway ordinal 准备独占 WAL PVC。PG 与 Management 使用独占的专用卷。direct 模式不创建 Gateway PVC。
 - 随包示例使用仓库[锁定的 PostgreSQL 16.16 镜像](../contracts/management-postgres.v1.json)，平台为 Linux ARM64、发行版为 Alpine，设置 `postgresql.bundled.distribution: alpine`，PostgreSQL UID/GID 为 `70:70`。使用经核验的官方 Debian PostgreSQL 16.16 或更高 16.x 补丁镜像 digest 时，明确改为 `distribution: debian`，对应 `999:999`。Chart 不猜测镜像发行版；初始化容器在访问 TLS 材料和原数据目录前校验实际发行版、镜像内 postgres 账户及进程 UID/GID，任一不符就停止。镜像 digest、发行版与账户检查和实际初始化、重启验证都须通过。随包 PG 为单实例，跨节点存储恢复、备份与高可用需运维验收。
 - 外接 PG 先由 DBA 创建专库、schema、迁移身份和运行身份，授予[限定权限](management-postgres.md#roles-and-schema-bootstrap)，启用 PostgreSQL 16.16+ 的 16.x 版本及 TLS。填写证书可验证的 hostname 和 port。Bootstrap 只安装 HiRoute schema，数据库、角色和外接存储由 DBA 管理。
 - 两台 Gateway 使用相同的外接 Redis TLS 地址、专用 ACL 用户和独占键前缀。启用会话内容加密时，两台还须使用同一把独立密钥。确认 Redis 的[持久性、ACL 和额度命令](gateway-redis.md)。有限额 Key 仍须先由[独立签发及 provisioner 流程](management-postgres.md#provision-a-limited-key-ledger)在目标前缀建立真实额度账户。缺失、错误账户或 Redis 不确定时沿用现有拒绝与对账契约。
@@ -26,7 +26,7 @@
 
 Management 只挂载 PG 运行身份。迁移 Job 在引导后通过运行身份执行 probe。随包 PG 初始化容器以选定发行版的 PostgreSQL UID/GID 使用已有密码文件设置两种角色，通过私有 Unix socket 使用本地 peer 管理身份。在线 PG 的 HBA 将数据库与角色作为双引号字面标识符，仅允许专库的两个应用角色通过 TLS/SCRAM 登录。即使专库命名为 `all`，也不会扩展为所有数据库。Gateway 的容器既无 PG 配置也无 PG 密钥。
 
-以[随包 PG](../deploy/helm/hiroute/examples/bundled.yaml)或[外接 PG](../deploy/helm/hiroute/examples/external.yaml)之一为基础，加上[工作负载示例](../deploy/helm/hiroute/examples/workloads.yaml)和实际镜像、Secret 引用、endpoint 的部署 values。禁止同时填写两种 PG 配置。初次分配卷时设置 `postgresql.bundled.storage`、`management.storage`、`gateway.wal` 的 `size` 和可选 `storageClassName`，留空时选默认类。各服务的 `resources` 以及 Gateway 的 `replaySizeLimit`、`contentSizeLimit` 可按容量调整。已创建的 StatefulSet claim template 不可直接通过 Helm 改大小或存储类。后续扩容由支持扩容的存储方逐卷执行，并核对保留卷的绑定。重建 StatefulSet 涉及 WAL 接管，不能把修改 values 当成接管操作。
+以[随包 PG](../deploy/helm/hiroute/examples/bundled.yaml)或[外接 PG](../deploy/helm/hiroute/examples/external.yaml)之一为基础，加上[工作负载示例](../deploy/helm/hiroute/examples/workloads.yaml)或[无 WAL 示例](../deploy/helm/hiroute/examples/stateless.yaml)和实际镜像、Secret 引用、endpoint 的部署 values。禁止同时填写两种 PG 配置。WAL 模式初次分配卷时设置 `postgresql.bundled.storage`、`management.storage`、`gateway.wal` 的 `size` 和可选 `storageClassName`，direct 模式只需 Management 的状态卷。各服务的 `resources` 以及 Gateway 的 `replaySizeLimit`、`contentSizeLimit` 可按容量调整。已创建的 StatefulSet claim template 不可直接通过 Helm 改大小或存储类。后续扩容由支持扩容的存储方逐卷执行，并核对保留卷的绑定。重建 StatefulSet 涉及 WAL 接管，不能把修改 values 当成接管操作。
 
 ## 运行身份与 Redis 内容加密
 
@@ -135,6 +135,33 @@ k get endpointslices -l kubernetes.io/service-name=hiroute-gateway -o wide
 核对客户端 ClusterIP 只有已验收并处于 Ready 的两个 Pod endpoint 后，再开放客户端入口。将验收阶段配置记入实际部署源。新替换的 Pod 没有流量标签。同 Pod 容器重启会保留 Pod 标签，运维须按实际进程/producer 监控 restart、授权和持久 ACK，异常时应关闭 Service 流量并重新验收。Chart 通过 Service selector 控制正常入口，集群访问策略还需阻止绕过入口的直连。
 
 需要持续跟踪同 Pod 重启时，按[受信执行器流程](enterprise-wal-registration.zh-CN.md#4-启用自动登记与热刷新)把外部权威 ConfigMap 转为 v2。在关闭流量的窗口内以 `phase=gateway,management.walAuthority=reload` 启用热刷新，保留 `/state/runtime/wal-authority-checkpoint.json` 所在卷。仅受信执行器可以运行 registrar `watch`。v2 权威发布、热刷新、替换 holder 的围栏与接管以及恢复后的持久 ACK 都应验收。更换 Pod 前保留旧进程、PVC/PV、控制代和必要的独立接管证明。
+
+### 无 WAL 的 direct 用量投递
+
+需要无 per-Pod WAL 卷时，使用 `gateway.usageDelivery: direct` 和
+`management.walAuthority: direct`，两项必须同时设置。Chart 会渲染普通
+`Deployment`，默认 2 个副本，可通过 `gateway.replicas` 调整。每个 Gateway
+使用有界内存缓冲区异步调用 Management 的 `ReportUsageBatch`，默认上限为
+32 MiB 和 4096 个批次。可以设置 `gateway.directUsage.maxBufferBytes`、
+`gateway.directUsage.maxBufferBatches` 及 `gateway.directUsage.metricsPort`。
+
+direct 模式不创建 `hiroute-gateway-headless`、Gateway WAL PVC、
+`hiroute-wal-authority` ConfigMap、`hiroute-wal-registrar` 或 `pods/exec`
+权限。`serving` 阶段的 Deployment Pod 会直接带上
+`hiroute.io/traffic: accepted`，滚动更新后自动接收流量。Management 的
+`sync.json` 使用 `direct_usage: true`，Tier 2 managed capture 仍然开启。
+
+```sh
+apply_phase --set phase=management,management.walAuthority=direct --set-string bootstrap.runId=""
+k rollout status deployment/hiroute-management --timeout=5m
+apply_phase --set phase=serving,management.walAuthority=direct
+k rollout status deployment/hiroute-gateway --timeout=5m
+```
+
+可从 [`examples/stateless.yaml`](../deploy/helm/hiroute/examples/stateless.yaml)
+开始。direct 投递接受进程崩溃、关闭期间管理端不可达以及缓冲区耗尽造成的有限丢失，
+应根据预期突发量设置缓冲上限并观察 direct 用量指标。该模式无需执行 WAL 登记、
+PVC 归属核对或手工 Pod 流量标签更新。
 
 ### 可选的 WAL 用量指标
 

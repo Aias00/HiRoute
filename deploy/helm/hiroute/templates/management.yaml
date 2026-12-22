@@ -2,7 +2,8 @@
 {{- $management := .Values.management }}
 {{- $claim := default "hiroute-management-state" $management.storage.existingClaim }}
 {{- $rbac := printf "%s-hiroute-tokenreview" .Release.Namespace }}
-{{- $wal := ne $management.walAuthority "sync-only" }}
+{{- $wal := has $management.walAuthority (list "static" "reload") }}
+{{- $direct := eq $management.walAuthority "direct" }}
 {{- $sync := dict
     "listen" "0.0.0.0:7443"
     "protection_key_file" "/run/roots/protection.key"
@@ -19,6 +20,10 @@
 -}}
 {{- if $wal -}}
   {{- $_ := set $sync "usage_authority_file" "/run/authority/wal-authority.json" -}}
+  {{- $_ := set $sync "tier2" (dict "managed_capture" true "max_batch_records" 128 "max_batch_bytes" 4194304 "max_in_flight" 8 "timeout_ms" 3000) -}}
+{{- end -}}
+{{- if $direct -}}
+  {{- $_ := set $sync "direct_usage" true -}}
   {{- $_ := set $sync "tier2" (dict "managed_capture" true "max_batch_records" 128 "max_batch_bytes" 4194304 "max_in_flight" 8 "timeout_ms" 3000) -}}
 {{- end -}}
 {{- if eq $management.walAuthority "reload" -}}

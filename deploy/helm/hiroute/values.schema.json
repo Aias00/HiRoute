@@ -97,7 +97,7 @@
         "rootsSecret": {"$ref": "#/definitions/optionalName"},
         "storage": {"$ref": "#/definitions/storage"},
         "resources": {"$ref": "#/definitions/resources"},
-        "walAuthority": {"enum": ["sync-only", "static", "reload"]}
+        "walAuthority": {"enum": ["sync-only", "static", "reload", "direct"]}
       }
     },
     "walRegistrar": {
@@ -120,10 +120,12 @@
     "gateway": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["image", "imagePullPolicy", "wal", "replaySizeLimit", "contentSizeLimit", "resources"],
+      "required": ["image", "imagePullPolicy", "usageDelivery", "wal", "replaySizeLimit", "contentSizeLimit", "resources"],
       "properties": {
         "image": {"$ref": "#/definitions/appImage"},
         "imagePullPolicy": {"$ref": "#/definitions/pullPolicy"},
+        "usageDelivery": {"enum": ["direct", "wal"]},
+        "replicas": {"type": "integer", "minimum": 1, "maximum": 2147483647},
         "wal": {
           "type": "object",
           "additionalProperties": false,
@@ -132,6 +134,15 @@
             "metricsPort": {"type": "integer", "anyOf": [{"const": 0}, {"minimum": 1024, "maximum": 65535, "not": {"const": 8317}}]},
             "storageClassName": {"$ref": "#/definitions/optionalName"},
             "size": {"$ref": "#/definitions/capacity"}
+          }
+        },
+        "directUsage": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "metricsPort": {"type": "integer", "anyOf": [{"const": 0}, {"minimum": 1024, "maximum": 65535, "not": {"const": 8317}}]},
+            "maxBufferBytes": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+            "maxBufferBatches": {"type": "integer", "minimum": 1, "maximum": 2147483647}
           }
         },
         "replaySizeLimit": {"$ref": "#/definitions/capacity"},

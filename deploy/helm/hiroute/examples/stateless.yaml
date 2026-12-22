@@ -1,0 +1,19 @@
+# Stateless Gateway overlay. Combine with a PostgreSQL example and the
+# workload credentials before promoting the release to serving.
+management:
+  walAuthority: direct
+  tlsSecret: hiroute-management-tls
+  caConfigMap: hiroute-management-ca
+  rootsSecret: hiroute-management-roots
+gateway:
+  usageDelivery: direct
+  replicas: 2
+  directUsage:
+    metricsPort: 0
+    maxBufferBytes: 33554432
+    maxBufferBatches: 4096
+redis:
+  url: rediss://redis.example.internal:6379/0
+  username: hiroute-gateway
+  prefix: "hiroute:enterprise:main:"
+  existingSecret: hiroute-redis-gateway
