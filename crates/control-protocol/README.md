@@ -394,7 +394,7 @@ or an exact static tuple assignment, plus possible unknown volatile evidence.
 A holder grant must join trusted WAL volume ownership; its first process/tuple
 binding commits with the live Gateway session check. Changes require revocation and
 a new authorization ID. Announcements never declare measured loss counts or
-create execution authority. Every call uses the same projected token, fresh bound-Pod review,
+create execution authority. Every call uses the same projected token, bounded-freshness bound-Pod review,
 arrival deadline and rotating TLS connection as control RPCs. A missing optional
 service is unimplemented, never a fallback into the usage/accounting service.
 

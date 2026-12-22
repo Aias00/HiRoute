@@ -205,7 +205,7 @@ observation directory outside an intentionally exhausted WAL filesystem.
 
 
 The separately optional `InternalServices::tier2` carries existing content,
-lifecycle and gap envelopes through `tier2::wire::service`. It shares fresh
+lifecycle and gap envelopes through `tier2::wire::service`. It shares the configured positive-review cache,
 TokenReview, TLS rotation, arrival deadlines and shutdown, and does not extend
 `ManagementHandlers` or frozen `GatewayControl`. Production sender wiring and
 explicit volume/holder grants are documented in

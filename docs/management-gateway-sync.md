@@ -230,7 +230,8 @@ producer bindings and revocations are retained across revisions. A management
 receiver checkpoints the accepted revision on its private state PVC and switches
 the usage and loss authority atomically after admitted commits drain. An unreadable,
 invalid, stale or contradictory projection fences those receivers. For v2, each
-commit also requires a freshly reviewed workload and the exact active, confirmed
+commit also requires a workload verified within the configured authentication
+cache lifetime and the exact active, confirmed
 PG session in the current accounting epoch. Pending reports keep their original
 coordinates while the current authorized process replays them. Accounting epoch
 changes follow [management epoch recovery](management-pg-recovery.md#promote-a-restored-management-epoch).

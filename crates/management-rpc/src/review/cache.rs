@@ -2,7 +2,7 @@
 use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Local performance bounds, independent of unverified JWT claims.
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -134,6 +134,7 @@ pub(super) struct CachedBearer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn identity() -> WorkloadIdentity {
         WorkloadIdentity {
