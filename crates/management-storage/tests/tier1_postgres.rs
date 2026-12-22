@@ -249,7 +249,7 @@ async fn direct_commit_is_out_of_order_idempotent_and_loss_tolerant() {
     );
 
     let retry = runtime
-        .commit_direct_tier1_batch(WS, EPOCH, &batch)
+        .commit_direct_tier1_batch(DIRECT_WS, DIRECT_EPOCH, &batch)
         .await
         .unwrap();
     assert_eq!(retry.committed.len(), response.committed.len());
@@ -262,7 +262,6 @@ async fn direct_commit_is_out_of_order_idempotent_and_loss_tolerant() {
     conflict.bundle_version.as_mut().unwrap().bundle_revision = 3;
     let conflict = ReportUsageBatchRequest {
         instance: None,
-        control_epoch: EPOCH.into(),
         control_epoch: DIRECT_EPOCH.into(),
         batch_id: content_addressed_batch_id(DIRECT_WS, DIRECT_EPOCH, &[conflict.clone()]),
         records: vec![conflict],
