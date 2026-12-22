@@ -422,8 +422,16 @@ async fn positive_review_cache_reuses_pod_identity_but_not_denials_or_changed_sc
     assert_eq!(api.count("expired").entered, 2);
     let effects = harness.effects.count();
     assert!(matches!(
-        call(&mut harness.client, false, "valid", Some(instance()), Some(Duration::ZERO))
-            .await.unwrap_err().code(),
+        call(
+            &mut harness.client,
+            false,
+            "valid",
+            Some(instance()),
+            Some(Duration::ZERO)
+        )
+        .await
+        .unwrap_err()
+        .code(),
         Code::DeadlineExceeded | Code::Cancelled
     ));
     assert_eq!(harness.effects.count(), effects);
