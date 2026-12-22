@@ -6,6 +6,15 @@ use crate::server::remote::bundle::{SessionIdentity, SessionIdentityKeys, Shared
 use crate::shared_redis::{RedisScript, RedisValue, SharedRedis};
 use crate::shared_state::{SessionFamily, SessionKeys};
 
+use std::sync::LazyLock;
+
+static PREPARE_SCRIPT: LazyLock<RedisScript> =
+    LazyLock::new(|| RedisScript::new(include_str!("prepare.lua")));
+static WRITE_SCRIPT: LazyLock<RedisScript> =
+    LazyLock::new(|| RedisScript::new(include_str!("write.lua")));
+static READ_SCRIPT: LazyLock<RedisScript> =
+    LazyLock::new(|| RedisScript::new(include_str!("read.lua")));
+
 const IDLE_TTL: Duration = Duration::from_secs(60 * 60);
 const STATE_WAIT: Duration = Duration::from_millis(150);
 
@@ -322,7 +331,7 @@ impl ReasoningStore {
         };
         let result = redis
             .eval(
-                &RedisScript::new(include_str!("prepare.lua")),
+                &PREPARE_SCRIPT,
                 &keys,
                 &args,
                 &op_id,
@@ -400,13 +409,7 @@ impl ReasoningStore {
             return;
         };
         let result = redis
-            .eval(
-                &RedisScript::new(include_str!("write.lua")),
-                &keys,
-                &args,
-                &op_id,
-                &execution,
-            )
+            .eval(&WRITE_SCRIPT, &keys, &args, &op_id, &execution)
             .await;
         if matches!(result, Ok(RedisValue::Integer(-1))) {
             self.revoke_scope(scope);
@@ -658,13 +661,7 @@ async fn read_address(
         outcome: crate::shared_redis::RedisOutcome::NotExecuted,
     })?;
     redis
-        .eval(
-            &RedisScript::new(include_str!("read.lua")),
-            &keys,
-            args,
-            "reasoning-read-v1",
-            execution,
-        )
+        .eval(&READ_SCRIPT, &keys, args, "reasoning-read-v1", execution)
         .await
 }
 

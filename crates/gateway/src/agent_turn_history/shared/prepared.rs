@@ -1,5 +1,8 @@
 //! Prepared candidates are generated output, never downstream delivery evidence.
 use super::*;
+
+static PREPARED_SCRIPT: LazyLock<RedisScript> =
+    LazyLock::new(|| RedisScript::new(include_str!("prepared.lua")));
 use crate::agent_turn_history::boundary::BoundaryEvidence;
 use crate::server::core_runtime::model_ir::ModelStreamEventV1;
 use serde::Serialize;
@@ -185,10 +188,10 @@ impl SharedHistoryLease {
         };
         let mut keys = self.keys.to_vec();
         keys.push(format!("{}:prepared", self.keys[0]));
-        let script = RedisScript::new(include_str!("prepared.lua"));
+        let script = &*PREPARED_SCRIPT;
         let result = self
             .redis
-            .eval(&script, &keys, &prepared.args, &prepared.op_id, execution)
+            .eval(script, &keys, &prepared.args, &prepared.op_id, execution)
             .await;
         let result = match result {
             Err(error)
@@ -197,7 +200,7 @@ impl SharedHistoryLease {
                     && self.identity.writable_for(&self.version) =>
             {
                 self.redis
-                    .eval(&script, &keys, &prepared.args, &prepared.op_id, execution)
+                    .eval(script, &keys, &prepared.args, &prepared.op_id, execution)
                     .await
             }
             result => result,

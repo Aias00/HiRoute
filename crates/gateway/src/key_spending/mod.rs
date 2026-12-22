@@ -12,7 +12,14 @@ use hiroute_domain::{
     PortResult,
 };
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, LazyLock},
+};
+
+static SPENDING_SCRIPT: LazyLock<RedisScript> = LazyLock::new(|| RedisScript::new(redis::SCRIPT));
+static ESTIMATE_SCRIPT: LazyLock<RedisScript> =
+    LazyLock::new(|| RedisScript::new("return redis.call('HGET',KEYS[1],'estimate')"));
 
 use hiroute_control_protocol::snapshots::{
     KEY_SPENDING_SNAPSHOT_SCHEMA_V1 as SCHEMA, KeySpendingBindingV1 as Binding,
@@ -178,7 +185,7 @@ impl Authority {
             .collect::<Vec<_>>();
         let result = redis
             .eval(
-                &RedisScript::new(redis::SCRIPT),
+                &SPENDING_SCRIPT,
                 &self.keys(account, id, redis),
                 &args,
                 id,
@@ -289,13 +296,7 @@ impl AsyncKeySpendAuthority for Authority {
         let keys = self.keys(account, id, redis);
         let charge = if let KeySpendSettlementV1::Usage { usage } = settlement {
             let estimate = redis
-                .eval(
-                    &RedisScript::new("return redis.call('HGET',KEYS[1],'estimate')"),
-                    &[keys[1].clone()],
-                    &[],
-                    "read",
-                    scope,
-                )
+                .eval(&ESTIMATE_SCRIPT, &[keys[1].clone()], &[], "read", scope)
                 .await
                 .map_err(|_| unavailable())?;
             match estimate {

@@ -1,5 +1,8 @@
 //! Promotion records a proven local hop completion, never peer consumption.
 use super::*;
+
+static DELIVERY_SCRIPT: LazyLock<RedisScript> =
+    LazyLock::new(|| RedisScript::new(include_str!("delivery.lua")));
 use hiroute_gateway_core::transport::ResponseWriteCompletion;
 
 const PROMOTION_TIMEOUT: Duration = Duration::from_millis(200);
@@ -37,14 +40,14 @@ impl SharedHistoryLease {
             if scope.ensure_active().is_err() || !identity.writable_for(&version) {
                 return;
             }
-            let script = RedisScript::new(include_str!("delivery.lua"));
-            let result = redis.eval(&script, &keys, &args, &operation, &scope).await;
+            let script = &*DELIVERY_SCRIPT;
+            let result = redis.eval(script, &keys, &args, &operation, &scope).await;
             if result.is_err_and(|error| error.outcome == RedisOutcome::Unknown)
                 && scope.ensure_active().is_ok()
                 && identity.writable_for(&version)
             {
                 // Only the exact stable promotion identity and frozen metadata retry.
-                let _ = redis.eval(&script, &keys, &args, &operation, &scope).await;
+                let _ = redis.eval(script, &keys, &args, &operation, &scope).await;
             }
         });
     }

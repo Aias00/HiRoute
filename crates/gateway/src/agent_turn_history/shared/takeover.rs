@@ -1,5 +1,8 @@
 //! Latest-candidate takeover. Association proof is separate from local-hop delivery.
 use super::*;
+
+static TAKEOVER_SCRIPT: LazyLock<RedisScript> =
+    LazyLock::new(|| RedisScript::new(include_str!("takeover.lua")));
 use crate::agent_turn_history::projection::AnalyzedRequest;
 use crate::runtime_fingerprint::FingerprintMode;
 use crate::server::core_runtime::model_ir::ModelRequestIRV1;
@@ -73,7 +76,7 @@ impl SharedHistoryLease {
             let value = self
                 .redis
                 .eval(
-                    &RedisScript::new(include_str!("takeover.lua")),
+                    &TAKEOVER_SCRIPT,
                     &keys,
                     &self.identity_args(),
                     "takeover-read",

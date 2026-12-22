@@ -15,6 +15,15 @@ mod prepared;
 #[path = "shared/takeover.rs"]
 mod takeover;
 
+use std::sync::LazyLock;
+
+static READ_SCRIPT: LazyLock<RedisScript> =
+    LazyLock::new(|| RedisScript::new(include_str!("shared/read.lua")));
+static CAS_SCRIPT: LazyLock<RedisScript> =
+    LazyLock::new(|| RedisScript::new(include_str!("shared/cas.lua")));
+static GAP_SCRIPT: LazyLock<RedisScript> =
+    LazyLock::new(|| RedisScript::new(include_str!("shared/gap.lua")));
+
 const SLOT_COUNT: usize = 64;
 const OP_WINDOW: usize = 64;
 const WRITE_WINDOW: Duration = Duration::from_secs(5);
@@ -256,13 +265,7 @@ impl SharedHistoryLease {
         let args = self.identity_args();
         let value = self
             .redis
-            .eval(
-                &RedisScript::new(include_str!("shared/read.lua")),
-                &self.keys,
-                &args,
-                "read",
-                execution,
-            )
+            .eval(&READ_SCRIPT, &self.keys, &args, "read", execution)
             .await?;
         // Bad remote metadata is a positive rejection, never an offline cache hint.
         Ok(Self::validated_read(
@@ -407,10 +410,10 @@ impl SharedHistoryLease {
         if !self.identity.writable_for(&self.version) {
             return false;
         }
-        let script = RedisScript::new(include_str!("shared/cas.lua"));
+        let script = &*CAS_SCRIPT;
         let result = self
             .redis
-            .eval(&script, &self.keys, &args, &op_id, execution)
+            .eval(script, &self.keys, &args, &op_id, execution)
             .await;
         let result = match result {
             Err(error) if error.outcome == RedisOutcome::Unknown => {
@@ -418,7 +421,7 @@ impl SharedHistoryLease {
                     return false;
                 }
                 self.redis
-                    .eval(&script, &self.keys, &args, &op_id, execution)
+                    .eval(script, &self.keys, &args, &op_id, execution)
                     .await
             }
             other => other,
@@ -593,15 +596,7 @@ async fn mark_gap(
         return;
     };
     let args = [ttl.as_millis().min(2_147_483_647).to_string().into_bytes()];
-    let _ = redis
-        .eval(
-            &RedisScript::new(include_str!("shared/gap.lua")),
-            keys,
-            &args,
-            &op,
-            execution,
-        )
-        .await;
+    let _ = redis.eval(&GAP_SCRIPT, keys, &args, &op, execution).await;
 }
 
 #[cfg(test)]
