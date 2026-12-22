@@ -2,9 +2,11 @@
 //! active accounting epoch. Producer ownership and recovery quarantine belong to the receiver.
 mod admission;
 mod billing;
+mod direct;
 pub mod loss;
 pub use billing::BilledAttempt;
 pub(crate) use billing::bill_records;
+pub use direct::content_addressed_batch_id;
 use std::collections::{BTreeMap, BTreeSet};
 
 use hiroute_control_protocol::v1::{

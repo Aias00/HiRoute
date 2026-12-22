@@ -14,6 +14,38 @@ pub struct Tier2HolderGrant {
 }
 
 impl PgTier2Store {
+    /// Materialize a holder grant from a freshly TokenReview-verified workload.
+    /// Direct delivery has no WAL claim or volume identity to preload, so the
+    /// verified workload tuple is the complete durable authorization boundary.
+    pub async fn ensure_direct_holder_grant(
+        &self,
+        instance: &InstanceIdentity,
+        channel: Tier2Channel,
+    ) -> Result<Tier2HolderGrant, Error> {
+        let digest = CanonicalDigest::of(&(
+            &self.workspace,
+            &self.epoch,
+            &instance.namespace,
+            &instance.service_account,
+            &instance.pod_name,
+            &instance.pod_uid,
+            channel.as_str(),
+        ))
+        .map_err(storage)?;
+        let grant = Tier2HolderGrant {
+            authorization_id: format!("direct:{digest}"),
+            claim_uid: format!("direct:{digest}"),
+            namespace: instance.namespace.clone(),
+            service_account: instance.service_account.clone(),
+            pod_name: instance.pod_name.clone(),
+            pod_uid: instance.pod_uid.clone(),
+            channels: vec![channel],
+        };
+        self.install_holder_grants(std::slice::from_ref(&grant), &[])
+            .await?;
+        Ok(grant)
+    }
+
     /// Startup policy installation uses the admitted repository's existing
     /// driver; no nested runtime or new database configuration is created.
     pub fn install_holder_grants_blocking(

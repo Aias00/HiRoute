@@ -2,7 +2,10 @@
 use hiroute_control_protocol::v1::{
     BundleVersion, ReportUsageBatchRequest, UsageRecord, UsageStream,
 };
-use hiroute_management_storage::{PgConfig, PgPool, tier1::ReportError};
+use hiroute_management_storage::{
+    PgConfig, PgPool,
+    tier1::{ReportError, content_addressed_batch_id},
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -192,6 +195,79 @@ async fn commit_retry_conflict_hole_and_restart() {
         after.commit_tier1_batch(WS, "old", &both).await,
         Err(ReportError::WrongScope)
     ));
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated, disposable PostgreSQL 16.16 fixture"]
+async fn direct_commit_is_out_of_order_idempotent_and_loss_tolerant() {
+    let manifest: Value = serde_json::from_slice(
+        &std::fs::read(std::env::var("HIROUTE_PG_FIXTURE_MANIFEST").unwrap()).unwrap(),
+    )
+    .unwrap();
+    let config = |name: &str| -> PgConfig {
+        serde_json::from_slice(&std::fs::read(manifest["configs"][name].as_str().unwrap()).unwrap())
+            .unwrap()
+    };
+    let migration = PgPool::open(config("migrate")).await.unwrap();
+    migration.bootstrap("hiroute_runtime").await.unwrap();
+    migration.install_tier1_schema().await.unwrap();
+    let runtime = PgPool::open(config("runtime")).await.unwrap();
+    let records = vec![relation(3, "third"), relation(1, "first")];
+    let batch = ReportUsageBatchRequest {
+        instance: None,
+        control_epoch: EPOCH.into(),
+        batch_id: content_addressed_batch_id(WS, EPOCH, &records),
+        records: records.clone(),
+    };
+    let response = runtime
+        .commit_direct_tier1_batch(WS, EPOCH, &batch)
+        .await
+        .unwrap();
+    assert_eq!(response.committed[0].through_sequence, 3);
+    assert_eq!(
+        runtime
+            .tier1_request_records(WS, EPOCH, "request-example")
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let retry = runtime
+        .commit_direct_tier1_batch(WS, EPOCH, &batch)
+        .await
+        .unwrap();
+    assert_eq!(retry.committed.len(), response.committed.len());
+    assert_eq!(
+        retry.committed[0].through_sequence,
+        response.committed[0].through_sequence
+    );
+
+    let mut conflict = relation(3, "third");
+    conflict.bundle_version.as_mut().unwrap().bundle_revision = 3;
+    let conflict = ReportUsageBatchRequest {
+        instance: None,
+        control_epoch: EPOCH.into(),
+        batch_id: content_addressed_batch_id(WS, EPOCH, &[conflict.clone()]),
+        records: vec![conflict],
+    };
+    assert!(matches!(
+        runtime
+            .commit_direct_tier1_batch(WS, EPOCH, &conflict)
+            .await,
+        Err(ReportError::DataLoss)
+    ));
+
+    let db = runtime.get().await.unwrap();
+    let loss_tolerant: bool = db
+        .query_one(
+            "SELECT loss_tolerant FROM tier1_stream WHERE workspace=$1 AND control_epoch=$2 AND producer_epoch=$3 AND stream=$4",
+            &[&WS, &EPOCH, &"producer-a", &(UsageStream::RunRelation as i32)],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(loss_tolerant);
 }
 
 #[derive(serde::Deserialize)]

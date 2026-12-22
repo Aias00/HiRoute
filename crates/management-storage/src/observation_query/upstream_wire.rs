@@ -236,7 +236,7 @@ impl PgUpstreamWireStore {
             super::fence::content_write(&tx, &self.workspace, &self.epoch, &request_id).await?;
             // Authorize the persisted producer rather than caller-supplied WAL
             // coordinates, under the same transaction and live holder fence.
-            let origin = tx.query_opt("SELECT e.record FROM tier1_event e JOIN tier1_stream s ON s.id=e.stream_id WHERE s.workspace=$1 AND s.control_epoch=$2 AND s.stream=1 AND e.request_id=$3 AND e.sequence<=s.through_sequence AND octet_length(e.record)>0 ORDER BY e.stream_id,e.sequence LIMIT 1", &[&self.workspace,&self.epoch,&request_id]).await.map_err(storage)?.ok_or(Error::NotFound)?;
+            let origin = tx.query_opt("SELECT e.record FROM tier1_event e JOIN tier1_stream s ON s.id=e.stream_id WHERE s.workspace=$1 AND s.control_epoch=$2 AND s.stream=1 AND e.request_id=$3 AND (s.loss_tolerant OR e.sequence<=s.through_sequence) AND octet_length(e.record)>0 ORDER BY e.stream_id,e.sequence LIMIT 1", &[&self.workspace,&self.epoch,&request_id]).await.map_err(storage)?.ok_or(Error::NotFound)?;
             let raw: Vec<u8> = origin.get(0);
             let record = UsageRecord::decode(raw.as_slice()).map_err(|_|Error::Corrupt)?;
             if record.bundle_version.as_ref().is_none_or(|v| !hiroute_control_protocol::bundles::same_version(v,source)) || !authorize_origin(&record) { return Err(Error::Unauthorized); }
