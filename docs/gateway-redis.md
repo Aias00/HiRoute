@@ -187,6 +187,13 @@ unresolved occupancy; management owns reconciliation and eventual retired-period
 record retention. The pending index reaps at most 32 unsent leases per admission;
 it never scans unrelated sessions or completed history.
 
+[Retired-period pruning](management-postgres.md#prune-retired-key-reservations)
+uses the existing reservation index separately from request processing. It
+removes only settled or released records closed for at least seven days after
+checking that the period has expired. Expired periods cannot admit a replayed
+reserve. Once the original receipt is pruned, a repeated charge cannot be
+confirmed as a duplicate and is refused. No financial key receives a TTL.
+
 The Gateway port explicitly awaits reserve, send intent and settlement. Guard Drop
 only enqueues a bounded local cleanup descriptor and preserves exact Usage/Unsent
 proof when an acknowledgement is interrupted. Queue loss/fullness never releases

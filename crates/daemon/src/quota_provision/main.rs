@@ -16,7 +16,7 @@ use std::{io::Read, path::PathBuf, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Parser)]
-#[command(about = "Provision or verify a management-authorized Key spending ledger")]
+#[command(about = "Provision, verify or prune a management-authorized Key spending ledger")]
 struct Arguments {
     #[arg(long)]
     config: PathBuf,
@@ -25,8 +25,14 @@ struct Arguments {
     #[arg(long)]
     grant_id: String,
     /// Publish the verified period to T07 only after Redis acknowledges success.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "prune_retired")]
     publish: bool,
+    /// Prune ordinary terminal reservations from an authorized retired period.
+    #[arg(long, conflicts_with = "publish")]
+    prune_retired: bool,
+    /// Opaque next_cursor from a previous retired-period pruning receipt.
+    #[arg(long, requires = "prune_retired")]
+    cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -87,6 +93,22 @@ async fn provision(args: Arguments) -> Result<Value, String> {
     let pool = PgPool::open(config.postgres)
         .await
         .map_err(|e| e.to_string())?;
+    if args.prune_retired {
+        // This path never claims issuance authority or publishes a period.
+        let claim = pool
+            .retired_quota_provision(
+                &workspace,
+                &args.grant_id,
+                &settings.endpoint,
+                redis.prefix(),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let scope = ExecutionScope::new(Instant::now() + allowance, CancellationToken::new());
+        return redis::prune_retired(&redis, &scope, &workspace, claim, args.cursor.as_deref())
+            .await
+            .map_err(|e| e.to_string());
+    }
     // No Redis write until PostgreSQL acknowledges consumption of the one-shot grant.
     let claim = pool
         .claim_quota_provision(
@@ -109,4 +131,34 @@ async fn provision(args: Arguments) -> Result<Value, String> {
         receipt["period_published"] = Value::Bool(true);
     }
     Ok(receipt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retired_pruning_cannot_publish_or_accept_a_cursor_on_the_issuance_path() {
+        let base = [
+            "quota",
+            "--config",
+            "/tmp/synthetic.json",
+            "--workspace",
+            "workspace",
+            "--grant-id",
+            "grant",
+        ];
+        assert!(
+            Arguments::try_parse_from(base.into_iter().chain(["--prune-retired"]))
+                .unwrap()
+                .prune_retired
+        );
+        assert!(
+            Arguments::try_parse_from(base.into_iter().chain(["--prune-retired", "--publish"]))
+                .is_err()
+        );
+        assert!(
+            Arguments::try_parse_from(base.into_iter().chain(["--cursor", "anything"])).is_err()
+        );
+    }
 }

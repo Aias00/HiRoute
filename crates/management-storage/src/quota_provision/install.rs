@@ -146,6 +146,13 @@ impl PgPool {
         )
         .await
         .map_err(PgError::database)?;
+        tx.batch_execute(
+            &include_str!("retired.sql")
+                .replace("{schema}", &format!("\"{schema}\""))
+                .replace("{control_schema}", &format!("\"{control}\"")),
+        )
+        .await
+        .map_err(PgError::database)?;
         // Companion objects never inherit the control schema's broad runtime
         // DML defaults. Explicit revocation also covers prior direct grants.
         // Both financial roles call runtime_schema: read its two marker columns
@@ -162,6 +169,7 @@ impl PgPool {
                 ON "{schema}".quota_provision_grants TO "{authorizer_role}";
             GRANT EXECUTE ON FUNCTION "{schema}".quota_lock_workspace(text) TO "{provisioner_role}","{authorizer_role}";
             GRANT EXECUTE ON FUNCTION "{schema}".quota_publish_verified_period(text,text) TO "{provisioner_role}";
+            GRANT EXECUTE ON FUNCTION "{schema}".quota_retired_workspace(text,text) TO "{provisioner_role}";
             GRANT USAGE ON SCHEMA "{control}" TO "{provisioner_role}","{authorizer_role}";
             GRANT SELECT(singleton,version) ON "{control}".management_bootstrap TO "{provisioner_role}","{authorizer_role}";
             GRANT SELECT(singleton,version) ON "{control}".control_repository_meta TO "{provisioner_role}","{authorizer_role}";

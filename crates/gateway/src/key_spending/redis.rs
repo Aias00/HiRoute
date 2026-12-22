@@ -12,10 +12,12 @@ local function typ(key, expected)
 end
 if not typ(KEYS[1],'hash') or not typ(KEYS[2],'hash') or not typ(KEYS[3],'zset') or not typ(KEYS[4],'set') then return -1 end
 local state = redis.call('HGET',KEYS[2],'state')
+local t = redis.call('TIME')
+local now = tonumber(t[1])*1000 + math.floor(tonumber(t[2])/1000)
 -- An Unsent cancellation may overtake reserve. Persist closure before returning,
 -- even if admission has not observed a management-provisioned account yet.
 if action == 'unsent' and not state then
-  redis.call('HSET',KEYS[2],'state','released','amount','0','settlement',ARGV[7])
+  redis.call('HSET',KEYS[2],'state','released','amount','0','settlement',ARGV[7],'closed_at_ms',now)
   redis.call('SADD',KEYS[4],KEYS[2])
   return 1
 end
@@ -26,8 +28,6 @@ local occupied = tonumber(redis.call('HGET',KEYS[1],'occupied'))
 local spent = tonumber(redis.call('HGET',KEYS[1],'spent'))
 if not available or not occupied or not spent or available > max_charge or available < -max_balance
    or occupied < 0 or occupied > max_charge or spent < 0 or spent > max_balance then return -1 end
-local t = redis.call('TIME')
-local now = tonumber(t[1])*1000 + math.floor(tonumber(t[2])/1000)
 local function release(key, amount)
   redis.call('HINCRBY',KEYS[1],'available',amount)
   redis.call('HINCRBY',KEYS[1],'occupied',-amount)

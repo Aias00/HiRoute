@@ -16,7 +16,29 @@ mod imported;
 pub(crate) mod read_install;
 pub use fresh::{QuotaAuthorizationReceipt, QuotaBudgetWitness};
 pub(crate) mod install;
+mod retired;
 pub use imported::{ImportedQuotaHold, ImportedQuotaOpening, QuotaImportBinding};
+
+#[derive(Clone, Copy)]
+enum ClaimMode {
+    Opening,
+    Retired,
+}
+
+impl ClaimMode {
+    fn validate_period(
+        self,
+        claimed: bool,
+        now: u64,
+        expires_at: u64,
+    ) -> Result<(), QuotaProvisionError> {
+        match self {
+            Self::Opening if now < expires_at => Ok(()),
+            Self::Retired if claimed && now >= expires_at => Ok(()),
+            _ => Err(QuotaProvisionError::InvalidGrant),
+        }
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -147,7 +169,13 @@ impl PgPool {
         }
         tokio::time::timeout(
             Duration::from_millis(self.config.statement_timeout_ms),
-            self.claim_quota_provision_in(workspace, grant_id, redis_target, redis_prefix),
+            self.claim_quota_provision_in(
+                workspace,
+                grant_id,
+                redis_target,
+                redis_prefix,
+                ClaimMode::Opening,
+            ),
         )
         .await
         .map_err(|_| QuotaProvisionError::Unavailable)?
@@ -159,6 +187,7 @@ impl PgPool {
         grant_id: &str,
         redis_target: &str,
         redis_prefix: &str,
+        mode: ClaimMode,
     ) -> Result<QuotaProvisionClaim, QuotaProvisionError> {
         use QuotaProvisionError as Error;
         self.probe().await.map_err(|error| match error {
@@ -263,11 +292,16 @@ impl PgPool {
             .map_err(|_| Error::Unavailable)?
             .try_get::<_, i64>(0)
             .map_err(|_| Error::Unavailable)?;
-        if u64::try_from(now).map_err(|_| Error::Unavailable)? >= grant.expires_at_unix_ms {
-            return Err(Error::InvalidGrant);
-        }
         let claimed: bool = row.try_get(2).map_err(|_| Error::InvalidGrant)?;
-        if !claimed {
+        mode.validate_period(
+            claimed,
+            u64::try_from(now).map_err(|_| Error::Unavailable)?,
+            grant.expires_at_unix_ms,
+        )?;
+        if matches!(mode, ClaimMode::Retired) {
+            retired::require_workspace(&tx, &companion, workspace, &grant.control_epoch).await?;
+        }
+        if matches!(mode, ClaimMode::Opening) && !claimed {
             let changed = tx.execute(
                 &format!("UPDATE \"{companion}\".quota_provision_grants SET claimed=true WHERE grant_id=$1 AND claimed=false"),
                 &[&grant_id],

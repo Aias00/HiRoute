@@ -512,6 +512,41 @@ occupancy. The command performs a single operation and schedules no renewal.
 再确认正常 Plan 与员工授权已经发布。旧的不带该参数调用仍只输出开账回执。
 此命令不会按策略金额补款或自动续期。
 
+### Prune retired Key reservations
+
+Schedule the following maintenance operation for each previously claimed
+ordinary grant. Rerun the quota bootstrap above with the original roles to
+install the epoch check. Use a separate Redis maintenance ACL scoped to the
+ledger prefix. In addition to TLS connection and script execution, it needs
+`TIME`, `TYPE`, `PTTL`, `HGET`, `SSCAN`, `SCARD`, `SISMEMBER`, `ZSCORE`,
+`SREM` and `DEL`. Keep the management balance reader read-only.
+
+```sh
+hiroute-quota-provision --config /run/hiroute/quota-maintenance.json \
+  --workspace enterprise/example --grant-id opening-2026-12 --prune-retired
+```
+
+Repeat with the returned `--cursor "$next_cursor"` until `scan_complete` is
+true. Each call checks up to 32 members and returns the counts `inspected`,
+`removed` and `retained`. Restart a scan from the beginning after a lost
+receipt. Schedule another pass as more records age out. The command has no
+resident timer and cannot be combined with `--publish`.
+
+PostgreSQL must confirm the original grant, endpoint, prefix, current
+definition and ready control epoch. Both database and Redis time must have
+reached the grant expiry. Redis removes a reservation hash and its set
+membership together only for `settled` or `released` records with a trusted
+close time at least seven days old. Pending entries, sent or unknown outcomes,
+imports and legacy tombstones without a close time remain. Balances, the
+consumed grant and reconciliation flags are preserved. After removal, an old
+usage retry is rejected and cannot charge again. Keep cleanup paused during
+backup or epoch recovery alongside the other ledger writers.
+
+周期过期且记录进入终态满七天后，运维任务可用 `--prune-retired` 分页清理普通授权的
+已结算或已释放记录。每次最多检查 32 条，按返回的 `next_cursor` 继续至
+`scan_complete`。保留待发送、已发送、结果未知以及无法证明关闭时间的记录。
+清理不会自动启动，请按授权周期安排定时任务，备份和恢复期间暂停。
+
 ### Read enterprise Key balances
 
 The existing `hiroute compute budgets get` command reads committed PG definitions,

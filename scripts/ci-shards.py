@@ -98,6 +98,7 @@ INTEGRATION_SHARDS = {
         ("hiroute-management-storage", "publication_faults"),
         ("hiroute-management-storage", "publication_repository"),
         ("hiroute-management-storage", "queries"),
+        ("hiroute-management-storage", "quota_provision"),
         ("hiroute-management-storage", "repository"),
         ("hiroute-management-storage", "snapshot"),
         ("hiroute-management-storage", "tier1_loss_postgres"),
