@@ -37,6 +37,21 @@ fn relation(sequence: u64, event: &str) -> UsageRecord {
     }
 }
 
+const DIRECT_WS: &str = "personal/direct-tier1";
+const DIRECT_EPOCH: &str = "accounting-direct";
+
+fn direct_relation(sequence: u64, event: &str) -> UsageRecord {
+    let mut row = relation(sequence, event);
+    let bundle = row.bundle_version.as_mut().unwrap();
+    bundle.workspace_id = DIRECT_WS.into();
+    bundle.control_epoch = DIRECT_EPOCH.into();
+    let mut envelope: Value = serde_json::from_slice(&row.envelope).unwrap();
+    envelope["workspace_id"] = DIRECT_WS.into();
+    row.envelope = serde_json::to_vec(&envelope).unwrap();
+    row.envelope_sha256 = Sha256::digest(&row.envelope).to_vec();
+    row
+}
+
 fn native() -> UsageRecord {
     let mut row = relation(1, "native-one");
     row.stream = UsageStream::NativeContinuation as i32;
@@ -212,21 +227,21 @@ async fn direct_commit_is_out_of_order_idempotent_and_loss_tolerant() {
     migration.bootstrap("hiroute_runtime").await.unwrap();
     migration.install_tier1_schema().await.unwrap();
     let runtime = PgPool::open(config("runtime")).await.unwrap();
-    let records = vec![relation(3, "third"), relation(1, "first")];
+    let records = vec![direct_relation(3, "third"), direct_relation(1, "first")];
     let batch = ReportUsageBatchRequest {
         instance: None,
-        control_epoch: EPOCH.into(),
-        batch_id: content_addressed_batch_id(WS, EPOCH, &records),
+        control_epoch: DIRECT_EPOCH.into(),
+        batch_id: content_addressed_batch_id(DIRECT_WS, DIRECT_EPOCH, &records),
         records: records.clone(),
     };
     let response = runtime
-        .commit_direct_tier1_batch(WS, EPOCH, &batch)
+        .commit_direct_tier1_batch(DIRECT_WS, DIRECT_EPOCH, &batch)
         .await
         .unwrap();
     assert_eq!(response.committed[0].through_sequence, 3);
     assert_eq!(
         runtime
-            .tier1_request_records(WS, EPOCH, "request-example")
+            .tier1_request_records(DIRECT_WS, DIRECT_EPOCH, "request-example")
             .await
             .unwrap()
             .len(),
@@ -243,17 +258,18 @@ async fn direct_commit_is_out_of_order_idempotent_and_loss_tolerant() {
         response.committed[0].through_sequence
     );
 
-    let mut conflict = relation(3, "third");
+    let mut conflict = direct_relation(3, "third");
     conflict.bundle_version.as_mut().unwrap().bundle_revision = 3;
     let conflict = ReportUsageBatchRequest {
         instance: None,
         control_epoch: EPOCH.into(),
-        batch_id: content_addressed_batch_id(WS, EPOCH, &[conflict.clone()]),
+        control_epoch: DIRECT_EPOCH.into(),
+        batch_id: content_addressed_batch_id(DIRECT_WS, DIRECT_EPOCH, &[conflict.clone()]),
         records: vec![conflict],
     };
     assert!(matches!(
         runtime
-            .commit_direct_tier1_batch(WS, EPOCH, &conflict)
+            .commit_direct_tier1_batch(DIRECT_WS, DIRECT_EPOCH, &conflict)
             .await,
         Err(ReportError::DataLoss)
     ));
@@ -262,7 +278,7 @@ async fn direct_commit_is_out_of_order_idempotent_and_loss_tolerant() {
     let loss_tolerant: bool = db
         .query_one(
             "SELECT loss_tolerant FROM tier1_stream WHERE workspace=$1 AND control_epoch=$2 AND producer_epoch=$3 AND stream=$4",
-            &[&WS, &EPOCH, &"producer-a", &(UsageStream::RunRelation as i32)],
+            &[&DIRECT_WS, &DIRECT_EPOCH, &"producer-a", &(UsageStream::RunRelation as i32)],
         )
         .await
         .unwrap()
@@ -292,6 +308,16 @@ struct CapturedVersion {
 #[tokio::test]
 #[ignore = "requires original T13 ordinary WAL bytes and an isolated PG fixture"]
 async fn replay_recovered_gateway_records_and_read_billing() {
+    let required = [
+        "HIROUTE_WAL_CAPTURE",
+        "HIROUTE_PG_FIXTURE_MANIFEST",
+        "HIROUTE_SUPPLIER_LEDGER",
+        "HIROUTE_BILLING_RECEIPT",
+    ];
+    if let Some(missing) = required.iter().find(|name| std::env::var(name).is_err()) {
+        eprintln!("skipping replay evidence test because {missing} is not set");
+        return;
+    }
     let captured: Vec<Captured> = serde_json::from_slice(
         &std::fs::read(std::env::var("HIROUTE_WAL_CAPTURE").unwrap()).unwrap(),
     )
