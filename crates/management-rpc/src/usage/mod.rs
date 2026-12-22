@@ -16,7 +16,8 @@ use std::{
 
 use hiroute_control_protocol::loss::v1::{ReportLossEvidenceRequest, ReportLossEvidenceResponse};
 use hiroute_control_protocol::v1::{
-    ReportUsageBatchRequest, ReportUsageBatchResponse, SyncConfigRequest, SyncConfigResponse,
+    BundleVersion, InstanceIdentity, ReportUsageBatchRequest, ReportUsageBatchResponse,
+    SyncConfigRequest, SyncConfigResponse,
 };
 use hiroute_management_storage::{
     PgPool,
@@ -67,6 +68,7 @@ pub struct UsageReceiver {
     authority: Arc<RwLock<Option<UsageAuthority>>>,
     terminal_fence: Arc<AtomicBool>,
     scope: Arc<(String, String)>,
+    direct_scope: Option<Arc<(String, String)>>,
     last_denial: Arc<Mutex<Option<Instant>>>,
     management_epoch_fence: bool,
 }
@@ -79,6 +81,22 @@ impl UsageReceiver {
             authority: Arc::new(RwLock::new(Some(authority))),
             terminal_fence: Arc::default(),
             scope,
+            direct_scope: None,
+            last_denial: Arc::default(),
+            management_epoch_fence: false,
+        }
+    }
+
+    /// Construct a stateless receiver that admits freshly authenticated workload
+    /// identities directly against the durable loss-tolerant Tier 1 writer.
+    pub fn new_direct(pool: PgPool, workspace: String, control_epoch: String) -> Self {
+        let scope = Arc::new((workspace, control_epoch));
+        Self {
+            pool,
+            authority: Arc::new(RwLock::new(None)),
+            terminal_fence: Arc::default(),
+            scope: Arc::clone(&scope),
+            direct_scope: Some(scope),
             last_denial: Arc::default(),
             management_epoch_fence: false,
         }
@@ -143,6 +161,35 @@ impl UsageReceiver {
         self.authority.read().await
     }
 
+    pub(crate) fn is_direct_active(&self) -> bool {
+        self.direct_scope.is_some() && !self.terminal_fence.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn direct_wire_admitted(
+        &self,
+        caller: &WorkloadIdentity,
+        instance: &InstanceIdentity,
+        source: &BundleVersion,
+    ) -> Result<(), Status> {
+        let Some((workspace, control_epoch)) = self.direct_scope.as_deref() else {
+            return Err(Status::failed_precondition(
+                "upstream capture generation is not direct",
+            ));
+        };
+        if !self.is_direct_active() {
+            return Err(authority::quarantined());
+        }
+        if !matches_instance(caller, instance) {
+            return Err(Status::permission_denied("workload identity mismatch"));
+        }
+        if source.workspace_id != workspace.as_str()
+            || source.control_epoch != control_epoch.as_str()
+        {
+            return Err(authority::quarantined());
+        }
+        Ok(())
+    }
+
     /// Called by ManagementHandlers::report_usage_batch with the T09 reviewed caller.
     pub async fn report_usage_batch(
         &self,
@@ -152,6 +199,22 @@ impl UsageReceiver {
         // Hold admission through the commit. A queued local fence waits for admitted
         // handlers and prevents later readers from entering with stale authority.
         let guard = self.authority.read().await;
+        if let Some((workspace, control_epoch)) = self.direct_scope.as_deref() {
+            if self.terminal_fence.load(Ordering::Acquire) {
+                return Err(authority::quarantined());
+            }
+            authorize_direct(&caller, &request, control_epoch).inspect_err(|status| {
+                self.log_denial("assignment", status, DeniedReport::Usage(&request))
+            })?;
+            return self
+                .pool
+                .commit_direct_tier1_batch(workspace, control_epoch, &request)
+                .await
+                .map_err(direct_report_status)
+                .inspect_err(|status| {
+                    self.log_denial("commit", status, DeniedReport::Usage(&request))
+                });
+        }
         let authority = guard
             .as_ref()
             .ok_or_else(authority::quarantined)
@@ -202,6 +265,11 @@ impl UsageReceiver {
         caller: WorkloadIdentity,
         request: ReportLossEvidenceRequest,
     ) -> Result<ReportLossEvidenceResponse, Status> {
+        if self.direct_scope.is_some() {
+            return Err(Status::unimplemented(
+                "Tier 1 loss evidence is unavailable in direct mode",
+            ));
+        }
         let guard = self.authority.read().await;
         let authority = guard
             .as_ref()
@@ -310,6 +378,48 @@ fn report_status(error: ReportError) -> Status {
         ReportError::DataLoss => Status::data_loss("conflicting durable Tier 1 event"),
         ReportError::Storage(_) => Status::unavailable("Tier 1 commit unconfirmed"),
     }
+}
+
+fn direct_report_status(error: ReportError) -> Status {
+    match error {
+        ReportError::InvalidRecord => Status::invalid_argument("invalid direct Tier 1 report"),
+        ReportError::WrongScope => authority::quarantined(),
+        ReportError::DataLoss => {
+            eprintln!("management direct Tier 1 report rejected: conflicting durable event");
+            Status::already_exists("conflicting durable Tier 1 event")
+        }
+        ReportError::Storage(_) => Status::unavailable("Tier 1 commit unconfirmed"),
+    }
+}
+
+fn matches_instance(caller: &WorkloadIdentity, instance: &InstanceIdentity) -> bool {
+    instance.namespace == caller.namespace
+        && instance.service_account == caller.service_account
+        && instance.pod_name == caller.pod_name
+        && instance.pod_uid == caller.pod_uid
+        && !instance.process_epoch.is_empty()
+        && instance.process_epoch.len() <= 256
+}
+
+fn authorize_direct(
+    caller: &WorkloadIdentity,
+    request: &ReportUsageBatchRequest,
+    control_epoch: &str,
+) -> Result<(), Status> {
+    let instance = request
+        .instance
+        .as_ref()
+        .ok_or_else(|| Status::unauthenticated("missing workload identity"))?;
+    if !matches_instance(caller, instance) {
+        return Err(Status::permission_denied("workload identity mismatch"));
+    }
+    if request.control_epoch != control_epoch {
+        return Err(authority::quarantined());
+    }
+    if request.batch_id.is_empty() || request.records.is_empty() {
+        return Err(Status::invalid_argument("invalid direct Tier 1 report"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

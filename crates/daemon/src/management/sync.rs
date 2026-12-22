@@ -33,6 +33,9 @@ pub struct GatewaySyncDeployment {
     pub token_review_timeout_ms: u64,
     pub token_review_concurrency: usize,
     pub policy: GatewaySyncPolicy,
+    /// Enable stateless workload-authenticated usage delivery.
+    #[serde(default)]
+    pub direct_usage: bool,
     /// Management/operator-owned mount and producer registrations. Never a
     /// Gateway-writable sidecar, report payload or inferred Pod-name grant.
     #[serde(default)]
@@ -49,6 +52,20 @@ pub struct GatewaySyncDeployment {
     /// Separate read-only ACL for published Key execution-ledger balances.
     #[serde(default)]
     pub budget_redis: Option<super::ManagementBudgetRedisDeployment>,
+}
+
+fn validate_usage_mode(config: &GatewaySyncDeployment) -> Result<(), String> {
+    if config.direct_usage
+        && (config.usage_authority_file.is_some() || config.usage_authority_reload.is_some())
+    {
+        return Err(
+            "direct_usage conflicts with usage_authority_file or usage_authority_reload".into(),
+        );
+    }
+    if config.usage_authority_reload.is_some() && config.usage_authority_file.is_none() {
+        return Err("WAL authority reload requires usage_authority_file".into());
+    }
+    Ok(())
 }
 
 pub fn read_deployment(path: &Path) -> Result<GatewaySyncDeployment, String> {
@@ -120,6 +137,7 @@ impl super::ManagementHandle {
         if self.stopped || self.rpc.is_some() {
             return Err("management RPC already attached or stopped".into());
         }
+        validate_usage_mode(&config)?;
         for path in [
             &config.protection_key_file,
             &config.tls_directory,
@@ -151,53 +169,68 @@ impl super::ManagementHandle {
             config.token_review_concurrency,
         )
         .map_err(|_| "management TokenReview policy invalid")?;
-        if config.usage_authority_reload.is_some() && config.usage_authority_file.is_none() {
-            return Err("WAL authority reload requires usage_authority_file".into());
-        }
-        let receiver = config
-            .usage_authority_file
-            .map(|path| {
-                let epoch = service
-                    .snapshots()
-                    .initialize_workspace()
-                    .map_err(|_| "management usage epoch unavailable")?;
-                let workspace = service.snapshots().workspace().as_str();
-                let (authority, mounts, refresh) =
-                    if let Some(reload) = config.usage_authority_reload {
-                        let (refresh, authority, mounts) = usage::live::Refresh::open(
-                            reload,
-                            path,
-                            usage::live::Scope {
-                                workspace: workspace.into(),
-                                epoch,
-                                namespace: config.gateway_namespace.clone(),
-                                service_account: config.gateway_service_account.clone(),
-                            },
-                        )?;
-                        (authority, mounts, Some(refresh))
-                    } else {
-                        let (authority, mounts) = usage::read_authority_and_mounts(
-                            &path,
-                            workspace,
-                            &epoch,
-                            &config.gateway_namespace,
-                            &config.gateway_service_account,
-                        )?;
-                        (authority, mounts, None)
-                    };
-                let pool = service
-                    .snapshots()
-                    .control_repository()
-                    .usage_pool()
-                    .map_err(|_| "management usage database unavailable")?;
-                Ok::<_, String>((
-                    hiroute_management_rpc::usage::UsageReceiver::new(pool, authority)
-                        .with_management_epoch_fence(),
-                    mounts,
-                    refresh,
-                ))
-            })
-            .transpose()?;
+        let receiver = if config.direct_usage {
+            let epoch = service
+                .snapshots()
+                .initialize_workspace()
+                .map_err(|_| "management usage epoch unavailable")?;
+            let workspace = service.snapshots().workspace().to_string();
+            let pool = service
+                .snapshots()
+                .control_repository()
+                .usage_pool()
+                .map_err(|_| "management usage database unavailable")?;
+            Some((
+                hiroute_management_rpc::usage::UsageReceiver::new_direct(pool, workspace, epoch),
+                Vec::new(),
+                None,
+            ))
+        } else {
+            config
+                .usage_authority_file
+                .map(|path| {
+                    let epoch = service
+                        .snapshots()
+                        .initialize_workspace()
+                        .map_err(|_| "management usage epoch unavailable")?;
+                    let workspace = service.snapshots().workspace().as_str();
+                    let (authority, mounts, refresh) =
+                        if let Some(reload) = config.usage_authority_reload {
+                            let (refresh, authority, mounts) = usage::live::Refresh::open(
+                                reload,
+                                path,
+                                usage::live::Scope {
+                                    workspace: workspace.into(),
+                                    epoch,
+                                    namespace: config.gateway_namespace.clone(),
+                                    service_account: config.gateway_service_account.clone(),
+                                },
+                            )?;
+                            (authority, mounts, Some(refresh))
+                        } else {
+                            let (authority, mounts) = usage::read_authority_and_mounts(
+                                &path,
+                                workspace,
+                                &epoch,
+                                &config.gateway_namespace,
+                                &config.gateway_service_account,
+                            )?;
+                            (authority, mounts, None)
+                        };
+                    let pool = service
+                        .snapshots()
+                        .control_repository()
+                        .usage_pool()
+                        .map_err(|_| "management usage database unavailable")?;
+                    Ok::<_, String>((
+                        hiroute_management_rpc::usage::UsageReceiver::new(pool, authority)
+                            .with_management_epoch_fence(),
+                        mounts,
+                        refresh,
+                    ))
+                })
+                .transpose()?
+        };
         let (receiver, mounts, refresh) = match receiver {
             Some((receiver, mounts, refresh)) => (Some(receiver), mounts, refresh),
             None => (None, Vec::new(), None),
@@ -211,14 +244,18 @@ impl super::ManagementHandle {
                         "management Tier2 managed capture requires WAL registrations".into(),
                     );
                 }
-                super::tier2::read_receiver(
-                    policy,
-                    service.snapshots().clone(),
-                    &config.gateway_namespace,
-                    &config.gateway_service_account,
-                    &mounts,
-                    refresh.is_some(),
-                )
+                if config.direct_usage && policy.managed_capture {
+                    super::tier2::read_direct_receiver(policy, service.snapshots().clone())
+                } else {
+                    super::tier2::read_receiver(
+                        policy,
+                        service.snapshots().clone(),
+                        &config.gateway_namespace,
+                        &config.gateway_service_account,
+                        &mounts,
+                        refresh.is_some(),
+                    )
+                }
             })
             .transpose()?;
         let upstream_wire = if let Some(receiver) = receiver.as_ref()
@@ -248,7 +285,10 @@ impl super::ManagementHandle {
             Some(receiver) => {
                 let refresh_tier2 = tier2.clone().filter(|_| managed_capture);
                 let internal = hiroute_management_rpc::InternalServices {
-                    loss: Some(Arc::new(receiver.clone())),
+                    loss: (!config.direct_usage).then(|| {
+                        Arc::new(receiver.clone())
+                            as Arc<dyn hiroute_management_rpc::loss::LossHandlers>
+                    }),
                     tier2,
                     upstream_wire,
                 };

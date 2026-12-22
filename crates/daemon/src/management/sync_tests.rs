@@ -321,3 +321,73 @@ fn bundle_evidence(bundle: &v1::BundleManifest) -> Value {
         "write_hmac_epoch":bundle.write_hmac_key.as_ref().unwrap().key_epoch,
         "credentials":bundle.credentials.iter().map(|value|json!({"key_id":value.key_id,"generation":value.generation})).collect::<Vec<_>>()})
 }
+
+fn deployment_config() -> Value {
+    json!({
+        "listen": "127.0.0.1:0",
+        "protection_key_file": "/run/key",
+        "tls_directory": "/run/tls",
+        "tls_reload_interval_ms": 1_000,
+        "kube_api_server": "https://kubernetes.default.svc",
+        "kube_ca_file": "/run/ca",
+        "kube_bearer_token_file": "/run/token",
+        "gateway_namespace": "gateway-system",
+        "gateway_service_account": "gateway",
+        "token_review_timeout_ms": 1_000,
+        "token_review_concurrency": 1,
+        "policy": {
+            "manifest_ttl_ms": 1_000,
+            "credential_ttl_ms": 1_000,
+            "hmac_ttl_ms": 1_000,
+            "refresh_ahead_ms": 100,
+            "issuance_skew_ms": 0,
+            "deletion_page_size": 1
+        }
+    })
+}
+
+#[test]
+fn direct_usage_is_opt_in() {
+    let config: GatewaySyncDeployment = serde_json::from_value(deployment_config()).unwrap();
+    assert!(!config.direct_usage);
+    validate_usage_mode(&config).unwrap();
+}
+
+#[test]
+fn direct_usage_accepts_managed_tier2_configuration() {
+    let mut value = deployment_config();
+    value["direct_usage"] = json!(true);
+    value["tier2"] = json!({
+        "managed_capture": true,
+        "max_batch_records": 1,
+        "max_batch_bytes": 1024,
+        "max_in_flight": 1,
+        "timeout_ms": 1_000
+    });
+    let config: GatewaySyncDeployment = serde_json::from_value(value).unwrap();
+    validate_usage_mode(&config).unwrap();
+    assert!(config.direct_usage);
+    assert!(config.tier2.as_ref().unwrap().managed_capture);
+}
+
+#[test]
+fn direct_usage_rejects_wal_authority_inputs() {
+    let mut value = deployment_config();
+    value["direct_usage"] = json!(true);
+    value["usage_authority_file"] = json!("/run/wal-authority.json");
+    let config: GatewaySyncDeployment = serde_json::from_value(value.clone()).unwrap();
+    let error = validate_usage_mode(&config).unwrap_err();
+    assert!(error.contains("direct_usage"));
+
+    value
+        .as_object_mut()
+        .unwrap()
+        .remove("usage_authority_file");
+    value["usage_authority_reload"] = json!({
+        "interval_ms": 1_000,
+        "checkpoint_file": "/run/wal-authority.checkpoint"
+    });
+    let config: GatewaySyncDeployment = serde_json::from_value(value).unwrap();
+    let error = validate_usage_mode(&config).unwrap_err();
+    assert!(error.contains("direct_usage"));
+}

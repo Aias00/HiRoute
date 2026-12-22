@@ -45,6 +45,7 @@ pub struct Tier2Receiver {
     admission: Arc<RwLock<Admission>>,
     limits: Arc<Limits>,
     live_managed: bool,
+    direct_managed: bool,
 }
 
 struct Limits {
@@ -125,6 +126,7 @@ impl Tier2Receiver {
                 permits: Semaphore::new(limits.max_in_flight),
             }),
             live_managed: false,
+            direct_managed: false,
         })
     }
 
@@ -207,7 +209,22 @@ impl Tier2Receiver {
             // a queued generation withdrawal. Keep this read guard through commit.
             let guard = self.admission.read().await;
             let authority = guard.authority()?;
-            let grants = authority.authorize_managed(&caller, &records, deadline)?;
+            let grants = if self.direct_managed {
+                let mut grants = Vec::with_capacity(records.len());
+                for record in &records {
+                    grants.push(Some(
+                        self.store
+                            .ensure_direct_holder_grant(&instance, record.channel())
+                            .await
+                            .map_err(|_| {
+                                Status::unavailable("Tier2 direct holder admission unconfirmed")
+                            })?,
+                    ));
+                }
+                grants
+            } else {
+                authority.authorize_managed(&caller, &records, deadline)?
+            };
             let result = self
                 .store
                 .receive_for_instance(&records, &instance, &grants, deadline)
@@ -437,7 +454,16 @@ impl Tier2Receiver {
                 if !channels.insert(channel) {
                     return Err(Status::invalid_argument("duplicate Tier2 channel"));
                 }
-                grants.push(
+                let grant = if self.direct_managed {
+                    Some(
+                        self.store
+                            .ensure_direct_holder_grant(&instance, channel)
+                            .await
+                            .map_err(|_| {
+                                Status::unavailable("Tier2 direct holder admission unconfirmed")
+                            })?,
+                    )
+                } else {
                     authority
                         .authorize_or_holder(
                             &caller,
@@ -446,8 +472,9 @@ impl Tier2Receiver {
                             &stream.producer_epoch,
                             &stream.stream_id,
                         )?
-                        .cloned(),
-                );
+                        .cloned()
+                };
+                grants.push(grant);
                 notices.push(hiroute_management_storage::observation_query::tier2::Tier2TailNotice {
                     channel, producer_id: stream.producer_id, producer_epoch: stream.producer_epoch,
                     stream_id: stream.stream_id,
@@ -483,6 +510,15 @@ impl Tier2Receiver {
         let mut receiver = Self::new(store, Vec::new(), limits)?;
         receiver.live_managed = live;
         receiver.install_initial_grants(grants, Vec::new())?;
+        Ok(receiver)
+    }
+
+    pub fn new_direct_managed(
+        store: Arc<PgTier2Store>,
+        limits: Tier2ReceiverLimits,
+    ) -> Result<Self, InvalidTier2Configuration> {
+        let mut receiver = Self::new(store, Vec::new(), limits)?;
+        receiver.direct_managed = true;
         Ok(receiver)
     }
 

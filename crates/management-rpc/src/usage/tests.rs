@@ -338,3 +338,46 @@ fn refusal_diagnostics_match_wal_hashes_and_never_echo_input() {
         "rpc=ReportLossEvidence"
     );
 }
+
+#[test]
+fn direct_admission_requires_reviewed_instance_identity_and_bounded_process_epoch() {
+    let caller = pod("direct-pod");
+    let mut batch = report(&caller);
+    authorize_direct(&caller, &batch, "accounting-epoch").unwrap();
+
+    batch.instance.as_mut().unwrap().pod_uid = "other-pod".into();
+    assert_eq!(
+        authorize_direct(&caller, &batch, "accounting-epoch")
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    batch.instance.as_mut().unwrap().pod_uid = caller.pod_uid.clone();
+    batch.instance.as_mut().unwrap().process_epoch = "x".repeat(257);
+    assert_eq!(
+        authorize_direct(&caller, &batch, "accounting-epoch")
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    batch.instance.as_mut().unwrap().process_epoch = "process".into();
+    batch.control_epoch = "old-epoch".into();
+    assert_eq!(
+        authorize_direct(&caller, &batch, "accounting-epoch")
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+}
+
+#[test]
+fn direct_batch_validation_failures_are_invalid_arguments() {
+    assert_eq!(
+        direct_report_status(ReportError::InvalidRecord).code(),
+        Code::InvalidArgument
+    );
+    assert_eq!(
+        direct_report_status(ReportError::DataLoss).code(),
+        Code::AlreadyExists
+    );
+}

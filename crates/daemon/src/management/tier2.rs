@@ -61,6 +61,32 @@ struct Holder {
     pod_uid: String,
 }
 
+fn limits(config: &Tier2Deployment) -> Tier2ReceiverLimits {
+    Tier2ReceiverLimits {
+        max_batch_records: config.max_batch_records,
+        max_batch_bytes: config.max_batch_bytes,
+        max_in_flight: config.max_in_flight,
+        timeout: std::time::Duration::from_millis(config.timeout_ms),
+    }
+}
+
+pub(super) fn read_direct_receiver(
+    config: &Tier2Deployment,
+    snapshots: PgGatewaySnapshots,
+) -> Result<Tier2Receiver, String> {
+    if !config.managed_capture {
+        return Err("direct_usage requires Tier2 managed_capture".into());
+    }
+    if config.authority_file.is_some() || config.capture_content.is_some() {
+        return Err("direct_usage Tier2 managed capture conflicts with static authority".into());
+    }
+    let store = Arc::new(
+        PgTier2Store::new_managed(snapshots).map_err(|_| "management Tier2 storage unavailable")?,
+    );
+    Tier2Receiver::new_direct_managed(store, limits(config))
+        .map_err(|_| "management Tier2 direct policy invalid".into())
+}
+
 pub(super) fn read_receiver(
     config: &Tier2Deployment,
     snapshots: PgGatewaySnapshots,
@@ -69,12 +95,7 @@ pub(super) fn read_receiver(
     mounts: &[hiroute_management_rpc::usage::registration::WalMount],
     live_wal_authority: bool,
 ) -> Result<Tier2Receiver, String> {
-    let limits = Tier2ReceiverLimits {
-        max_batch_records: config.max_batch_records,
-        max_batch_bytes: config.max_batch_bytes,
-        max_in_flight: config.max_in_flight,
-        timeout: std::time::Duration::from_millis(config.timeout_ms),
-    };
+    let limits = limits(config);
     if config.managed_capture {
         if config.authority_file.is_some() || config.capture_content.is_some() {
             return Err("management Tier2 managed capture conflicts with static authority".into());
