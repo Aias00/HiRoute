@@ -166,6 +166,12 @@ The request path stays strictly nonblocking: each completed request freezes its
 `BundleVersion` and unique `event_id` for `execution_fact`, `run_relation`, and
 `native_continuation`, then enqueues into a byte-bounded in-memory batching
 buffer (e.g., 32 records / 256 KiB per sealed batch, 32 MiB process ceiling).
+Producers stage records in a bounded FIFO while the reporter holds the batch
+lock. Staging, queued batches and in-flight records share the byte budget.
+The batch count limits assembled batches. The queue gauge also counts a
+nonempty staging queue as one pending batch. Full staging, an oversized
+record or exhausted capacity can cause drops even with a reachable receiver.
+A busy reporter lock alone does not discard an otherwise admissible record.
 
 1. **Content-addressed `batch_id`.** Each sealed batch derives a deterministic
    `batch_id = sha256(workspace || "\0" || control_epoch || "\0" || payload_bytes)`,

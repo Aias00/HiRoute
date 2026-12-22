@@ -118,13 +118,152 @@ fn oldest_batches_are_evicted_to_enforce_both_limits() {
 }
 
 #[test]
-fn contended_enqueue_returns_immediately_and_counts_loss() {
+fn contended_enqueue_stages_without_loss_and_preserves_fifo() {
     let buffer = DirectUsageBuffer::default();
-    let guard = buffer.state.lock().unwrap();
     buffer.enqueue_usage(usage(1, 10));
+    let guard = buffer.state.lock().unwrap();
+    buffer.enqueue_usage(usage(2, 10));
+    assert_eq!(buffer.metrics.dropped_total(), 0);
+    assert_eq!(buffer.pending_records(), 2);
+    assert!(!buffer.is_empty());
+    drop(guard);
+    buffer.enqueue_usage(usage(3, 10));
+    let batch = buffer.next_batch("w", "c").unwrap();
+    assert_eq!(
+        batch.records.iter().map(|r| r.sequence).collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    buffer.settle(batch.id, true);
+    assert_eq!(buffer.metrics.queue_bytes(), 0);
+    assert!(buffer.is_empty());
+}
+
+#[test]
+fn contended_ingress_shares_the_byte_budget_and_shutdown_fence() {
+    let record = usage(1, 10);
+    let charge = batch_header_bytes(&"w".into(), &"c".into())
+        + std::mem::size_of::<UsageRecord>()
+        + record::heap_bytes(&record);
+    let buffer = DirectUsageBuffer::new(charge * 2, 4096);
+    let guard = buffer.state.lock().unwrap();
+    for sequence in 1..=3 {
+        buffer.enqueue_usage(usage(sequence, 10));
+    }
+    assert_eq!(buffer.pending_records(), 2);
+    assert_eq!(buffer.metrics.queue_bytes(), charge * 2);
     assert_eq!(buffer.metrics.dropped_total(), 1);
     drop(guard);
+    assert_eq!(buffer.discard_pending(), 2);
+    assert_eq!(buffer.metrics.queue_bytes(), 0);
+    assert_eq!(buffer.metrics.queue_batches(), 0);
+    buffer.enqueue_usage(usage(4, 10));
     assert_eq!(buffer.pending_records(), 0);
+    assert_eq!(buffer.metrics.queue_bytes(), 0);
+    assert_eq!(buffer.metrics.dropped_total(), 4);
+}
+
+#[test]
+fn concurrent_producers_keep_every_record_below_capacity() {
+    let buffer = Arc::new(DirectUsageBuffer::default());
+    std::thread::scope(|threads| {
+        for producer in 0..8 {
+            let buffer = buffer.clone();
+            threads.spawn(move || {
+                for item in 0..128 {
+                    buffer.enqueue_usage(usage(producer * 128 + item + 1, 10));
+                }
+            });
+        }
+    });
+    assert_eq!(buffer.metrics.dropped_total(), 0);
+    assert_eq!(buffer.pending_records(), 1024);
+    let mut sequences = std::collections::BTreeSet::new();
+    while let Some(batch) = buffer.next_batch("w", "c") {
+        for record in &batch.records {
+            assert!(sequences.insert(record.sequence));
+        }
+        buffer.settle(batch.id, true);
+    }
+    assert_eq!(sequences.len(), 1024);
+    assert_eq!(buffer.metrics.queue_bytes(), 0);
+    assert!(buffer.is_empty());
+}
+
+#[test]
+fn concurrent_close_accounts_staged_records_once() {
+    let buffer = Arc::new(DirectUsageBuffer::default());
+    std::thread::scope(|threads| {
+        for producer in 0..4 {
+            let buffer = buffer.clone();
+            threads.spawn(move || {
+                for item in 0..128 {
+                    buffer.enqueue_usage(usage(producer * 128 + item + 1, 10));
+                }
+            });
+        }
+        buffer.discard_pending();
+    });
+    assert_eq!(buffer.pending_records(), 0);
+    assert_eq!(buffer.metrics.queue_bytes(), 0);
+    assert_eq!(buffer.metrics.queue_batches(), 0);
+    assert_eq!(buffer.metrics.dropped_total(), 512);
+}
+
+#[tokio::test]
+async fn bounded_drain_wakes_reporter_for_a_later_epoch() {
+    let buffer = Arc::new(DirectUsageBuffer::default());
+    let guard = buffer.state.lock().unwrap();
+    for sequence in 1..=32 {
+        let mut old = usage(sequence, 10);
+        old.bundle_version.as_mut().unwrap().control_epoch = "old".into();
+        buffer.enqueue_usage(old);
+    }
+    buffer.enqueue_usage(usage(33, 10));
+    drop(guard);
+    // Consume the coalesced producer notification before the bounded drain.
+    buffer.wake.notified().await;
+    assert!(buffer.next_batch("w", "c").is_none());
+    tokio::time::timeout(Duration::from_secs(1), buffer.wake.notified())
+        .await
+        .unwrap();
+    let batch = buffer.next_batch("w", "c").unwrap();
+    assert_eq!(batch.records[0].sequence, 33);
+}
+
+#[test]
+fn shutdown_joins_an_enqueue_that_already_reserved_channel_capacity() {
+    let buffer = Arc::new(DirectUsageBuffer::default());
+    let admission = buffer.admission.read().unwrap();
+    let permit = buffer.incoming.try_reserve().unwrap();
+    let usage = usage(1, 10);
+    let wire_bytes = record::encode(&usage).len();
+    let charge = batch_header_bytes(&"w".into(), &"c".into())
+        + std::mem::size_of::<UsageRecord>()
+        + record::heap_bytes(&usage);
+    assert!(buffer.reserve(charge));
+    buffer.retained_records.fetch_add(1, Ordering::AcqRel);
+    let pending = PendingUsage {
+        usage,
+        wire_bytes,
+        memory_bytes: charge,
+        created_at: Instant::now(),
+    };
+    buffer.metrics.stage(pending.created_at);
+    let (started, receive) = std::sync::mpsc::channel();
+    let closing = {
+        let buffer = buffer.clone();
+        std::thread::spawn(move || {
+            started.send(()).unwrap();
+            buffer.discard_pending()
+        })
+    };
+    receive.recv().unwrap();
+    permit.send(pending);
+    drop(admission);
+    assert_eq!(closing.join().unwrap(), 1);
+    assert_eq!(buffer.pending_records(), 0);
+    assert_eq!(buffer.metrics.queue_bytes(), 0);
+    assert_eq!(buffer.metrics.dropped_total(), 1);
 }
 
 #[test]

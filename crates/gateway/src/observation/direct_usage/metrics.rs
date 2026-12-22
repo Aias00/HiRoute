@@ -1,10 +1,12 @@
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// In-memory counters and gauges. Scraping performs no filesystem operations.
 pub struct DirectUsageMetrics {
     batches: AtomicUsize,
-    bytes: AtomicUsize,
+    staged_records: AtomicUsize,
+    pub(super) bytes: Arc<AtomicUsize>,
     origin: Instant,
     oldest: AtomicU64,
     retries: AtomicU64,
@@ -17,7 +19,7 @@ pub struct DirectUsageMetrics {
 impl DirectUsageMetrics {
     pub fn render_prometheus(&self) -> String {
         let stamp = self.oldest.load(Ordering::Relaxed);
-        let oldest = if stamp == 0 {
+        let oldest = if stamp == 0 || self.queue_bytes() == 0 {
             0.0
         } else {
             self.origin.elapsed().as_secs_f64() - (stamp - 1) as f64 / 1_000_000_000.0
@@ -43,6 +45,7 @@ impl DirectUsageMetrics {
     }
     pub fn queue_batches(&self) -> usize {
         self.batches.load(Ordering::Relaxed)
+            + usize::from(self.staged_records.load(Ordering::Relaxed) > 0)
     }
     pub fn queue_bytes(&self) -> usize {
         self.bytes.load(Ordering::Relaxed)
@@ -59,16 +62,36 @@ impl DirectUsageMetrics {
     pub fn dropped_batches_total(&self) -> u64 {
         self.dropped_batches.load(Ordering::Relaxed)
     }
-    pub(super) fn queue(&self, batches: usize, bytes: usize, oldest: Option<Instant>) {
+    pub(super) fn stage(&self, created_at: Instant) {
+        self.staged_records.fetch_add(1, Ordering::Relaxed);
+        let stamp = self.stamp(created_at);
+        let _ = self
+            .oldest
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                Some(if old == 0 { stamp } else { old.min(stamp) })
+            });
+    }
+    pub(super) fn unstage(&self) {
+        self.staged_records.fetch_sub(1, Ordering::Relaxed);
+    }
+    pub(super) fn queue(&self, batches: usize, oldest: Option<Instant>) {
         self.batches.store(batches, Ordering::Relaxed);
-        self.bytes.store(bytes, Ordering::Relaxed);
-        let stamp = oldest.map_or(0, |time| {
-            time.saturating_duration_since(self.origin)
-                .as_nanos()
-                .min((u64::MAX - 1) as u128) as u64
-                + 1
-        });
-        self.oldest.store(stamp, Ordering::Relaxed);
+        let stamp = oldest.map_or(0, |time| self.stamp(time));
+        if self.staged_records.load(Ordering::Relaxed) == 0 {
+            self.oldest.store(stamp, Ordering::Relaxed);
+        } else if stamp > 0 {
+            let _ = self
+                .oldest
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                    Some(if old == 0 { stamp } else { old.min(stamp) })
+                });
+        }
+    }
+    fn stamp(&self, time: Instant) -> u64 {
+        time.saturating_duration_since(self.origin)
+            .as_nanos()
+            .min((u64::MAX - 1) as u128) as u64
+            + 1
     }
     pub(super) fn dropped(&self, records: usize, batches: usize) {
         self.dropped_records
@@ -97,7 +120,8 @@ impl Default for DirectUsageMetrics {
     fn default() -> Self {
         Self {
             batches: AtomicUsize::new(0),
-            bytes: AtomicUsize::new(0),
+            staged_records: AtomicUsize::new(0),
+            bytes: Arc::new(AtomicUsize::new(0)),
             origin: Instant::now(),
             oldest: AtomicU64::new(0),
             retries: AtomicU64::new(0),
