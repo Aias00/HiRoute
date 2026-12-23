@@ -13,10 +13,16 @@ use tokio::{sync::mpsc as async_mpsc, time::timeout};
 
 type DrainReply = mpsc::SyncSender<Result<(), PgError>>;
 
+// Shared with scripts/management-backup-cut.py. Short-lived registration and
+// freeze exclusion, independent of the T16 lifetime lock held during drain.
+const REGISTRATION_LOCK: i64 = MIGRATION_LOCK + 1;
+
 pub struct BackupParticipant {
     freeze: Arc<AtomicBool>,
     finish: async_mpsc::UnboundedSender<DrainReply>,
     worker: Option<JoinHandle<()>>,
+    reply: Option<mpsc::Receiver<Result<(), PgError>>>,
+    outcome: Option<Result<(), PgError>>,
 }
 
 impl BackupParticipant {
@@ -30,7 +36,9 @@ impl BackupParticipant {
         );
         let freeze = Arc::new(AtomicBool::new(false));
         let observed = freeze.clone();
-        let (ready, started) = mpsc::sync_channel(1);
+        // A successful rendezvous transfers the boot to its startup owner.
+        // An expired startup caller cannot leave a buffered success unread.
+        let (ready, started) = mpsc::sync_channel(0);
         let (finish, commands) = async_mpsc::unbounded_channel();
         let worker = std::thread::Builder::new()
             .name("hiroute-backup-participant".into())
@@ -55,6 +63,8 @@ impl BackupParticipant {
             freeze,
             finish,
             worker: Some(worker),
+            reply: None,
+            outcome: None,
         })
     }
 
@@ -65,14 +75,35 @@ impl BackupParticipant {
     /// Call only after transports joined, background writers stopped and queued
     /// repository work drained. A failed acknowledgement keeps this boot fenced.
     pub fn finish_drained(&mut self, timeout: Duration) -> Result<(), PgError> {
-        let (reply, done) = mpsc::sync_channel(1);
-        self.finish.send(reply).map_err(|_| PgError::Connection)?;
-        done.recv_timeout(timeout)
-            .map_err(|_| PgError::AcquireTimeout)??;
-        if let Some(worker) = self.worker.take() {
-            worker.join().map_err(|_| PgError::Connection)?;
+        if let Some(result) = self.outcome {
+            return result;
         }
-        Ok(())
+        if self.reply.is_none() {
+            let (reply, done) = mpsc::sync_channel(1);
+            self.finish.send(reply).map_err(|_| PgError::Connection)?;
+            self.reply = Some(done);
+        }
+        let result =
+            self.reply
+                .as_ref()
+                .unwrap()
+                .recv_timeout(timeout)
+                .map_err(|error| match error {
+                    mpsc::RecvTimeoutError::Timeout => PgError::AcquireTimeout,
+                    mpsc::RecvTimeoutError::Disconnected => PgError::Connection,
+                })?;
+        self.reply.take();
+        let result = if self
+            .worker
+            .take()
+            .is_some_and(|worker| worker.join().is_err())
+        {
+            Err(PgError::Connection)
+        } else {
+            result
+        };
+        self.outcome = Some(result);
+        result
     }
 }
 
@@ -119,18 +150,29 @@ async fn participate(
         let check=session.build_transaction().read_only(true).start().await.map_err(PgError::database)?;
         admit_schema(&check,schema).await?;
         check.commit().await.map_err(PgError::database)?;
-        let row = session.query_opt(
+        let register = session.build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
+            .start().await.map_err(PgError::database)?;
+        register.query_one("SELECT pg_advisory_xact_lock_shared($1)", &[&REGISTRATION_LOCK])
+            .await.map_err(PgError::database)?;
+        if commands.is_closed() {
+            return Err(PgError::AcquireTimeout);
+        }
+        let row = register.query_opt(
             &format!("INSERT INTO \"{schema}\".management_backup_participant(boot_id,backend_pid) SELECT $1,pg_backend_pid() FROM \"{schema}\".management_backup_gate WHERE singleton AND freeze_id IS NULL AND previous_connection_limit IS NULL RETURNING boot_id"),
             &[&boot],
         ).await.map_err(PgError::database)?;
         row.ok_or(PgError::Permission)?;
-        Ok(())
+        register.commit().await.map_err(PgError::database)
     }.await;
     if let Err(error) = registration {
         let _ = ready.send(Err(error));
         return;
     }
     if ready.send(Ok(())).is_err() {
+        // No startup work could have used this boot before the handoff. The
+        // same backend can finish it, provided PostgreSQL confirms the update.
+        let _ = record_drained(&session, schema, &boot).await;
         return;
     }
     let mut failed = false;
@@ -141,11 +183,7 @@ async fn participate(
                 let result = if failed {
                     Err(PgError::Connection)
                 } else {
-                    session.execute(
-                        &format!("UPDATE \"{schema}\".management_backup_participant SET drained=true,drained_at=clock_timestamp(),drained_freeze_id=(SELECT freeze_id FROM \"{schema}\".management_backup_gate WHERE singleton) WHERE boot_id=$1 AND backend_pid=pg_backend_pid() AND NOT drained"),
-                        &[&boot],
-                    ).await.map_err(PgError::database)
-                        .and_then(|count| if count == 1 { Ok(()) } else { Err(PgError::Permission) })
+                    record_drained(&session, schema, &boot).await
                 };
                 let _ = reply.send(result);
                 break;
@@ -166,6 +204,22 @@ async fn participate(
     // No successful receipt is invented on Drop, connection loss or timeout.
     drop(crate::PgSession::take(session));
     pool.close();
+}
+
+async fn record_drained(
+    session: &crate::PgSession,
+    schema: &str,
+    boot: &str,
+) -> Result<(), PgError> {
+    let count = session.execute(
+        &format!("UPDATE \"{schema}\".management_backup_participant SET drained=true,drained_at=clock_timestamp(),drained_freeze_id=(SELECT freeze_id FROM \"{schema}\".management_backup_gate WHERE singleton) WHERE boot_id=$1 AND backend_pid=pg_backend_pid() AND NOT drained"),
+        &[&boot],
+    ).await.map_err(PgError::database)?;
+    if count == 1 {
+        Ok(())
+    } else {
+        Err(PgError::Permission)
+    }
 }
 
 pub(crate) async fn require_open(session: &crate::PgSession, schema: &str) -> Result<(), PgError> {
@@ -271,18 +325,42 @@ mod tests {
             freeze: Arc::new(AtomicBool::new(false)),
             finish,
             worker: None,
+            reply: None,
+            outcome: None,
         };
 
         assert_eq!(
             participant.finish_drained(Duration::ZERO),
             Err(PgError::AcquireTimeout)
         );
-        let reply = commands.try_recv().unwrap();
-        assert!(reply.send(Ok(())).is_err());
+        drop(commands.try_recv().unwrap());
         drop(commands);
         assert_eq!(
             participant.finish_drained(Duration::ZERO),
             Err(PgError::Connection)
         );
+    }
+
+    #[test]
+    fn retry_can_collect_the_same_explicit_drain_reply() {
+        let (finish, mut commands) = async_mpsc::unbounded_channel();
+        let mut participant = BackupParticipant {
+            freeze: Arc::new(AtomicBool::new(false)),
+            finish,
+            worker: None,
+            reply: None,
+            outcome: None,
+        };
+        assert_eq!(
+            participant.finish_drained(Duration::ZERO),
+            Err(PgError::AcquireTimeout)
+        );
+        assert_eq!(
+            participant.finish_drained(Duration::ZERO),
+            Err(PgError::AcquireTimeout)
+        );
+        commands.try_recv().unwrap().send(Ok(())).unwrap();
+        assert_eq!(participant.finish_drained(Duration::ZERO), Ok(()));
+        assert!(commands.try_recv().is_err());
     }
 }

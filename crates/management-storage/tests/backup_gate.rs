@@ -3,12 +3,56 @@
 #[path = "repository/common.rs"]
 mod common;
 use hiroute_domain::ControlRepositoryPort;
+use hiroute_management_storage::PgPool;
+use std::time::{Duration, Instant};
+
+fn registration_waits_for_operator_freeze(fixture: &common::Fixture) {
+    // Same one-bigint lock the production Python operator takes before the
+    // preflight. Holding it lets the test observe a genuinely racing boot.
+    const REGISTRATION_LOCK: i64 = 0x48_69_52_6f_75_74_66;
+    fixture.runtime().block_on(async {
+        let pool = PgPool::open(fixture.config("migrate")).await.unwrap();
+        let session = pool.get().await.unwrap();
+        session
+            .query_one("SELECT pg_advisory_lock($1)", &[&REGISTRATION_LOCK])
+            .await
+            .unwrap();
+        let repository = fixture.repository(common::workspace());
+        let registration = std::thread::spawn(move || repository.backup_participant().is_err());
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let pending: bool = session.query_one(
+                "SELECT EXISTS(SELECT FROM pg_locks WHERE locktype='advisory' AND objsubid=1
+                 AND classid=($1::bigint >> 32)::oid AND objid=($1::bigint & 4294967295)::oid
+                 AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+                 AND mode='ShareLock' AND NOT granted)",
+                &[&REGISTRATION_LOCK],
+            ).await.unwrap().get(0);
+            if pending {
+                break;
+            }
+            assert!(!registration.is_finished(), "registration bypassed the operator lock");
+            assert!(Instant::now() < until, "registration never reached the operator lock");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        session.batch_execute("UPDATE hiroute.management_backup_gate SET freeze_id='prepared-racing-freeze',previous_connection_limit=-1 WHERE singleton;")
+            .await.unwrap();
+        session
+            .query_one("SELECT pg_advisory_unlock($1)", &[&REGISTRATION_LOCK])
+            .await
+            .unwrap();
+        assert!(registration.join().unwrap());
+    });
+    fixture.operator_sql("DO $$BEGIN IF EXISTS(SELECT FROM hiroute.management_backup_participant) THEN RAISE EXCEPTION 'a racing boot registered across freeze'; END IF; END$$;");
+    fixture.operator_sql("UPDATE hiroute.management_backup_gate SET freeze_id=NULL,previous_connection_limit=NULL WHERE singleton;");
+}
 
 #[test]
 #[ignore = "requires an exclusive owned native PostgreSQL 16.16 fixture"]
 fn real_management_freeze_blocks_new_writes_and_requires_explicit_boot_drain() {
     let fixture = common::Fixture::load_native();
     fixture.bootstrap();
+    registration_waits_for_operator_freeze(&fixture);
     let workspace = common::workspace();
     let repository = fixture.repository(workspace);
     let mut participant = repository.backup_participant().unwrap();

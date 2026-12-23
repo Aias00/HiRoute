@@ -149,7 +149,9 @@ impl Handle {
                         }
                     }
                 });
-                runtime.shutdown_timeout(Duration::from_secs(2));
+                // The participant can only acknowledge after this owned runtime,
+                // including any already started blocking work, has joined.
+                drop(runtime);
                 let _ = finished.send(outcome);
             })
             .map_err(|_| "management RPC worker is unavailable")?;

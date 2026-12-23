@@ -157,7 +157,12 @@ impl ConsoleService {
                 let mut closing=tokio::task::JoinSet::new();for context in state.contexts.retire(&state.control.auth,true){closing.spawn(async move{context.close().await;});}
                 let _=tokio::time::timeout(Duration::from_secs(35),async{while closing.join_next().await.is_some(){}}).await;
             });
-            runtime.shutdown_timeout(Duration::from_secs(2));
+            if local_service_controls {
+                runtime.shutdown_timeout(Duration::from_secs(2));
+            } else {
+                // Management's backup receipt covers started blocking work too.
+                drop(runtime);
+            }
         }).map_err(|_|AuthError::Unavailable)?;
         let service = Self {
             server,

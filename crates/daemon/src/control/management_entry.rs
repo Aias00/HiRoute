@@ -103,15 +103,28 @@ pub(super) fn run(
         probe,
         sync.as_ref().and_then(|config| config.budget_redis.clone()),
     )?;
-    if let Some(config) = sync {
-        management.start_gateway_sync(config)?;
-    }
-    let protected_input = if enable_protected_input {
-        Some(super::standalone::ProtectedInputServer::bind_path(
-            hiroute_host_runtime::protected_input_socket(&runtime_root),
-        )?)
-    } else {
-        None
+    let listeners = (|| {
+        if let Some(config) = sync {
+            management.start_gateway_sync(config)?;
+        }
+        enable_protected_input
+            .then(|| {
+                super::standalone::ProtectedInputServer::bind_path(
+                    hiroute_host_runtime::protected_input_socket(&runtime_root),
+                )
+            })
+            .transpose()
+    })();
+    let protected_input = match listeners {
+        Ok(input) => input,
+        Err(error) => {
+            management.shutdown();
+            return Err(match management.join(Duration::from_secs(30)) {
+                Ok(()) => error,
+                Err(drain) => format!("{error} ({drain})"),
+            }
+            .into());
+        }
     };
     diagnostics.emit(DiagnosticEvent::StartupEnd(StartupEnd {
         outcome: StartupOutcome::Success,
@@ -134,6 +147,7 @@ pub(super) fn run(
         }
         Ok(())
     })();
+    drop(protected_input);
     management.shutdown();
     let joined = management.join(Duration::from_secs(30));
     result

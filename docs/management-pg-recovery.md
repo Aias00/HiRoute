@@ -431,9 +431,18 @@ then pauses Console/LocalControl admission, stops maintenance, gracefully joins
 the real TLS RPC server and its already admitted responses, closes the console,
 waits for admitted in-process and socket calls, drains repository queued/active
 jobs, and closes pools. Only that successful lifetime completion writes its boot
-as drained. Lost connections, process absence, timeout and Drop never write a
-successful drain record. A failed/startup-or-crashed boot remains an explicit
-blocker; do not delete its row or infer a destruction receipt from elapsed time.
+as drained. If ordinary startup fails after registration, the startup owner stops
+any services it opened and uses the same drain before returning the error. A lost
+connection, process crash or unconfirmed drain leaves the boot pending for diagnosis.
+
+Before persisting a new freeze, the operator checks for pending boots that have
+lost the original T16 backend. The diagnostic lists those boot IDs and leaves
+database admission as it was. An absent or reused PID can identify an unavailable
+coordinator while the boot remains unconfirmed. The new runtime and operator
+serialize registration with this check. Upgrade all Management replicas before
+relying on that serialization. The freeze and connection limit zero commit
+together. A crash after that commit can still leave a pending boot and a frozen
+source.
 
 The operator requires all boot records drained, obtains the same T16 exclusive
 lock on its retained physical backend, then rechecks the registry. Backend locks
@@ -448,7 +457,7 @@ checks, never a replacement for the production writer/response gate.
 Select a protected libpq service for the actual operator, a fresh output whose
 parent exists, and a new explicit freeze ID. No local socket or unauthenticated
 HTTP operation can invoke this control path. The source stays frozen after both
-success and failure.
+success and failures after the freeze commits.
 
 ```sh
 python3 scripts/management-backup-cut.py cut \
@@ -486,9 +495,10 @@ python3 scripts/management-backup-cut.py release \
 After actual drain, the operator also writes `cut-checkpoint.json` and its
 independent `cut-checkpoint.sha256` before starting pg_dump. If dump/sealing fails,
 explicit release can use `--checkpoint`/`--checkpoint-sha256` instead of packet
-arguments and must match that complete live source exactly. A failure before any
-trusted cut witness remains frozen for authoritative operator recovery; neither
-missing files nor a timeout authorizes guessing the original state.
+arguments and must match that complete live source exactly. For an enrolled fleet
+that eventually completes normal drain, the same freeze ID can also be retried
+with a fresh output directory. For a failed cut with no usable witness, see
+[cancel a failed cut](#cancel-a-failed-cut-with-owner-evidence).
 
 Normal release additionally compares the complete original pinned cut. A failed or
 partial migration cannot reopen merely because its connections disappeared. For a
@@ -513,16 +523,80 @@ python3 scripts/management-backup-cut.py owner-receipt \
 
 Resume restores the recorded connection limit but does not revive an old runtime
 or pool. Restart is explicit. An unavailable boot or non-draining network response
-leaves the cut blocked; no successful backup/drain receipt is published. Selection
-of old processes that were authoritatively destroyed remains a deployment-owner
-proof, not an expiry policy added by this tool.
+leaves the cut blocked and preserves its pending records.
 
 中文要点：真实管理进程在任何启动写入／监听前登记 boot，所有服务副本共享持久
-冻结门。冻结后等待真实 RPC 已接纳响应完成、控制台与 LocalControl 调用、后台任务、
-仓储队列及未知提交结束；只有这些步骤成功才登记排尽。PG 无连接、Pod 不见、超时
-或退役都不能代替这条证明。运维连接随后持同一 T16 独占锁完成原格式 dump 与完整
-比对，失败保持冻结。解除须匹配 freeze ID，不能覆盖 T18 未 Ready 的代次；恢复后
-仅显式解除目标库并重启，不自动放开原源库或重用旧服务池。
+冻结门。普通启动失败也须停掉已启动的服务并排尽仓储工作，才可登记该 boot 排尽。
+切备份前先查缺失原始 T16 后端的未排尽 boot，发现即报告 boot ID，保持原入场状态。
+冻结与连接上限归零在同一事务提交。冻结后的 RPC、控制台、LocalControl、后台任务、
+仓储队列均由进程收尾，运维连接再凭同一 T16 独占锁确认后端已退出，并完成 dump 与比对。
+崩溃或排空证据缺失继续保留 pending 状态。常规解除仍须核对原 cut 与 T18 代次，再显式重启。
+
+### Cancel a failed cut with owner evidence
+
+This procedure restores the saved connection limit and allows a fresh Management
+start on the original, ready source epoch. A T18 revoked source or recovery target
+uses the existing recovery protocol. An open gate refused by preflight needs no
+cancellation. Preserve its pending rows and resolve their history with the owners
+before attempting another backup.
+
+1. Keep the source frozen with connection limit zero. Have the deployment owner
+   stop admission and automatic restart for the entire Management fleet. Verify
+   the exact process/container generations and their admitted responses and
+   background writers have conclusively terminated. Account for any direct
+   writers as well. Keep the deployment fence in place until cancellation returns.
+2. Inspect the actual frozen source with the same operator service and freeze ID.
+   Inspection requires the same-backend T16 exclusive lock, zero other sessions
+   and prepared transactions, and the sole operator. It flushes WAL and records the
+   physical database, epoch, gate, pending boots and complete live inventory in a
+   private file for review.
+
+   ```sh
+   python3 scripts/management-backup-cut.py inspect-failed-cut \
+     --pg-bin-dir "$PG_BIN" --service MANAGEMENT_OPERATOR_SERVICE \
+     --schema hiroute --workspace WORKSPACE --freeze-id OPERATOR_FREEZE_ID \
+     --output NEW_PRIVATE_SNAPSHOT.json
+   ```
+
+3. Have the deployment and data owners review that exact snapshot. Retain the
+   deployment termination record covering every pending boot. Reconcile ambiguous
+   commits and responses against authoritative operation outcomes, durable ACK
+   prefixes and the expected source data/schema before authorizing restart. The
+   snapshot by itself records only the frozen database's observed state. If a boot
+   cannot be accounted for, a migration is incomplete, or a committed outcome
+   remains unknown, preserve the freeze and escalate to the deployment and data
+   owners with the incident evidence.
+4. Retain a protected owner evidence JSON file with `format` set to
+   `hiroute.management-failed-cut-owner/v1`, `checkpoint_sha256` set to the exact
+   reviewed inspection file's SHA-256, `fleet_termination_evidence` referencing the
+   authoritative termination record, and `source_integrity_evidence` referencing
+   the reviewed source reconciliation and release decision. Retain the owner
+   evidence SHA-256 independently under operator control. Cancellation verifies
+   those file bindings and rechecks the source under T16. The owners establish the
+   truth of the deployment and reconciliation records.
+
+   ```sh
+   python3 scripts/management-backup-cut.py cancel-failed-cut \
+     --pg-bin-dir "$PG_BIN" --service MANAGEMENT_OPERATOR_SERVICE \
+     --schema hiroute --workspace WORKSPACE --freeze-id OPERATOR_FREEZE_ID \
+     --checkpoint PRIVATE_SNAPSHOT.json --owner-evidence PRIVATE_OWNER_EVIDENCE.json \
+     --owner-evidence-sha256 "$OWNER_EVIDENCE_PIN"
+   ```
+
+5. After confirmed cancellation, explicitly restart the corrected Management
+   fleet. If the operator connection was lost during cancellation, inspect the
+   live gate and connection limit before restarting. Keep both evidence files.
+   Cancellation retains every participant row and issues no backup packet,
+   production drain receipt or T18 owner receipt. Pending historical boots
+   still block future cuts. Preserve them for owner-led recovery of the backup
+   path with verified deployment and data history.
+
+中文操作要点：仅可撤销原始 Ready 源库的冻结。先维持限额零并停掉全体写入者、响应和
+自动重启。用 `inspect-failed-cut` 保留精确源库快照，由部署和数据所有者核对每个 pending
+boot 的真实进程退出、未知提交、ACK 前缀和源库状态。将快照 SHA-256 与两份权威证据的
+引用写入受保护的所有者文件，独立保留该文件的 SHA-256。`cancel-failed-cut` 在 T16 独占
+下重核快照后恢复原限额。证据不足须继续冻结。撤销后显式重启服务，保留所有 boot 记录，
+未排尽的历史 boot 仍会阻止后续备份。
 
 This implementation and its prepared offline/real-PG regressions await actual-main
 compilation and full multi-replica native qualification. In particular, hold an

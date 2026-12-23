@@ -17,13 +17,21 @@ use hiroute_application::{
 };
 use hiroute_application_api::{CanonicalDigest, ComputeCandidateRefV2, RevisionSetV1};
 use hiroute_domain::WorkspaceId;
-use hiroute_management_storage::{PgConfig, repository::PgControlRepository};
+use hiroute_management_storage::{
+    PgConfig, backup_gate::BackupParticipant, repository::PgControlRepository,
+};
 use hiroute_product_session::HostAuthority;
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use zeroize::Zeroizing;
 
+pub(crate) const STARTUP_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub(crate) struct EnterpriseRuntime {
-    backup: Option<hiroute_management_storage::backup_gate::BackupParticipant>,
+    backup: Option<BackupParticipant>,
     observation_maintenance: Option<super::enterprise_observation::Maintenance>,
     observation_store:
         Option<Arc<hiroute_management_storage::observation_query::PgObservationStore>>,
@@ -43,9 +51,38 @@ impl EnterpriseRuntime {
     ) -> Result<Self, String> {
         let repository = PgControlRepository::open(database, workspace.clone())
             .map_err(|error| error.to_string())?;
-        let backup = repository
+        let mut backup = repository
             .backup_participant()
             .map_err(|_| "management backup admission unavailable")?;
+        match Self::compose(
+            repository.clone(),
+            workspace,
+            root,
+            observation,
+            probe,
+            diagnostics,
+            budget_read,
+        ) {
+            Ok(mut runtime) => {
+                runtime.backup = Some(backup);
+                Ok(runtime)
+            }
+            Err(error) => Err(startup_error_after_drain(
+                error,
+                drain_repository_and_boot(&repository, &mut backup, STARTUP_DRAIN_TIMEOUT),
+            )),
+        }
+    }
+
+    fn compose(
+        repository: PgControlRepository,
+        workspace: WorkspaceId,
+        root: &Path,
+        observation: EnterpriseObservationPorts,
+        probe: Option<crate::management::ManagementProbeConfig>,
+        diagnostics: hiroute_diagnostics::runtime::DiagnosticsPort,
+        budget_read: Option<crate::management::ManagementBudgetRedisDeployment>,
+    ) -> Result<Self, String> {
         let (mut observation, observation_store) = observation.resolve(&repository)?;
         let shared_deletion = observation.take_shared_deletion();
         let catalog = crate::release_catalog::load_production_release_catalog()?;
@@ -73,16 +110,6 @@ impl EnterpriseRuntime {
         )));
         let mutation = Arc::new(EnterpriseMutation::new(config.clone(), provider.clone()));
         mutation.reconcile_startup_and_open()?;
-        let observation_maintenance = observation_store
-            .clone()
-            .map(|store| {
-                super::enterprise_observation::Maintenance::start(
-                    store,
-                    workspace.clone(),
-                    shared_deletion,
-                )
-            })
-            .transpose()?;
         let mut ports = ApplicationPorts::new(
             config.clone(),
             Arc::new(ManagementDiscovery),
@@ -90,7 +117,7 @@ impl EnterpriseRuntime {
             Arc::new(HostClock),
             observation.value_scope,
         )
-        .with_workspace(workspace)
+        .with_workspace(workspace.clone())
         .with_mutation(mutation)
         .with_client_access(config.clone())
         .with_prices(config.clone())
@@ -107,12 +134,19 @@ impl EnterpriseRuntime {
             )?);
         }
         ports.role = ControlRole::Management;
+        // Once the maintenance writer is launched, return its lifecycle owner.
+        let observation_maintenance = observation_store
+            .clone()
+            .map(|store| {
+                super::enterprise_observation::Maintenance::start(store, workspace, shared_deletion)
+            })
+            .transpose()?;
         Ok(Self {
             application: ApplicationService::new(ports),
             authority: Arc::new(ManagementAuthority(repository, provider)),
             observation_maintenance,
             observation_store,
-            backup: Some(backup),
+            backup: None,
         })
     }
 
@@ -122,18 +156,10 @@ impl EnterpriseRuntime {
             .is_some_and(|participant| participant.freeze_requested())
     }
 
-    pub(crate) fn finish_backup_drain(
-        &mut self,
-        timeout: std::time::Duration,
-    ) -> Result<(), String> {
-        let started = std::time::Instant::now();
-        self.repository()
-            .close_and_drain(timeout)
-            .map_err(|_| "management database drain incomplete")?;
-        if let Some(mut participant) = self.backup.take() {
-            participant
-                .finish_drained(timeout.saturating_sub(started.elapsed()))
-                .map_err(|_| "management backup process drain unconfirmed")?;
+    pub(crate) fn finish_backup_drain(&mut self, timeout: Duration) -> Result<(), String> {
+        if let Some(backup) = self.backup.as_mut() {
+            drain_repository_and_boot(&self.authority.0, backup, timeout)?;
+            self.backup.take();
         }
         Ok(())
     }
@@ -176,6 +202,27 @@ impl EnterpriseRuntime {
 
     pub(crate) fn stop_observation_maintenance(&mut self) {
         self.observation_maintenance.take();
+    }
+}
+
+fn drain_repository_and_boot(
+    repository: &PgControlRepository,
+    backup: &mut BackupParticipant,
+    timeout: Duration,
+) -> Result<(), String> {
+    let started = Instant::now();
+    repository
+        .close_and_drain(timeout)
+        .map_err(|_| "management database drain incomplete")?;
+    backup
+        .finish_drained(timeout.saturating_sub(started.elapsed()))
+        .map_err(|_| "management backup process drain unconfirmed".into())
+}
+
+pub(crate) fn startup_error_after_drain(error: String, drain: Result<(), String>) -> String {
+    match drain {
+        Ok(()) => error,
+        Err(drain) => format!("{error} ({drain})"),
     }
 }
 

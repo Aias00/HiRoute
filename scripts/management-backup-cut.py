@@ -5,6 +5,7 @@ No serving endpoint or ACK is forged. A missing boot receipt keeps the cut close
 The operator session retains the T16 migration lock through the entire dump/cut.
 """
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,11 @@ from management_pg_recovery.application import assets_sha256
 from management_pg_recovery.inventory import database_inventory, require_epoch_inventory
 from management_pg_recovery.operator import OperatorDatabase, MIGRATION_LOCK, literal, _environment
 from management_pg_recovery.transition import digest, entry, identity, prepared_target_digest, watermarks, workspace_state
+
+
+# Shared with backup_gate.rs. This lock covers just registration and freeze
+# admission. The T16 lifetime lock still excludes writers and unknown commits.
+REGISTRATION_LOCK = MIGRATION_LOCK + 1
 
 
 def checked_id(value):
@@ -41,6 +47,24 @@ def state(db):
         f"FROM {namespace}.management_backup_participant p WHERE NOT p.drained OR p.drained_at IS NULL)) "
         f"FROM {namespace}.management_backup_gate g WHERE singleton"
     ))
+
+
+def boots_without_backend(db):
+    """Identify pending boots that cannot acknowledge on their original session."""
+    return json.loads(db.query(f"""
+        SELECT pg_stat_clear_snapshot();
+        SELECT coalesce(jsonb_agg(p.boot_id ORDER BY p.boot_id),'[]'::jsonb)
+        FROM "{db.schema}".management_backup_participant p
+        WHERE (NOT p.drained OR p.drained_at IS NULL) AND NOT EXISTS (
+            SELECT FROM pg_stat_activity a JOIN pg_locks l ON l.pid=a.pid
+            WHERE a.pid=p.backend_pid AND a.backend_start<=p.joined_at
+                AND a.datname=current_database() AND a.backend_type='client backend'
+                AND l.locktype='advisory' AND l.database=a.datid AND l.granted
+                AND l.mode='ShareLock' AND l.objsubid=1
+                AND l.classid={MIGRATION_LOCK >> 32}::oid
+                AND l.objid={MIGRATION_LOCK & 0xFFFFFFFF}::oid
+        );
+    """))
 
 
 def require_current_markers(db):
@@ -72,24 +96,47 @@ def request_freeze(db, freeze_id):
     namespace = '"' + db.schema + '"'
     selected = literal(freeze_id)
     require_single_gate(db)
-    current=state(db)
-    if (current["freeze_id"] is None)!=(current["previous_connection_limit"] is None):
+    # The caller owns this connection and closes it on failure, rolling back
+    # any uncommitted changes. Read Committed sees registrations that won the
+    # lock before the cut, and later registrations see the committed gate.
+    db.query("BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL synchronous_commit=on; "
+             f"SELECT pg_advisory_xact_lock({REGISTRATION_LOCK}::bigint);")
+    current = state(db)
+    previous = current["previous_connection_limit"]
+    if (current["freeze_id"] is None) != (previous is None) or (
+            previous is not None and (type(previous) is not int or previous < -1)):
         raise RuntimeError("inconsistent backup gate state; preserve for diagnosis")
-    # The state is persistent before waiting. All current and restarted real
-    # management processes observe the same closed gate; a failed cut stays closed.
-    db.query("BEGIN; SET LOCAL synchronous_commit=on; "
-             f"SELECT singleton FROM {namespace}.management_backup_gate WHERE singleton FOR UPDATE; "
-             f"UPDATE {namespace}.management_backup_gate SET freeze_id={selected},"
-             "previous_connection_limit=(SELECT datconnlimit FROM pg_database "
-             "WHERE datname=current_database()) WHERE singleton AND freeze_id IS NULL; COMMIT;")
-    frozen = state(db)
-    if frozen["freeze_id"] != freeze_id:
+    if current["freeze_id"] not in (None, freeze_id):
         raise RuntimeError("another backup freeze already owns admission")
-    database = db.cut()["database"]
+    missing = boots_without_backend(db)
+    if missing:
+        raise RuntimeError(f"unconfirmed boots without original backup backends: {json.dumps(missing)}; "
+                           "backup admission unchanged; see failed-cut operator recovery")
+    if current["registered_boots"] == 0:
+        raise RuntimeError("no registered production fleet; connection counts cannot certify legacy writers")
+    database_cut = db.cut()
+    database = database_cut["database"]
     if not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", database):
         raise RuntimeError("unexpected database identifier")
-    db.query(f'ALTER DATABASE "{database}" CONNECTION LIMIT 0')
+    limit = database_cut["connection_limit"]
+    if previous is not None and limit not in (0, previous):
+        raise RuntimeError("connection limit disagrees with retained backup freeze")
+    db.query(f"UPDATE {namespace}.management_backup_gate SET freeze_id={selected},"
+             "previous_connection_limit=(SELECT datconnlimit FROM pg_database "
+             "WHERE datname=current_database()) WHERE singleton AND freeze_id IS NULL; "
+             f'ALTER DATABASE "{database}" CONNECTION LIMIT 0; COMMIT;')
+    frozen = state(db)
+    if frozen["freeze_id"] != freeze_id:
+        raise RuntimeError("backup freeze ownership changed")
     return frozen
+
+
+def flush_frozen_gate(db, freeze_id):
+    barrier = db.query("BEGIN; SET LOCAL synchronous_commit=on; "
+                       f'UPDATE "{db.schema}".management_backup_gate SET freeze_id=freeze_id '
+                       f"WHERE singleton AND freeze_id={literal(freeze_id)} RETURNING freeze_id; COMMIT;")
+    if barrier != freeze_id:
+        raise RuntimeError("durable T16 cut barrier lost freeze ownership")
 
 
 def await_production_drain(db, freeze_id, timeout):
@@ -108,17 +155,14 @@ def await_production_drain(db, freeze_id, timeout):
                 # its registration committed. Recheck after exclusive ownership.
                 require_single_gate(db)
                 final = state(db)
-                if final["freeze_id"] != freeze_id or final["participants"]:
+                if final["freeze_id"] != freeze_id or final["participants"] or final["registered_boots"] == 0:
                     raise RuntimeError("unconfirmed production process drain after migration exclusion")
-                namespace='"'+db.schema+'"'
-                barrier=db.query("BEGIN; SET LOCAL synchronous_commit=on; "
-                                 f"UPDATE {namespace}.management_backup_gate SET freeze_id=freeze_id "
-                                 f"WHERE singleton AND freeze_id={literal(freeze_id)} RETURNING freeze_id; COMMIT;")
-                if barrier!=freeze_id:
-                    raise RuntimeError("durable T16 cut barrier lost freeze ownership")
+                flush_frozen_gate(db, freeze_id)
                 return final
         if time.monotonic() >= deadline:
-            raise RuntimeError("production writers/responses or unknown commits remain unconfirmed; keep frozen")
+            boots = json.dumps([row["boot_id"] for row in frozen["participants"]])
+            raise RuntimeError("production writers/responses or unknown commits remain unconfirmed; "
+                               f"pending boots: {boots}; keep frozen")
         time.sleep(.1)
 
 
@@ -189,7 +233,6 @@ def release(args):
     with OperatorDatabase(args.pg_bin_dir, args.service, args.schema, args.workspace) as db:
         await_production_drain(db, args.freeze_id, args.timeout)
         namespace = '"' + db.schema + '"'
-        selected = literal(args.freeze_id)
         frozen = state(db)
         db.require_drained()
         # T18 recovery readiness is independent. Never reopen its revoked source
@@ -223,18 +266,82 @@ def release(args):
         else:
             manifest=archive.verify_packet(args.packet,args.manifest_sha256)
             archive.check_equal(manifest["facts"],production_facts(db))
-        limit = frozen["previous_connection_limit"]
-        if type(limit) is not int or limit < -1:
-            raise RuntimeError("original connection admission limit unavailable")
-        database = db.cut()["database"]
-        if not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", database):
-            raise RuntimeError("unexpected database identifier")
-        db.query("BEGIN; SET LOCAL synchronous_commit=on; "
-                 f'ALTER DATABASE "{database}" CONNECTION LIMIT {limit}; '
-                 f"UPDATE {namespace}.management_backup_gate SET freeze_id=NULL,previous_connection_limit=NULL "
-                 f"WHERE singleton AND freeze_id={selected}; COMMIT;")
+        restore_admission(db, args.freeze_id, frozen, db.require_drained()["database"])
     # Restart is explicit. The old runtime/pool is never silently resumed.
     return {"freeze_id": args.freeze_id, "admission_released": True, "restart_management_required": True}
+
+
+def restore_admission(db, freeze_id, frozen, database):
+    limit = frozen["previous_connection_limit"]
+    if frozen["freeze_id"] != freeze_id or type(limit) is not int or limit < -1:
+        raise RuntimeError("original connection admission or freeze ownership unavailable")
+    if not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", database):
+        raise RuntimeError("unexpected database identifier")
+    gate = f'"{db.schema}".management_backup_gate'
+    selected = literal(freeze_id)
+    restored = db.query("BEGIN; SET LOCAL synchronous_commit=on; "
+                        f"SELECT pg_advisory_xact_lock({REGISTRATION_LOCK}::bigint); "
+                        f"DO $release$ BEGIN IF NOT EXISTS(SELECT FROM {gate} WHERE singleton "
+                        f"AND freeze_id={selected} AND previous_connection_limit={limit} FOR UPDATE) "
+                        "OR (SELECT datconnlimit FROM pg_database WHERE datname=current_database())<>0 "
+                        "THEN RAISE EXCEPTION 'backup admission changed'; END IF; END $release$; "
+                        f'ALTER DATABASE "{database}" CONNECTION LIMIT {limit}; '
+                        f"UPDATE {gate} SET freeze_id=NULL,previous_connection_limit=NULL "
+                        f"WHERE singleton AND freeze_id={selected} RETURNING {selected}; COMMIT;")
+    if restored != freeze_id:
+        raise RuntimeError("backup admission release unconfirmed; verify the live gate before retry")
+
+
+def failed_cut_state(db, freeze_id):
+    require_single_gate(db)
+    db.lock()
+    database = db.require_drained()
+    frozen = state(db)
+    if frozen["freeze_id"] != freeze_id or type(frozen["previous_connection_limit"]) is not int or frozen["previous_connection_limit"] < -1:
+        raise RuntimeError("failed-cut inspection requires the exact retained freeze and original limit")
+    serving = workspace_state(db, db.schema, db.workspace)
+    if not serving["ready"] or serving["recovery_id"] is not None:
+        raise RuntimeError("T18 source or target requires the original recovery protocol")
+    flush_frozen_gate(db, freeze_id)
+    facts = production_facts(db)
+    archive.check_equal(database, db.require_drained())
+    archive.check_equal(frozen, state(db))
+    return {"format": "hiroute.management-failed-cut-state/v1", "database": identity(database),
+            "schema": db.schema, "workspace": db.workspace, "epoch": serving["epoch"],
+            "gate": frozen, "facts": facts}
+
+
+def inspect_failed_cut(args):
+    with OperatorDatabase(args.pg_bin_dir, args.service, args.schema, args.workspace) as db:
+        archive.write_json(args.output, failed_cut_state(db, args.freeze_id))
+    return args.output
+
+
+def read_pinned(path, pin):
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != pin:
+        raise RuntimeError("failed-cut snapshot or owner evidence pin mismatch")
+    return json.loads(data)
+
+
+def cancel_failed_cut(args):
+    evidence = read_pinned(args.owner_evidence, args.owner_evidence_sha256)
+    # This protected, independently pinned record comes from deployment/source
+    # owners. PostgreSQL cannot certify process termination or reconcile ACKs.
+    if (not isinstance(evidence, dict) or evidence.get("format") != "hiroute.management-failed-cut-owner/v1"
+            or any(not isinstance(evidence.get(key), str) or not evidence[key].strip()
+                   for key in ("checkpoint_sha256", "fleet_termination_evidence", "source_integrity_evidence"))):
+        raise RuntimeError("failed-cut cancellation requires reviewed owner evidence")
+    expected = read_pinned(args.checkpoint, evidence["checkpoint_sha256"])
+    if not isinstance(expected, dict) or expected.get("format") != "hiroute.management-failed-cut-state/v1":
+        raise RuntimeError("failed-cut cancellation requires its inspected source snapshot")
+    with OperatorDatabase(args.pg_bin_dir, args.service, args.schema, args.workspace) as db:
+        live = failed_cut_state(db, args.freeze_id)
+        archive.check_equal(expected, live)
+        restore_admission(db, args.freeze_id, live["gate"], live["database"]["database"])
+    return {"freeze_id": args.freeze_id, "failed_cut_cancelled": True,
+            "restart_management_required": True,
+            "unconfirmed_boots": [row["boot_id"] for row in live["gate"]["participants"]]}
 
 
 def owner_receipt(args):
@@ -265,7 +372,9 @@ def owner_receipt(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["cut", "release", "owner-receipt"])
+    commands = {"cut": cut, "release": release, "owner-receipt": owner_receipt,
+                "inspect-failed-cut": inspect_failed_cut, "cancel-failed-cut": cancel_failed_cut}
+    parser.add_argument("command", choices=commands)
     parser.add_argument("--pg-bin-dir", required=True, type=Path)
     parser.add_argument("--service", required=True)
     parser.add_argument("--schema", required=True)
@@ -278,11 +387,13 @@ def main():
     parser.add_argument("--manifest-sha256")
     parser.add_argument("--checkpoint",type=Path)
     parser.add_argument("--checkpoint-sha256")
+    parser.add_argument("--owner-evidence", type=Path)
+    parser.add_argument("--owner-evidence-sha256")
     parser.add_argument("--hirouted", type=Path)
     parser.add_argument("--hirouted-sha256")
     parser.add_argument("--console-assets", type=Path)
     args = parser.parse_args()
-    if not 0 < args.timeout <= 3600 or (args.command in ("cut","owner-receipt") and args.output is None):
+    if not 0 < args.timeout <= 3600 or (args.command in ("cut", "owner-receipt", "inspect-failed-cut") and args.output is None):
         parser.error("a fresh output and bounded positive timeout are required")
     if args.command=="owner-receipt" and args.prepared_plan is None:
         parser.error("owner-receipt requires the protected actual T18 prepared output")
@@ -290,8 +401,10 @@ def main():
         proofs=sum((args.prepared_plan is not None,args.packet is not None,args.checkpoint is not None))
         if proofs!=1 or (args.packet is not None and not args.manifest_sha256) or (args.checkpoint is not None and not args.checkpoint_sha256):
             parser.error("release requires one pinned packet/checkpoint or the actual T18 target plan")
+    if args.command == "cancel-failed-cut" and not (args.checkpoint and args.owner_evidence and args.owner_evidence_sha256):
+        parser.error("cancel-failed-cut requires the inspected snapshot and independently pinned owner evidence")
     os.umask(0o077)
-    result = {"cut":cut,"release":release,"owner-receipt":owner_receipt}[args.command](args)
+    result = commands[args.command](args)
     print(json.dumps(result) if isinstance(result, dict) else result)
 
 

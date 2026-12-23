@@ -7,7 +7,13 @@ use hiroute_domain::WorkspaceId;
 use hiroute_host_runtime::StandaloneLayout;
 use hiroute_management_storage::PgConfig;
 
-use crate::{console::ConsoleService, control::ManagedControlHandle};
+use crate::{
+    console::ConsoleService,
+    control::{
+        ManagedControlHandle,
+        enterprise::{EnterpriseRuntime, STARTUP_DRAIN_TIMEOUT, startup_error_after_drain},
+    },
+};
 
 pub(crate) mod budget;
 pub use budget::ManagementBudgetRedisDeployment;
@@ -20,6 +26,8 @@ mod tier2;
 pub use sync::{GatewaySyncDeployment, GatewaySyncPolicy, ManagementSync, read_deployment};
 pub use tier2::Tier2Deployment;
 #[cfg(test)]
+mod backup_lifecycle_tests;
+#[cfg(test)]
 mod retained_deletion_tests;
 
 pub struct ManagementHandle {
@@ -27,7 +35,7 @@ pub struct ManagementHandle {
     control: ManagedControlHandle,
     rpc: Option<rpc::Handle>,
     stopped: bool,
-    _runtime: crate::control::enterprise::EnterpriseRuntime,
+    _runtime: EnterpriseRuntime,
 }
 
 impl ManagementHandle {
@@ -70,6 +78,9 @@ impl ManagementHandle {
     }
 
     pub fn join(&mut self, timeout: Duration) -> Result<(), String> {
+        if !self.stopped {
+            return Err("management shutdown must be requested before join".into());
+        }
         let started = std::time::Instant::now();
         let rpc = self.rpc.as_mut().map_or(Ok(()), |rpc| rpc.join(timeout));
         let control = self
@@ -181,7 +192,7 @@ pub fn start_management_with_budget_read(
     if !storage_root.is_absolute() || !runtime_root.is_absolute() || !assets.is_absolute() {
         return Err("management roots and console assets must be absolute".into());
     }
-    let runtime = crate::control::enterprise::EnterpriseRuntime::open(
+    let mut runtime = EnterpriseRuntime::open(
         config,
         workspace,
         storage_root,
@@ -190,54 +201,75 @@ pub fn start_management_with_budget_read(
         diagnostics.port(),
         budget_read,
     )?;
-    let mut layout = StandaloneLayout::from_environment().map_err(|error| error.to_string())?;
-    layout.runtime_root = runtime_root.to_path_buf();
-    let console_control = Arc::new(
-        crate::console::control::ConsoleControl::open(&layout.data_root)
-            .map_err(|error| error.code().to_owned())?,
-    );
-    let mut control = crate::control::start_management_control(
-        runtime.application(),
-        runtime_root,
-        diagnostics.handle().clone(),
-    )
-    .map_err(|error| error.to_string())?;
-    control
-        .daemon
-        .console
-        .set(console_control.clone())
-        .map_err(|_| "management console control is already installed")?;
-    let client = hiroute_client_core::Client::in_process(
-        "console",
-        Arc::new(crate::control::InProcessControl {
-            daemon: control.daemon.clone(),
-            budgets: control.budgets.clone(),
-        }),
-    );
-    let console = match ConsoleService::start_management(
-        client,
-        runtime.authority(),
-        console_control,
-        layout,
-        assets,
-        Some(diagnostics),
-        runtime.repository(),
-    ) {
-        Ok(console) => console,
+    let control_start = (|| {
+        let mut layout = StandaloneLayout::from_environment().map_err(|error| error.to_string())?;
+        layout.runtime_root = runtime_root.to_path_buf();
+        let console_control = Arc::new(
+            crate::console::control::ConsoleControl::open(&layout.data_root)
+                .map_err(|error| error.code().to_owned())?,
+        );
+        let control = crate::control::start_management_control(
+            runtime.application(),
+            runtime_root,
+            diagnostics.handle().clone(),
+        )
+        .map_err(|error| error.to_string())?;
+        Ok((layout, console_control, control))
+    })();
+    let (layout, console_control, control) = match control_start {
+        Ok(parts) => parts,
         Err(error) => {
-            control.shutdown();
-            let _ = control.join(Duration::from_secs(10));
-            return Err(error);
+            runtime.stop_observation_maintenance();
+            return Err(startup_error_after_drain(
+                error,
+                runtime.finish_backup_drain(STARTUP_DRAIN_TIMEOUT),
+            ));
         }
     };
-    if let Some(store) = runtime.observation_store() {
-        console.attach_upstream_captures(store);
-    }
-    Ok(ManagementHandle {
-        console: Some(console),
+    let mut handle = ManagementHandle {
+        console: None,
         control,
         rpc: None,
         stopped: false,
         _runtime: runtime,
-    })
+    };
+    let console_start = (|| {
+        handle
+            .control
+            .daemon
+            .console
+            .set(console_control.clone())
+            .map_err(|_| "management console control is already installed")?;
+        let client = hiroute_client_core::Client::in_process(
+            "console",
+            Arc::new(crate::control::InProcessControl {
+                daemon: handle.control.daemon.clone(),
+                budgets: handle.control.budgets.clone(),
+            }),
+        );
+        ConsoleService::start_management(
+            client,
+            handle._runtime.authority(),
+            console_control,
+            layout,
+            assets,
+            Some(diagnostics),
+            handle._runtime.repository(),
+        )
+    })();
+    let console = match console_start {
+        Ok(console) => console,
+        Err(error) => {
+            handle.shutdown();
+            return Err(startup_error_after_drain(
+                error,
+                handle.join(STARTUP_DRAIN_TIMEOUT),
+            ));
+        }
+    };
+    if let Some(store) = handle._runtime.observation_store() {
+        console.attach_upstream_captures(store);
+    }
+    handle.console = Some(console);
+    Ok(handle)
 }
