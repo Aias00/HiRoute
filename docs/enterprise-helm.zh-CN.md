@@ -51,6 +51,38 @@ redis:
 
 **已有数据的环境**先检查 Management 卷属主、共享 Redis 缓存与密钥。改变 UID 可能使管理卷不可读，变更加密模式或密钥会使旧缓存无法复用。在维护窗口先排空请求，按实际部署约束更新身份与密钥，并确认全部 Gateway 使用相同配置后再开放流量。Gateway 使用滚动更新，新模板在替换 Pod 后生效。
 
+## Management 的 Redis 共享删除消费者
+
+会话删除包含 PostgreSQL 本地擦除、Redis 共享清理和各 Gateway 副本清除三个阶段。默认没有配置 Management 的 Redis 删除身份，原来的本地擦除继续可用，共享清理保持待办。Helm 安装提示与 Management Pod 的 `hiroute.io/shared-deletion: not-configured` 注解会指出这个状态。没有配置消费者不能作为完整删除成功的证据。
+
+为启用共享清理，请 Redis 管理员创建专用账户 `hiroute-management-session` 和独立密码。该账户只允许访问与 Gateway 相同租户前缀下的 `session:*` 键，允许连接所需的 `HELLO`、`SELECT`、`CLIENT SETINFO`，以及现有失效脚本需要的 `EVALSHA`、`SCRIPT LOAD`、`TYPE`、`GET`、`SMEMBERS`、`SET`、`DEL`。禁止授予 `runtime:*`、`quota:*`、其他租户、整库清空或 Redis 管理权限。不要复用 Gateway 的用户名、密码或 Secret，也不要通过扩大 Gateway 权限代替管理端身份。服务端 ACL 是实际权限边界，Chart 只能核对引用是否分离。
+
+通过原有 Secret 管理渠道把账户密码与 Redis CA 放入独立文件，再创建仅含 `password`、`ca.pem` 的 Secret。用户名作为非机密配置写入 values。
+
+```sh
+: "${INPUTS:?}" "${KUBE_CONTEXT:?}" "${NS:?}"
+kubectl --context "$KUBE_CONTEXT" -n "$NS" create secret generic hiroute-redis-deletion \
+  --from-file="password=$INPUTS/redis-deletion.password" \
+  --from-file="ca.pem=$INPUTS/redis-ca.pem"
+```
+
+将以下内容合入原有的完整 site values，保留原 Redis URL、前缀和 Gateway 凭据。
+
+```yaml
+redis:
+  url: rediss://redis.example.internal:6379/0
+  prefix: "hiroute:enterprise:main:"
+  username: hiroute-gateway
+  existingSecret: hiroute-redis-gateway
+  deletion:
+    username: hiroute-management-session
+    existingSecret: hiroute-redis-deletion
+```
+
+Chart 生成 `deletion_redis` 并沿用同一 URL 和 prefix，Management 以只读方式挂载 `/run/redis-deletion`，文件权限为 0440。Gateway、bootstrap 和 PostgreSQL 不挂载这份凭据。配置不完整、复用 Gateway 用户名或共享凭据 Secret 时渲染失败。连接／操作超时使用 2000／5000 ms，并发上限 8。管理端重新启动后从持久待办继续处理。已有环境应在保留数据和原有配置的前提下更新同版本 release，按照本页升级顺序滚动应用，不能用初装命令覆盖现场。
+
+启用后的 Pod 注解为 `configured`，它只证明部署配置已接通。实际验收仍需发起授权删除，核对 `distributed_cleanup.shared_cleanup_complete` 的真实 Redis 回执和 `replica_cleanup_pending`，最终以 `all_cleanup_complete` 为准。Redis 不可达或 ACL 不足时保持待办并查日志，不得记成已清理。完整提交与重放边界见[会话删除协议](management-session-deletion.md)。
+
 ## 一、安装并初始化
 
 在仓库根目录执行[新装脚本](../scripts/enterprise_helm_install.py)。使用一个预先准备好的专用 namespace，release 固定为 `hiroute`。将工作区 `workspace`、两份镜像引用和环境差异写入 `SITE_VALUES`。工作区默认为 `enterprise/main`。用 `PG_VALUES` 选择随包或外接 PG。下例按顺序合并三个文件，已合并成一份完整配置时只需一次 `-f`。

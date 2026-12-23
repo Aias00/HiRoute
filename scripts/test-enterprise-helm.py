@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline Helm lint and rendered-manifest regressions. No Kubernetes client is used."""
+"""Offline Helm lint and rendered-manifest regressions. No cluster is accessed; kubectl kustomize is used offline."""
 
 import json
 import shutil
@@ -395,6 +395,109 @@ class ChartTest(unittest.TestCase):
         for removed in ("metricsPort=9090", "maxBufferBytes=1024", "maxBufferBatches=16"):
             self.assert_chart_error(self.template(*base, "--set", f"monitoring.{removed}"),
                                     f"Additional property {removed.split('=')[0]}")
+
+    def test_management_deletion_redis_is_optional_and_uses_a_separate_identity(self):
+        base = self.values("external", "workloads") + list(IMAGES) + ["--is-upgrade"]
+        options = ["--set", "redis.deletion.username=hiroute-management-session,"
+                   "redis.deletion.existingSecret=hiroute-redis-deletion"]
+        for phase in ("management", "gateway", "serving"):
+            with self.subTest(phase=phase):
+                default = self.render(*base, "--set", f"phase={phase}")
+                enabled = self.render(*base, "--set", f"phase={phase}", *options)
+                key = ("Deployment", "hiroute-management")
+                config = ("ConfigMap", "hiroute-management-config")
+                self.assertNotIn("deletion_redis", json.loads(default[config]["data"]["sync.json"]))
+                self.assertEqual(default[key]["spec"]["template"]["metadata"]["annotations"]
+                                 ["hiroute.io/shared-deletion"], "not-configured")
+                self.assertNotIn("redis-deletion", by_name(pod(default[key])["volumes"]))
+                sync = json.loads(enabled[config]["data"]["sync.json"])
+                self.assertEqual(sync["deletion_redis"], {
+                    "url": "rediss://redis.example.internal:6379/0",
+                    "prefix": "hiroute:enterprise:main:", "username": "hiroute-management-session",
+                    "password_file": "/run/redis-deletion/password", "ca_file": "/run/redis-deletion/ca.pem",
+                    "connection_timeout_ms": 2000, "operation_timeout_ms": 5000, "max_in_flight": 8,
+                })
+                self.assertEqual(enabled[key]["spec"]["template"]["metadata"]["annotations"]
+                                 ["hiroute.io/shared-deletion"], "configured")
+                spec = pod(enabled[key])
+                self.assertEqual(by_name(spec["volumes"])["redis-deletion"]["secret"], {
+                    "secretName": "hiroute-redis-deletion", "defaultMode": 0o440,
+                    "items": [{"key": "password", "path": "password"}, {"key": "ca.pem", "path": "ca.pem"}],
+                })
+                self.assertEqual(by_name(spec["containers"][0]["volumeMounts"])["redis-deletion"], {
+                    "name": "redis-deletion", "mountPath": "/run/redis-deletion", "readOnly": True,
+                })
+                self.assert_no_secret_documents(enabled)
+                if phase != "management":
+                    self.assertEqual(enabled["Deployment", "hiroute-gateway"],
+                                     default["Deployment", "hiroute-gateway"])
+        # The initialization identity never receives the deletion credential.
+        bootstrap = self.render(*base, "--set", "phase=database,bootstrap.enabled=true", *options)
+        self.assertNotIn("redis-deletion", by_name(pod(bootstrap["Job", "hiroute-bootstrap-r1"])["volumes"]))
+        bundled = self.render(*self.values("bundled", "workloads"), *IMAGES,
+                              "--is-upgrade", "--set", "phase=serving", *options)
+        for component in ("hiroute-postgres", "hiroute-gateway"):
+            self.assertNotIn("hiroute-redis-deletion", json.dumps(pod(bundled["Deployment", component])))
+        default = self.render(*base, "--set", "phase=management")
+        self.assertEqual(default, self.render(*base, "--set", "phase=management,redis.deletion=null"))
+
+
+    def test_management_deletion_redis_rejects_incomplete_or_shared_credentials(self):
+        base = self.values("external", "workloads") + list(IMAGES) + [
+            "--is-upgrade", "--set", "phase=management"]
+        for setting, error in [
+            ("redis.deletion.username=hiroute-management-session", "redis.deletion.existingSecret"),
+            ("redis.deletion.existingSecret=hiroute-redis-deletion", "redis.deletion.username"),
+            ("redis.deletion.username=hiroute-gateway,redis.deletion.existingSecret=hiroute-redis-deletion",
+             "deletion Redis username must differ"),
+            ("redis.deletion.username=hiroute-management-session,redis.deletion.existingSecret=hiroute-redis-gateway",
+             "deletion Redis Secret must differ"),
+            ("redis.deletion.username=hiroute-management-session,redis.deletion.existingSecret=hiroute-pg-runtime",
+             "separate Secret objects"),
+            ("redis.deletion.username=hiroute-management-session,redis.deletion.existingSecret=hiroute-redis-deletion,redis.url=",
+             "set redis.url"),
+            ("redis.deletion.username=hiroute-management-session,redis.deletion.existingSecret=hiroute-redis-deletion,redis.prefix=",
+             "set redis.prefix"),
+            ("redis.deletion.username=hiroute-management-session,redis.deletion.existingSecret=history-key,"
+             "redis.contentEncryption.enabled=true,redis.contentEncryption.existingSecret=history-key",
+             "deletion Redis Secret must differ"),
+            ("redis.deletion.password=inline", "Additional property password"),
+        ]:
+            with self.subTest(setting=setting):
+                self.assert_chart_error(self.template(*base, "--set", setting), error)
+
+    def test_native_deletion_overlay_retains_config_and_isolates_the_secret(self):
+        directory = ROOT / "deploy/kubernetes"
+        native = self.decode(directory.joinpath("management.yaml").read_text(), "hiroute-system")
+        with tempfile.TemporaryDirectory(prefix="hiroute-deletion-overlay-") as scratch:
+            stage = Path(scratch)
+            shutil.copyfile(directory / "management.yaml", stage / "management.yaml")
+            shutil.copytree(directory / "management-redis-deletion", stage / "management-redis-deletion")
+            shutil.copyfile(stage / "management-redis-deletion/kustomization.yaml", stage / "kustomization.yaml")
+            result = subprocess.run(["kubectl", "kustomize", str(stage)],
+                                    text=True, capture_output=True, timeout=30, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        enabled = self.decode(result.stdout, "hiroute-system")
+        key = ("Deployment", "hiroute-management")
+        config = ("ConfigMap", "hiroute-management-config")
+        self.assertEqual(native[key]["spec"]["template"]["metadata"]["annotations"]
+                         ["hiroute.io/shared-deletion"], "not-configured")
+        self.assertNotIn("redis-deletion", by_name(pod(native[key])["volumes"]))
+        plain = json.loads(native[config]["data"]["sync.json"])
+        full = json.loads(enabled[config]["data"]["sync.json"])
+        deletion = full.pop("deletion_redis")
+        self.assertEqual(plain, full)
+        self.assertEqual(deletion["username"], "hiroute-management-session")
+        self.assertEqual(deletion["url"], "rediss://redis.example.internal:6379/0")
+        self.assertEqual(deletion["prefix"], "hiroute:enterprise:main:")
+        volume = by_name(pod(enabled[key])["volumes"])["redis-deletion"]["secret"]
+        self.assertEqual(volume["secretName"], "hiroute-redis-deletion")
+        self.assertEqual(volume["defaultMode"], 0o440)
+        self.assertEqual(volume["items"], [{"key": "password", "path": "password"},
+                                           {"key": "ca.pem", "path": "ca.pem"}])
+        self.assertEqual(enabled[key]["spec"]["template"]["metadata"]["annotations"]
+                         ["hiroute.io/shared-deletion"], "configured")
+        self.assert_no_secret_documents(enabled)
 
     def test_gateway_direct_staging_and_management_authority(self):
         base = self.values("external", "workloads") + list(IMAGES) + ["--is-upgrade"]

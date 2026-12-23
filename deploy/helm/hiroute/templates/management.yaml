@@ -2,6 +2,7 @@
 {{- if ne $phase "database" }}
 {{- $management := .Values.management }}
 {{- $claim := default "hiroute-management-state" $management.storage.existingClaim }}
+{{- $deletion := .Values.redis.deletion | default dict }}
 {{- $rbac := printf "%s-hiroute-tokenreview" .Release.Namespace }}
 {{- $sync := dict
     "listen" "0.0.0.0:7443"
@@ -17,6 +18,12 @@
     "token_review_concurrency" 16
     "policy" (dict "manifest_ttl_ms" 300000 "credential_ttl_ms" 600000 "hmac_ttl_ms" 600000 "refresh_ahead_ms" 5000 "issuance_skew_ms" 0 "deletion_page_size" 128)
 -}}
+{{- if $deletion.username }}
+{{- $_ := set $sync "deletion_redis" (dict
+    "url" .Values.redis.url "prefix" .Values.redis.prefix "username" $deletion.username
+    "password_file" "/run/redis-deletion/password" "ca_file" "/run/redis-deletion/ca.pem"
+    "connection_timeout_ms" 2000 "operation_timeout_ms" 5000 "max_in_flight" 8) -}}
+{{- end }}
 {{- $_ := set $sync "tier2" (dict "managed_capture" true "max_batch_records" 128 "max_batch_bytes" 4194304 "max_in_flight" 8 "timeout_ms" 3000) -}}
 apiVersion: v1
 kind: ServiceAccount
@@ -95,6 +102,7 @@ spec:
       labels:
         app.kubernetes.io/name: hiroute-management
       annotations:
+        hiroute.io/shared-deletion: {{ ternary "configured" "not-configured" (not (empty $deletion.username)) | quote }}
         checksum/sync-config: {{ $sync | mustToJson | sha256sum | quote }}
         checksum/pg-config: {{ include "hiroute.pgConfig" (dict "root" . "role" "runtime") | sha256sum | quote }}
     spec:
@@ -155,7 +163,17 @@ spec:
             - {name: roots, mountPath: /run/roots, readOnly: true}
             - {name: tls, mountPath: /run/tls, readOnly: true}
             - {name: state, mountPath: /state}
+            {{- if $deletion.username }}
+            - {name: redis-deletion, mountPath: /run/redis-deletion, readOnly: true}
+            {{- end }}
       volumes:
+        {{- if $deletion.username }}
+        - name: redis-deletion
+          secret:
+            secretName: {{ $deletion.existingSecret | quote }}
+            defaultMode: 0440
+            items: [{key: password, path: password}, {key: ca.pem, path: ca.pem}]
+        {{- end }}
         {{- include "hiroute.pgRuntimeVolumes" . | nindent 8 }}
         - name: tmp
           emptyDir: {sizeLimit: 64Mi}

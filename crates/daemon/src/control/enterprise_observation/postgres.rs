@@ -107,7 +107,7 @@ impl Maintenance {
             .spawn(move || {
                 let normal = Duration::from_secs(1);
                 let mut interval = normal;
-                let mut deletion_after = 0;
+                let mut deletion_sweep = super::deletion_worker::Sweep::default();
                 while matches!(
                     receiver.recv_timeout(interval),
                     Err(mpsc::RecvTimeoutError::Timeout)
@@ -127,7 +127,7 @@ impl Maintenance {
                             &principal,
                             shared,
                             &worker_cancellation,
-                            &mut deletion_after,
+                            &mut deletion_sweep,
                         ),
                         (None, _) => true,
                         _ => false,

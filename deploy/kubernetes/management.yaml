@@ -104,6 +104,8 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: hiroute-management
+      annotations:
+        hiroute.io/shared-deletion: not-configured
     spec:
       serviceAccountName: hiroute-management
       automountServiceAccountToken: true

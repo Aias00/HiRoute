@@ -47,6 +47,20 @@
     {{- fail "set storageClassName only when creating a Management PVC" -}}
   {{- end -}}
 {{- end -}}
+{{- $deletion := .Values.redis.deletion | default dict -}}
+{{- if or $deletion.username $deletion.existingSecret -}}
+  {{- $_ := required "set redis.deletion.username for Management shared deletion" $deletion.username -}}
+  {{- $_ := required "set redis.deletion.existingSecret for Management shared deletion" $deletion.existingSecret -}}
+  {{- $_ := required "set redis.url for Management shared deletion" .Values.redis.url -}}
+  {{- $_ := required "set redis.prefix for Management shared deletion" .Values.redis.prefix -}}
+  {{- if eq $deletion.username .Values.redis.username -}}
+    {{- fail "Management deletion Redis username must differ from the Gateway username" -}}
+  {{- end -}}
+  {{- if has $deletion.existingSecret (list .Values.redis.existingSecret (include "hiroute.redisContentSecret" .)) -}}
+    {{- fail "Management deletion Redis Secret must differ from Gateway and content-key Secrets" -}}
+  {{- end -}}
+  {{- $secrets = append $secrets $deletion.existingSecret -}}
+{{- end -}}
 {{- if $gateway -}}
   {{- $_ := required "set gateway.image to the qualified gateway build" .Values.gateway.image -}}
   {{- $_ := required "set management.caConfigMap for Gateway RPC trust" .Values.management.caConfigMap -}}

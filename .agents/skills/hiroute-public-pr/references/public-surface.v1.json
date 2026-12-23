@@ -25,6 +25,7 @@
     "deploy/helm/hiroute/examples/workloads.yaml",
     "deploy/helm/hiroute/files/postgres-init.sh",
     "deploy/helm/hiroute/files/postgres-roles.sql",
+    "deploy/helm/hiroute/templates/NOTES.txt",
     "deploy/helm/hiroute/templates/_helpers.tpl",
     "deploy/helm/hiroute/templates/bootstrap.yaml",
     "deploy/helm/hiroute/templates/gateway.yaml",
@@ -39,6 +40,9 @@
     "deploy/kubernetes/bootstrap.yaml",
     "deploy/kubernetes/gateway.yaml",
     "deploy/kubernetes/local-kind/images/Dockerfile",
+    "deploy/kubernetes/management-redis-deletion/deployment.patch.yaml",
+    "deploy/kubernetes/management-redis-deletion/kustomization.yaml",
+    "deploy/kubernetes/management-redis-deletion/sync-config.patch.yaml",
     "deploy/kubernetes/management.yaml",
     "deploy/kubernetes/usage-monitoring.yaml"
   ],

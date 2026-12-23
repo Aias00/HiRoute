@@ -1,0 +1,9 @@
+# Copy this file to the deployment directory as kustomization.yaml, alongside
+# management.yaml and the management-redis-deletion patch directory.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - management.yaml
+patches:
+  - path: management-redis-deletion/sync-config.patch.yaml
+  - path: management-redis-deletion/deployment.patch.yaml

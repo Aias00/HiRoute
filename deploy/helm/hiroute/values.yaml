@@ -54,7 +54,11 @@ redis:
   url: "" # rediss://HOST:PORT/DB, without credentials
   username: ""
   prefix: ""
-  existingSecret: "" # password, ca.pem
+  existingSecret: "" # Gateway password, ca.pem
+  # Separate Management ACL. Empty values leave shared deletion pending.
+  deletion:
+    username: ""
+    existingSecret: "" # Management deletion password, ca.pem
   contentEncryption:
     enabled: false
     existingSecret: "" # Separate Secret containing content.key

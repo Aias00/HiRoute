@@ -439,3 +439,58 @@ async fn sync_ack_clears_only_issued_exact_process_and_restart_does_not_retire_o
     assert_eq!(pending.replica_cleanup_pending, 1);
     assert!(!pending.all_cleanup_complete);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires an exclusive owned PostgreSQL fixture"]
+async fn shared_deletion_sweep_retries_old_jobs_despite_new_outbox_work() {
+    let case = case().await;
+    async fn append(case: &Case, number: u32) {
+        let session = format!("deletion-sweep-{number}");
+        seed(case, &format!("request-sweep-{number}"), &session).await;
+        let preview = case
+            .store
+            .preview_session_deletion_v2(&case.principal, &spec(case, &session), 2000)
+            .unwrap();
+        case.store
+            .apply_session_deletion_v2(&case.principal, &preview, &preview.change_digest, 2001)
+            .unwrap();
+    }
+    append(&case, 1).await;
+    append(&case, 2).await;
+    let (head, first) = case
+        .store
+        .pending_shared_deletions_in_sweep(&case.principal, 0, None, 1)
+        .unwrap();
+    assert_eq!(head, 2);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].sequence, 1);
+    // Redis failed for the first operation. Its receipt must stay absent, and
+    // continuously appended jobs must not extend this sweep past the captured head.
+    append(&case, 3).await;
+    let (same_head, second) = case
+        .store
+        .pending_shared_deletions_in_sweep(&case.principal, first[0].sequence, Some(head), 32)
+        .unwrap();
+    assert_eq!(same_head, head);
+    assert_eq!(
+        second.iter().map(|job| job.sequence).collect::<Vec<_>>(),
+        [2]
+    );
+    append(&case, 4).await;
+    let (_, end) = case
+        .store
+        .pending_shared_deletions_in_sweep(&case.principal, second[0].sequence, Some(head), 32)
+        .unwrap();
+    assert!(end.is_empty());
+    let (new_head, retried) = case
+        .store
+        .pending_shared_deletions_in_sweep(&case.principal, 0, None, 1)
+        .unwrap();
+    assert_eq!(new_head, 4);
+    assert_eq!(retried, first);
+    let progress = case
+        .store
+        .session_deletion_progress(&case.principal, &first[0].operation_id)
+        .unwrap();
+    assert!(!progress.unwrap().shared_cleanup_complete);
+}

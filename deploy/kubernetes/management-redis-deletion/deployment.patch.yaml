@@ -1,0 +1,21 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hiroute-management
+  namespace: hiroute-system
+spec:
+  template:
+    metadata:
+      annotations:
+        hiroute.io/shared-deletion: configured
+    spec:
+      containers:
+        - name: management
+          volumeMounts:
+            - {name: redis-deletion, mountPath: /run/redis-deletion, readOnly: true}
+      volumes:
+        - name: redis-deletion
+          secret:
+            secretName: hiroute-redis-deletion
+            defaultMode: 0440
+            items: [{key: password, path: password}, {key: ca.pem, path: ca.pem}]

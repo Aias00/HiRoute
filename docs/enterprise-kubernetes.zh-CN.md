@@ -188,6 +188,35 @@ Gateway 清单使用匹配构建的 `--tier2-managed-content`、`--tier2-content
 
 使用受限供应商 Key 时，另需准备独立的额度签发工具并完成[预算开账](management-postgres.md#provision-a-limited-key-ledger)，并为企业预算查询挂载独立的[只读 Redis 账户](management-gateway-sync.md#deployment-inputs)。这些操作与签发员工凭据各自独立。
 
+## 接通 Redis 共享删除
+
+默认 `management.yaml` 保持既有的本地擦除行为，Management Pod 注解为 `hiroute.io/shared-deletion: not-configured`。共享清理仍处于待办状态。完整删除还需要 Management 的独立 Redis 消费者，不能用本地擦除成功或 Gateway 的清除 ACK 代替 Redis 回执。
+
+请 Redis 管理员按 [Management 删除身份](enterprise-helm.zh-CN.md#management-的-redis-共享删除消费者)准备只覆盖当前租户 `session:*` 的专用 ACL 用户和独立密码。Management 不需要解密 Gateway 历史内容的密钥，也不应获得 `quota:*`、`runtime:*` 或整库管理权限。
+
+```bash
+k create secret generic hiroute-redis-deletion \
+  --from-file="password=$INPUTS/redis-deletion.password" \
+  --from-file="ca.pem=$INPUTS/redis-ca.pem"
+```
+
+在前面创建的部署目录加入[可选补丁](../deploy/kubernetes/management-redis-deletion/kustomization.yaml)。Kustomization 放在部署目录根部，补丁目录与 `management.yaml` 同级。它只组合 Management 阶段，不会安装 bootstrap 或启动 Gateway。
+
+```bash
+cp -R deploy/kubernetes/management-redis-deletion "$MANIFEST_DIR/"
+cp "$MANIFEST_DIR/management-redis-deletion/kustomization.yaml" "$MANIFEST_DIR/kustomization.yaml"
+```
+
+在部署副本的 `management-redis-deletion/sync-config.patch.yaml` 中核对 `sync.json` 的完整值，保留 `management.yaml` 中已有的自定义字段。将 `deletion_redis.url` 改为两个 Gateway 实际使用、证书能验证的 Redis URL，将 prefix 改为相同租户前缀，username 改为独立管理账户。示例用户名为 `hiroute-management-session`，Secret 为 `hiroute-redis-deletion`。如果改变 Secret 名，修改 `deployment.patch.yaml` 的引用。密码和 CA 只从 Secret 挂载，不能加入 ConfigMap 或版本库。
+
+```bash
+kubectl kustomize "$MANIFEST_DIR" > "$MANIFEST_DIR/management-with-deletion.yaml"
+k apply -f "$MANIFEST_DIR/management-with-deletion.yaml"
+k rollout status deployment/hiroute-management --timeout=3m
+```
+
+不要再应用未含补丁的基础 `management.yaml`，以免卸下消费者。配置更新后按既有更新流程重启 Management，并从实际挂载的 `/run/config/sync.json` 核对非机密 URL、prefix、username 和文件路径。`hiroute.io/shared-deletion: configured` 只表明部署已配置，真实完成状态仍以授权删除返回的 `distributed_cleanup` 各阶段及管理端待办为准。Redis 中断／权限不足时保留待办，正确消费者恢复后继续。详见[会话删除协议](management-session-deletion.md)。
+
 ## Direct 投递监控
 
 Gateway 随认证控制面自动启用用量上报，队列固定为 32 MiB、4096 批。每个 Pod 通过 `usage-metrics` 端口 9317 提供 `GET /metrics`，业务 Service 仅开放 8317。指标端口无需认证，先限制可信采集端的访问范围，再部署 Pod。勿将 9317 发布到外部入口。

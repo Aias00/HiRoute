@@ -201,6 +201,22 @@ impl PgObservationStore {
         after: i64,
         limit: i32,
     ) -> Result<Vec<compensation::Job>, Error> {
+        self.pending_shared_deletions_in_sweep(p, after, None, limit)
+            .map(|(_, jobs)| jobs)
+    }
+
+    /// Keep one maintenance sweep bounded by the head observed on its first page.
+    /// Later deletions cannot postpone retries of failed earlier operations forever.
+    pub fn pending_shared_deletions_in_sweep(
+        &self,
+        p: &ObservationPrincipalV1,
+        after: i64,
+        through: Option<i64>,
+        limit: i32,
+    ) -> Result<(i64, Vec<compensation::Job>), Error> {
+        if through.is_some_and(|head| head < 0 || head < after) {
+            return Err(Error::InvalidQuery);
+        }
         self.deletion_principal(p)?;
         let ws = p.workspace_id.to_string();
         let epoch = self.epoch.clone();
@@ -219,16 +235,26 @@ impl PgObservationStore {
             production::share_workspace(&tx, scope)
                 .await
                 .map_err(map_compensation)?;
-            let result = compensation::pending_shared(&tx, scope, after, limit)
+            let head = match through {
+                Some(head) => head,
+                None => tx.query_one(
+                    "SELECT coalesce(max(sequence),0) FROM deletion_compensation WHERE workspace=$1 AND control_epoch=$2",
+                    &[&scope.workspace, &scope.control_epoch],
+                ).await.map_err(storage)?.try_get(0).map_err(storage)?,
+            };
+            let mut result = compensation::pending_shared(&tx, scope, after, limit)
                 .await
                 .map_err(map_compensation)?;
+            // The ordered, row-limited query may include newer work on the final
+            // page. It belongs to the next sweep, with its own captured head.
+            result.retain(|job| job.sequence <= head);
             for job in &result {
                 production::validate_job(&tx, scope, job)
                     .await
                     .map_err(map_compensation)?;
             }
             tx.commit().await.map_err(storage)?;
-            Ok(result)
+            Ok((head, result))
         })
     }
     /// Trusted management adapter supplies only a successful T33 receipt's actual

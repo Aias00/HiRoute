@@ -125,6 +125,14 @@
         "username": {"type": "string", "pattern": "^([A-Za-z0-9_.][A-Za-z0-9_.-]*)?$"},
         "prefix": {"type": "string", "pattern": "^([A-Za-z0-9_][A-Za-z0-9_:/.-]*:)?$"},
         "existingSecret": {"$ref": "#/definitions/optionalName"},
+        "deletion": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "username": {"type": "string", "pattern": "^([A-Za-z0-9_.][A-Za-z0-9_.-]*)?$"},
+            "existingSecret": {"$ref": "#/definitions/optionalName"}
+          }
+        },
         "contentKeySecret": {"$ref": "#/definitions/optionalName"},
         "contentEncryption": {
           "type": "object",
