@@ -21,17 +21,42 @@ fn version(workspace: &WorkspaceId) -> PlanVersionV1 {
             )
         })
         .unwrap();
+    let mut configuration =
+        PlanVersionV1::from_unversioned_compiled_recovery(workspace.clone(), compiled.clone())
+            .unwrap()
+            .configuration;
+    let mode = ComplexityClassifierModeV1::DecisionServiceV2 {
+        service: Box::new(record(1)),
+    };
     let mut body = compiled.body.as_ref().clone();
-    let RequestOwnedRouteV1::Classified { classifier, .. } = &mut body.materialized.request_owned
+    let RequestOwnedRouteV1::Classified {
+        classifier,
+        judgment,
+        native_protocol,
+        ..
+    } = &mut body.materialized.request_owned
     else {
         unreachable!()
     };
-    classifier.mode = ComplexityClassifierModeV1::DecisionServiceV2 {
-        service: Box::new(record(1)),
+    // A custom decision extension cannot retain LocalRules/native judgment policy.
+    *classifier = ComplexityClassifierV1::with_mode(Vec::new(), mode.clone()).unwrap();
+    *judgment = None;
+    *native_protocol = None;
+    let AgentPlanStrategyV2::SmartSaving {
+        classifier,
+        complex_keywords,
+        native_protocol,
+        ..
+    } = &mut configuration.strategy
+    else {
+        unreachable!()
     };
+    *classifier = mode;
+    complex_keywords.clear();
+    *native_protocol = None;
     body.materialized_route_digest = body.materialized.route_digest().unwrap();
     let compiled = CompiledAgentPlanV1::seal_current(body).unwrap();
-    PlanVersionV1::from_unversioned_compiled_recovery(workspace.clone(), compiled).unwrap()
+    PlanVersionV1::new(workspace.clone(), configuration, compiled).unwrap()
 }
 
 fn seed_version(fixture: &Fixture, workspace: &WorkspaceId, version: &PlanVersionV1) {
@@ -141,11 +166,15 @@ fn publication(
         .plans
         .iter()
         .map(|compiled| {
-            let version = PlanVersionV1::from_unversioned_compiled_recovery(
-                workspace.clone(),
-                compiled.clone(),
-            )
-            .unwrap();
+            let version = if compiled == &version.compiled {
+                version.clone()
+            } else {
+                PlanVersionV1::from_unversioned_compiled_recovery(
+                    workspace.clone(),
+                    compiled.clone(),
+                )
+                .unwrap()
+            };
             PlanHeadV1 {
                 reference: version.reference.clone(),
                 head_revision: version.reference.content_revision,

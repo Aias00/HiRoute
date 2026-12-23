@@ -69,6 +69,45 @@ impl Case {
                 rows::literal(w.as_str()),rows::literal(epoch),rows::literal(session),
                 rows::literal(session),rows::literal(w.as_str()),rows::literal(epoch),rows::literal(id)
             ));
+            // The amount fixture's placeholder relation is sufficient for thin
+            // accounting reads, but text anchors decode the full public link.
+            let link = RunObservationLink {
+                workspace_id: w.clone(),
+                request_id: LogicalRequestId::parse(id).unwrap(),
+                task_id: "content-visibility-task".into(),
+                run_id: "analysis-run".into(),
+                producer_epoch: format!("producer-{epoch}"),
+                source_event_id: format!("relation-{id}"),
+                plan_id: "value-plan".into(),
+                plan_revision: "1".into(),
+                publication_ref: "seeded-pinned-v1".into(),
+                harness_id: "content-visibility-harness".into(),
+                protocol_kind: "responses".into(),
+                native_session_id: Some(session.into()),
+                native_turn_id: Some(format!("turn-{id}")),
+                parent_context_ref: None,
+                continued_from_run_id: None,
+            };
+            let scope = CanonicalDigest::of(&(
+                &link.task_id,
+                &link.run_id,
+                &link.plan_id,
+                &link.plan_revision,
+                &link.publication_ref,
+                &link.harness_id,
+                &link.protocol_kind,
+                &link.native_session_id,
+                &link.native_turn_id,
+                &link.parent_context_ref,
+                &link.continued_from_run_id,
+            ))
+            .unwrap();
+            f.operator_sql(&format!(
+                "UPDATE hiroute.observation_query_relation SET body={},scope_digest={} WHERE workspace={} AND control_epoch={} AND request_id={}",
+                rows::literal(&serde_json::to_string(&link).unwrap()),
+                rows::literal(scope.as_str()), rows::literal(w.as_str()),
+                rows::literal(epoch), rows::literal(id)
+            ));
             f.runtime().block_on(async {
                 let p = PgPool::open(f.config("runtime")).await.unwrap();
                 let request = LogicalRequestId::parse(id).unwrap();
@@ -131,14 +170,39 @@ impl Case {
             true,
         )
         .unwrap();
-        Self {
+        let case = Self {
             fixture: f,
             workspace: w,
             source: old,
             store,
             source_store,
             reader,
+        };
+        // Establish valid ordinary-search anchors before introducing any
+        // policy, expiry or erasure change in the regression itself.
+        let query = Self::search_query();
+        for hits in [
+            case.store
+                .search_observed_text(&case.reader, &query, NOW)
+                .unwrap()
+                .hits,
+            case.store
+                .search_observed_sessions(&case.reader, &query, NOW)
+                .unwrap()
+                .hits,
+        ] {
+            assert_eq!(hits.len(), 2);
+            for hit in &hits {
+                assert_eq!(hit.native_turn_id, Some(format!("turn-{}", hit.request_id)));
+            }
+            assert_eq!(
+                hits.into_iter()
+                    .map(|hit| hit.request_id)
+                    .collect::<std::collections::BTreeSet<_>>(),
+                std::collections::BTreeSet::from(["old-a".into(), "current-a".into()]),
+            );
         }
+        case
     }
     fn read(
         &self,
@@ -166,7 +230,16 @@ impl Case {
         let mut q = ObservationAnalysisQueryV1::new(AnalysisViewV1::Conversations);
         q.query = Some("needle".into());
         q.limit = 1;
-        self.read(&q, now).unwrap()
+        let page = self.read(&q, now).unwrap();
+        if let Some(cursor) = &page.next_cursor {
+            // A continuation binds the original keyword as well as its limit.
+            // Prove this exact request succeeds before testing invalidation.
+            q.cursor = Some(cursor.clone());
+            let next = self.read(&q, now).unwrap();
+            assert_eq!(next.conversations.len(), 1);
+            assert!(next.next_cursor.is_none());
+        }
+        page
     }
     fn stale(&self, page: &ObservationAnalysisPageV1, now: i64) {
         let mut q = ObservationAnalysisQueryV1::new(AnalysisViewV1::Conversations);
@@ -177,6 +250,7 @@ impl Case {
             ObservationQueryError::StalePreview
         );
         q.analysis_scope = None;
+        q.query = Some("needle".into());
         q.cursor = page.next_cursor.clone();
         assert!(
             q.cursor.is_some(),
@@ -187,8 +261,8 @@ impl Case {
             ObservationQueryError::StalePreview
         );
     }
-    fn old_not_searchable(&self, now: i64) {
-        let q = ObservationSearchQueryV2 {
+    fn search_query() -> ObservationSearchQueryV2 {
+        ObservationSearchQueryV2 {
             from_ms: 0,
             to_ms: NOW,
             session_id: None,
@@ -200,7 +274,10 @@ impl Case {
             native_model: None,
             outcome: None,
             only_model_switch: false,
-        };
+        }
+    }
+    fn old_not_searchable(&self, now: i64) {
+        let q = Self::search_query();
         for hits in [
             self.store
                 .search_observed_text(&self.reader, &q, now)
