@@ -98,6 +98,18 @@ fn installed_status_schema_keeps_completeness_and_tier2_coverage() {
         envelope["data"]["descriptor"]["stdin_channels"],
         json!(["request_stdin", "request_file", "capability_fd"])
     );
+    let purpose = envelope["data"]["descriptor"]["help"]["purpose"]
+        .as_str()
+        .unwrap();
+    assert!(purpose.contains("fact and content completeness"));
+    assert!(purpose.contains("Tier 2 coverage"));
+    assert!(!purpose.contains("Tier 1"));
+    let help = Command::new(env!("CARGO_BIN_EXE_hiroute"))
+        .args(["sessions", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains(purpose));
     let request = envelope["data"]["schemas"]["request"].to_string();
     let response = envelope["data"]["schemas"]["response"].to_string();
     assert!(request.contains("tier2_coverage") && request.contains("limit"));
