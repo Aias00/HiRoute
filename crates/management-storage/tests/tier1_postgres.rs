@@ -285,6 +285,165 @@ async fn direct_commit_is_out_of_order_idempotent_and_loss_tolerant() {
     assert!(loss_tolerant);
 }
 
+#[tokio::test]
+#[ignore = "requires an isolated, disposable PostgreSQL 16.16 fixture"]
+async fn tier1_commit_waits_for_retention_lock_before_writing_events() {
+    const RETENTION_WS: &str = "enterprise/tier1-retention-lock";
+    const RETENTION_EPOCH: &str = "epoch-retention-lock";
+
+    let manifest: Value = serde_json::from_slice(
+        &std::fs::read(std::env::var("HIROUTE_PG_FIXTURE_MANIFEST").unwrap()).unwrap(),
+    )
+    .unwrap();
+    let config = |name: &str| -> PgConfig {
+        serde_json::from_slice(&std::fs::read(manifest["configs"][name].as_str().unwrap()).unwrap())
+            .unwrap()
+    };
+    let migration = PgPool::open(config("migrate")).await.unwrap();
+    migration.bootstrap("hiroute_runtime").await.unwrap();
+    migration.install_tier1_schema().await.unwrap();
+    migration.install_observation_query_schema().await.unwrap();
+    let runtime = PgPool::open(config("runtime")).await.unwrap();
+
+    // Seed stream rows ahead of time so an observer can probe `FOR UPDATE NOWAIT`
+    // while retention holds `observation_query_meta FOR UPDATE`. If a Tier 1 commit
+    // locked `tier1_stream` before `observation_query_meta`, this probe would fail.
+    {
+        let seed = runtime.get().await.unwrap();
+        for (producer, loss_tolerant) in [("producer-a", false), ("producer-direct", true)] {
+            seed.execute(
+                "INSERT INTO tier1_stream(workspace,control_epoch,producer_epoch,stream,loss_tolerant)
+                 VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+                &[
+                    &RETENTION_WS,
+                    &RETENTION_EPOCH,
+                    &producer,
+                    &(UsageStream::RunRelation as i32),
+                    &loss_tolerant,
+                ],
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    // Model retention::erase_request holding the ingest lock while inserting tombstones.
+    let mut eraser_db = runtime.get().await.unwrap();
+    let eraser = eraser_db.transaction().await.unwrap();
+    eraser
+        .execute(
+            "INSERT INTO observation_query_meta(workspace,control_epoch) VALUES($1,$2) ON CONFLICT DO NOTHING",
+            &[&RETENTION_WS, &RETENTION_EPOCH],
+        )
+        .await
+        .unwrap();
+    eraser
+        .query_one(
+            "SELECT revision FROM observation_query_meta WHERE workspace=$1 AND control_epoch=$2 FOR UPDATE",
+            &[&RETENTION_WS, &RETENTION_EPOCH],
+        )
+        .await
+        .unwrap();
+    for (req_id, session_id) in [
+        ("retention-race", "retention-session"),
+        ("direct-retention-race", "direct-retention-session"),
+    ] {
+        eraser
+            .execute(
+                "INSERT INTO observation_query_tombstone(workspace,control_epoch,request_id,session_id,content_only,delete_rollups,deleted_at_ms) VALUES($1,$2,$3,$4,false,false,$5)",
+                &[&RETENTION_WS, &RETENTION_EPOCH, &req_id, &session_id, &1_i64],
+            )
+            .await
+            .unwrap();
+    }
+
+    let mut wal_record = relation(1, "retention-race");
+    wal_record.bundle_version.as_mut().unwrap().workspace_id = RETENTION_WS.into();
+    wal_record.bundle_version.as_mut().unwrap().control_epoch = RETENTION_EPOCH.into();
+    let wal_batch = ReportUsageBatchRequest {
+        control_epoch: RETENTION_EPOCH.into(),
+        batch_id: "batch-retention-wal".into(),
+        records: vec![wal_record],
+        ..Default::default()
+    };
+
+    let mut direct_record = relation(1, "direct-retention-race");
+    direct_record.producer_epoch = "producer-direct".into();
+    direct_record.bundle_version.as_mut().unwrap().workspace_id = RETENTION_WS.into();
+    direct_record.bundle_version.as_mut().unwrap().control_epoch = RETENTION_EPOCH.into();
+    let direct_records = vec![direct_record];
+    let direct_batch = ReportUsageBatchRequest {
+        control_epoch: RETENTION_EPOCH.into(),
+        batch_id: content_addressed_batch_id(RETENTION_WS, RETENTION_EPOCH, &direct_records),
+        records: direct_records,
+        ..Default::default()
+    };
+    let direct_retry = direct_batch.clone();
+
+    let wal_pool = runtime.clone();
+    let wal_commit = tokio::spawn(async move {
+        wal_pool
+            .commit_tier1_batch(RETENTION_WS, RETENTION_EPOCH, &wal_batch)
+            .await
+    });
+    let direct_pool = runtime.clone();
+    let direct_commit = tokio::spawn(async move {
+        direct_pool
+            .commit_direct_tier1_batch(RETENTION_WS, RETENTION_EPOCH, &direct_batch)
+            .await
+    });
+
+    // Give both spawned tasks time to reach the first blocking PG lock, then verify
+    // neither acquired `tier1_stream FOR UPDATE` ahead of `observation_query_meta`.
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert!(!wal_commit.is_finished());
+    assert!(!direct_commit.is_finished());
+    {
+        let mut probe_db = runtime.get().await.unwrap();
+        let probe_tx = probe_db.transaction().await.unwrap();
+        let locked_streams = probe_tx
+            .query(
+                "SELECT id FROM tier1_stream WHERE workspace=$1 AND control_epoch=$2 FOR UPDATE NOWAIT",
+                &[&RETENTION_WS, &RETENTION_EPOCH],
+            )
+            .await
+            .expect("Tier 1 commits must wait on observation_query_meta before locking tier1_stream");
+        assert_eq!(locked_streams.len(), 2);
+        probe_tx.rollback().await.unwrap();
+    }
+
+    eraser.commit().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), wal_commit)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), direct_commit)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    // Both WAL and Direct tombstoned events must be stored scrubbed with retired_digest,
+    // and retrying the scrubbed Direct batch must succeed idempotently.
+    let observer = runtime.get().await.unwrap();
+    for req_id in ["retention-race", "direct-retention-race"] {
+        let row = observer
+            .query_one(
+                "SELECT octet_length(e.record), e.retired_digest IS NOT NULL FROM tier1_event e JOIN tier1_stream s ON s.id=e.stream_id WHERE s.workspace=$1 AND s.control_epoch=$2 AND e.request_id=$3",
+                &[&RETENTION_WS, &RETENTION_EPOCH, &req_id],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, i32>(0), 0);
+        assert!(row.get::<_, bool>(1));
+    }
+    runtime
+        .commit_direct_tier1_batch(RETENTION_WS, RETENTION_EPOCH, &direct_retry)
+        .await
+        .expect("retrying a tombstoned/scrubbed direct batch must remain idempotent");
+}
+
 #[derive(serde::Deserialize)]
 struct Captured {
     epoch: String,

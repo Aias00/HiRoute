@@ -165,6 +165,15 @@ impl PgPool {
         }
         let query_enabled =
             crate::observation_query::ingest::enabled(&tx, &self.config.schema).await?;
+        if query_enabled {
+            // Lock observation_query_meta before tier1_stream/tier1_event writes. Retention
+            // erase_request/scrub_reports takes observation_query_meta FOR UPDATE before
+            // updating tier1_event, so this order prevents their AB-BA PostgreSQL deadlock
+            // (40P01) and keeps an in-flight commit from inserting raw tier1_event.record or
+            // delivery rows after erase_request commits observation_query_tombstone and finishes
+            // scrub_reports.
+            crate::observation_query::ingest::lock(&tx, workspace, control_epoch).await?;
+        }
         let mut affected = BTreeSet::new();
         let mut native_ready = Vec::new();
         let mut committed = Vec::with_capacity(streams.len());
@@ -214,10 +223,6 @@ impl PgPool {
             });
         }
         if query_enabled {
-            // Event and per-stream writes above can run concurrently across replicas.
-            // Serialize only the final projection/revision refresh so readers never
-            // observe a revision before all rows in this transaction are committed.
-            crate::observation_query::ingest::lock(&tx, workspace, control_epoch).await?;
             crate::observation_query::ingest::refresh(&tx, workspace, control_epoch, &affected)
                 .await?;
             for (stream_id, record) in native_ready {

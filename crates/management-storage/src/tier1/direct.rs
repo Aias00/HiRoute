@@ -55,6 +55,15 @@ impl PgPool {
             .await?;
         let query_enabled =
             crate::observation_query::ingest::enabled(&tx, &self.config.schema).await?;
+        if query_enabled {
+            // Lock observation_query_meta before tier1_stream/tier1_event writes. Retention
+            // erase_request/scrub_reports takes observation_query_meta FOR UPDATE before
+            // updating tier1_event, so this order prevents their AB-BA PostgreSQL deadlock
+            // (40P01) and keeps an in-flight commit from inserting raw tier1_event.record or
+            // delivery rows after erase_request commits observation_query_tombstone and finishes
+            // scrub_reports.
+            crate::observation_query::ingest::lock(&tx, workspace, control_epoch).await?;
+        }
 
         let mut affected = BTreeSet::new();
         let mut native_ready = Vec::new();
@@ -85,11 +94,21 @@ impl PgPool {
                 .map_err(|_| ReportError::DataLoss)?;
 
             for record in records {
-                let inserted =
-                    insert_direct_event(&tx, stream_id, workspace, control_epoch, stream, record)
-                        .await?;
+                let outcome = insert_direct_event(
+                    &tx,
+                    stream_id,
+                    workspace,
+                    control_epoch,
+                    stream,
+                    record,
+                    query_enabled,
+                )
+                .await?;
                 highest = highest.max(record.sequence);
-                if !inserted {
+                let DirectInsert::Inserted { erased } = outcome else {
+                    continue;
+                };
+                if erased {
                     continue;
                 }
                 affected.insert(record.request_id.clone());
@@ -99,7 +118,7 @@ impl PgPool {
                          (workspace,control_epoch,producer_epoch,sequence,stream_id,event_id,digest)
                          SELECT s.workspace,s.control_epoch,s.producer_epoch,e.sequence,e.stream_id,e.event_id,sha256(e.record)
                          FROM tier1_event e JOIN tier1_stream s ON s.id=e.stream_id
-                         WHERE e.stream_id=$1 AND e.sequence=$2::text::numeric
+                         WHERE e.stream_id=$1 AND e.sequence=$2::text::numeric AND octet_length(e.record)>0
                          ON CONFLICT DO NOTHING",
                         &[&stream_id, &record.sequence.to_string()],
                     )
@@ -123,10 +142,6 @@ impl PgPool {
         }
 
         if query_enabled {
-            // Event and per-stream writes above can run concurrently across replicas.
-            // Serialize only the final projection/revision refresh so readers never
-            // observe a revision before all rows in this transaction are committed.
-            crate::observation_query::ingest::lock(&tx, workspace, control_epoch).await?;
             crate::observation_query::ingest::refresh(&tx, workspace, control_epoch, &affected)
                 .await?;
             for (stream_id, record) in native_ready {
@@ -196,6 +211,33 @@ fn validate_record_scope(
     validate_record(record)
 }
 
+enum DirectInsert {
+    Inserted { erased: bool },
+    Duplicate,
+}
+
+fn direct_row_matches(
+    row: &tokio_postgres::Row,
+    encoded: &[u8],
+    digest: &[u8],
+    record: &UsageRecord,
+    query_enabled: bool,
+) -> bool {
+    let existing_record: Vec<u8> = row.get(0);
+    let existing_event_id: String = row.get(1);
+    let existing_request_id: String = row.get(2);
+    if existing_event_id != record.event_id || existing_request_id != record.request_id {
+        return false;
+    }
+    if existing_record == encoded {
+        return true;
+    }
+    query_enabled
+        && row
+            .get::<_, Option<Vec<u8>>>(3)
+            .is_some_and(|retired| retired.as_slice() == digest)
+}
+
 async fn insert_direct_event(
     tx: &Transaction<'_>,
     stream_id: i64,
@@ -203,39 +245,84 @@ async fn insert_direct_event(
     control_epoch: &str,
     stream: i32,
     record: &UsageRecord,
-) -> Result<bool, ReportError> {
+    query_enabled: bool,
+) -> Result<DirectInsert, ReportError> {
     let encoded = record.encode_to_vec();
-    let existing = tx
-        .query_opt(
-            "SELECT e.record,e.event_id FROM tier1_event e JOIN tier1_stream s ON s.id=e.stream_id
-             WHERE s.workspace=$1 AND s.control_epoch=$2 AND s.stream=$3 AND e.event_id=$4
-             FOR UPDATE OF e",
-            &[&workspace, &control_epoch, &stream, &record.event_id],
+    let digest = Sha256::digest(&encoded).to_vec();
+    if query_enabled {
+        crate::observation_query::ingest::retire_deleted_session(
+            tx,
+            workspace,
+            control_epoch,
+            record,
         )
         .await?;
-    if let Some(row) = existing {
-        if row.get::<_, Vec<u8>>(0) != encoded || row.get::<_, String>(1) != record.event_id {
-            return Err(ReportError::DataLoss);
-        }
-        return Ok(false);
     }
-
-    let sequence = record.sequence.to_string();
+    let event_select = if query_enabled {
+        "SELECT e.record,e.event_id,e.request_id,e.retired_digest FROM tier1_event e JOIN tier1_stream s ON s.id=e.stream_id
+         WHERE s.workspace=$1 AND s.control_epoch=$2 AND s.stream=$3 AND e.event_id=$4
+         FOR UPDATE OF e"
+    } else {
+        "SELECT e.record,e.event_id,e.request_id FROM tier1_event e JOIN tier1_stream s ON s.id=e.stream_id
+         WHERE s.workspace=$1 AND s.control_epoch=$2 AND s.stream=$3 AND e.event_id=$4
+         FOR UPDATE OF e"
+    };
     if let Some(row) = tx
         .query_opt(
-            "SELECT record,event_id FROM tier1_event WHERE stream_id=$1 AND sequence=$2::text::numeric FOR UPDATE",
-            &[&stream_id, &sequence],
+            event_select,
+            &[&workspace, &control_epoch, &stream, &record.event_id],
         )
         .await?
     {
-        if row.get::<_, Vec<u8>>(0) != encoded || row.get::<_, String>(1) != record.event_id {
+        if !direct_row_matches(&row, &encoded, &digest, record, query_enabled) {
             return Err(ReportError::DataLoss);
         }
-        return Ok(false);
+        return Ok(DirectInsert::Duplicate);
     }
 
-    let inserted = tx
-        .execute(
+    let sequence = record.sequence.to_string();
+    let seq_select = if query_enabled {
+        "SELECT record,event_id,request_id,retired_digest FROM tier1_event WHERE stream_id=$1 AND sequence=$2::text::numeric FOR UPDATE"
+    } else {
+        "SELECT record,event_id,request_id FROM tier1_event WHERE stream_id=$1 AND sequence=$2::text::numeric FOR UPDATE"
+    };
+    if let Some(row) = tx.query_opt(seq_select, &[&stream_id, &sequence]).await? {
+        if !direct_row_matches(&row, &encoded, &digest, record, query_enabled) {
+            return Err(ReportError::DataLoss);
+        }
+        return Ok(DirectInsert::Duplicate);
+    }
+
+    let erased = query_enabled
+        && crate::observation_query::ingest::retired(
+            tx,
+            workspace,
+            control_epoch,
+            &record.request_id,
+        )
+        .await?;
+    let stored = if erased { Vec::new() } else { encoded.clone() };
+    let inserted = if query_enabled {
+        let retired = erased.then_some(digest.clone());
+        tx.execute(
+            "INSERT INTO tier1_event(stream_id,sequence,event_id,request_id,record,retired_digest,workspace,control_epoch,stream)
+             VALUES($1,$2::text::numeric,$3,$4,$5,$6,$7,$8,$9)
+             ON CONFLICT DO NOTHING",
+            &[
+                &stream_id,
+                &sequence,
+                &record.event_id,
+                &record.request_id,
+                &stored,
+                &retired,
+                &workspace,
+                &control_epoch,
+                &stream,
+            ],
+        )
+        .await?
+    } else {
+        tx.execute(
             "INSERT INTO tier1_event(stream_id,sequence,event_id,request_id,record,workspace,control_epoch,stream)
              VALUES($1,$2::text::numeric,$3,$4,$5,$6,$7,$8)
              ON CONFLICT DO NOTHING",
@@ -244,29 +331,26 @@ async fn insert_direct_event(
                 &sequence,
                 &record.event_id,
                 &record.request_id,
-                &encoded,
+                &stored,
                 &workspace,
                 &control_epoch,
                 &stream,
             ],
         )
-        .await?;
+        .await?
+    };
     if inserted == 1 {
-        return Ok(true);
+        return Ok(DirectInsert::Inserted { erased });
     }
 
     let row = tx
         .query_opt(
-            "SELECT e.record,e.event_id FROM tier1_event e JOIN tier1_stream s ON s.id=e.stream_id
-             WHERE s.workspace=$1 AND s.control_epoch=$2 AND s.stream=$3 AND e.event_id=$4
-             FOR UPDATE OF e",
+            event_select,
             &[&workspace, &control_epoch, &stream, &record.event_id],
         )
         .await?;
-    if row.is_some_and(|row| {
-        row.get::<_, Vec<u8>>(0) == encoded && row.get::<_, String>(1) == record.event_id
-    }) {
-        Ok(false)
+    if row.is_some_and(|row| direct_row_matches(&row, &encoded, &digest, record, query_enabled)) {
+        Ok(DirectInsert::Duplicate)
     } else {
         Err(ReportError::DataLoss)
     }
