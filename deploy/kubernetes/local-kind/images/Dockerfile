@@ -75,3 +75,7 @@ LABEL org.opencontainers.image.revision=$SOURCE_SHA
 COPY --from=gateway-binaries /out/gateway/ /usr/local/bin/
 COPY --from=gateway-binaries --chmod=0644 /out/binaries.sha256 /usr/local/share/hiroute/binaries.sha256
 ENTRYPOINT ["/usr/local/bin/hirouted"]
+
+FROM gateway AS gateway-wrapped
+COPY --chmod=0755 hiroute-local-launch /usr/local/bin/hiroute-local-launch
+ENTRYPOINT ["/usr/local/bin/hiroute-local-launch"]
