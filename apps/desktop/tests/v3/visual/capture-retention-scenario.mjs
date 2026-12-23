@@ -8,17 +8,17 @@ const button = label => `[...document.querySelectorAll('button')].find(node => n
 const unavailable = `!${payload} && !${button('Download retained bytes')} && !${button('More upstream attempts')}`;
 
 // The fixture controls the response from the ordinary Run record read path.
-function seedViewer(ageDays, retentionDays) {
+function seedViewer(ageDays, retentionDays, language = 'en') {
   const control = window.sessionWindow;
   control.reset();
-  control.language = 'en';
+  control.language = language;
   control.management = true;
   const day = 86_400_000;
   const session = 'observation-session/retention';
   const request = control.makeRequest(session, 0, Date.now() - ageDays * day, { outcome: 'accepted' });
   control.requests[session] = [request];
   const body = text => ({ bytes_base64: btoa(text), observed_bytes: String(text.length), complete: true, truncated: false });
-  const state = window.rawRetention = { cursors: [], retentionDays, holdNext: false, failure: '' };
+  const state = window.rawRetention = { cursors: [], retentionDays, holdNext: false, failure: '', deleted: false };
   control.handlers.workspace_upstream_capture_attempts = async ({ request_id, after_attempt }) => {
     if (request_id !== request.request_id) throw new Error('Unexpected capture request');
     state.cursors.push(after_attempt);
@@ -37,10 +37,129 @@ function seedViewer(ageDays, retentionDays) {
       await new Promise(resolve => { state.releaseRecheck = resolve; });
     }
     if (state.failure) throw { code: state.failure };
-    return expires > Date.now()
+    return !state.deleted && expires > Date.now()
       ? { attempts: [attempt(0)], next_after_attempt: ageDays === 2 ? 0 : null }
       : { attempts: [], next_after_attempt: null };
   };
+}
+
+export async function checkSessionDeletion({ sender, port, base, language, scope }) {
+  const label = (en, zh) => language === 'en' ? en : zh;
+  const openRun = button(label('Run record', '运行记录'));
+  const download = button(label('Download retained bytes', '下载保留字节'));
+  const more = button(label('More upstream attempts', '更多上游尝试'));
+  const cancel = button(label('Cancel', '取消'));
+  const confirm = button(label('Continue', '继续'));
+  const clear = `[aria-label="${label('Clear this session', '清理此会话')}"]`;
+  const dialog = `document.querySelector('[role="dialog"]')`;
+  const body = 'two-day-old body';
+  const bodyVisible = `${payload}?.textContent === ${JSON.stringify(body)} && !!${download}`;
+  const bodyRemoved = `!${panel}?.querySelector('article') && !${payload} && !${download} && !${more} && !getSelection().toString().includes(${JSON.stringify(body)})`;
+  const seeEmpty = `${panel}?.textContent.includes(${JSON.stringify(label('No retained upstream raw bodies.', '没有已保留的上游原始正文。'))})`;
+  const frames = 'new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))';
+  const { targetId } = await sender.send('Target.createTarget', { url: 'about:blank', newWindow: true });
+  let viewer;
+  try {
+    const targets = await fetch(`http://127.0.0.1:${port}/json/list`).then(response => response.json());
+    const target = targets.find(item => item.id === targetId);
+    assert.ok(target, 'The separate Console window is missing');
+    viewer = new CdpClient(target.webSocketDebuggerUrl);
+    await viewer.ready();
+    for (const [role, client] of [['sender', sender], ['viewer', viewer]]) {
+      const url = new URL(`session-window.html?transport=console&role=${role}&lang=${language}&scope=${scope}`, base).href;
+      await navigate(client, url, { width: 1200, height: 813 });
+      await waitFor(client, `location.href === ${JSON.stringify(url)} && !!document.querySelector('.sessions-page')`);
+      await evaluate(client, `(${seedViewer.toString()})(2, 7, ${JSON.stringify(language)})`);
+      await waitFor(client, `${openRun}?.disabled === false`);
+    }
+    assert.equal(await evaluate(sender, 'location.origin'), await evaluate(viewer, 'location.origin'));
+    await evaluate(viewer, `${openRun}.click()`);
+    await waitFor(viewer, `!!${panel}?.querySelector('summary')`);
+    await evaluate(viewer, `${panel}.querySelector('summary').click()`);
+    await waitFor(viewer, bodyVisible);
+    await evaluate(viewer, `${more}.click()`);
+    await waitFor(viewer, '!!rawRetention.releaseContinuation');
+    await evaluate(viewer, `getSelection().selectAllChildren(${payload})`);
+    assert.equal(await evaluate(viewer, 'getSelection().toString()'), body);
+
+    for (const client of [sender, viewer]) {
+      assert.equal(await evaluate(client, 'document.visibilityState'), 'visible');
+      await evaluate(client, `window.visibilityChanges = 0;
+        document.addEventListener('visibilitychange', () => window.visibilityChanges++)`);
+    }
+    await evaluate(viewer, `window.focusEvents = 0; window.addEventListener('focus', () => window.focusEvents++);`);
+    await evaluate(sender, `window.deleteSignals = [];
+      window.deleteProbe = new BroadcastChannel('hiroute-content-invalidated');
+      deleteProbe.onmessage = ({data}) => deleteSignals.push(data);
+      window.localInvalidations = 0;
+      window.addEventListener('hiroute-content-invalidated', () => window.localInvalidations++);
+      sessionWindow.handlers.observation_delete = () => new Promise((resolve, reject) => {
+        window.finishDelete = resolve; window.failDelete = reject;
+      });`);
+    const deletions = `sessionWindow.commands.filter(call => call.command === 'observation_delete').map(call => call.payload.input)`;
+    const chooseScope = async () => {
+      await evaluate(sender, `document.querySelector(${JSON.stringify(clear)}).click()`);
+      await waitFor(sender, `!!${dialog}`);
+      await evaluate(sender, `document.querySelector('[name="session-cleanup-scope"][value="${scope}"]').click()`);
+    };
+    const assertRetained = async () => {
+      await evaluate(viewer, frames);
+      assert.ok(await evaluate(viewer, bodyVisible), 'The peer lost its preview before successful deletion');
+      assert.deepEqual(await evaluate(viewer, cursors), [null, 0]);
+      assert.equal(await evaluate(sender, 'localInvalidations'), 0);
+      assert.deepEqual(await evaluate(sender, 'deleteSignals'), []);
+    };
+
+    await chooseScope();
+    await evaluate(sender, `${cancel}.click()`);
+    await waitFor(sender, `!${dialog}`);
+    assert.deepEqual(await evaluate(sender, deletions), []);
+
+    await chooseScope();
+    await evaluate(sender, `${confirm}.click()`);
+    await waitFor(sender, `${deletions}.length === 1`);
+    await evaluate(sender, 'finishDelete({cancelled: true})');
+    await waitFor(sender, `!${dialog}`);
+    await assertRetained();
+
+    await chooseScope();
+    await evaluate(sender, `${confirm}.click()`);
+    await waitFor(sender, `${deletions}.length === 2`);
+    await evaluate(sender, `failDelete({code: 'LOCAL_SERVICE_UNAVAILABLE'})`);
+    await waitFor(sender, `!!${dialog}?.querySelector('[role="alert"]')`);
+    await assertRetained();
+
+    await evaluate(sender, `${confirm}.click()`);
+    await waitFor(sender, `${deletions}.length === 3`);
+    assert.deepEqual(await evaluate(sender, deletions), Array.from({ length: 3 }, () => ({
+      session_id: 'observation-session/retention', data_class: scope, language,
+    })));
+    await assertRetained();
+
+    // Remove the backing bytes while leaving the peer's session metadata available.
+    await evaluate(viewer, 'rawRetention.deleted = true; rawRetention.holdNext = true');
+    await evaluate(sender, 'finishDelete({cancelled: false})');
+    await waitFor(viewer, '!!rawRetention.releaseRecheck');
+    assert.ok(await evaluate(viewer, bodyRemoved), 'The peer retained old data while the recheck was pending');
+    await waitFor(sender, `!${dialog}`);
+    await evaluate(viewer, 'rawRetention.releaseContinuation()');
+    await evaluate(viewer, frames);
+    assert.ok(await evaluate(viewer, bodyRemoved), 'An old continuation restored deleted data during the recheck');
+    await evaluate(viewer, 'rawRetention.releaseRecheck()');
+    await waitFor(viewer, seeEmpty);
+    await evaluate(viewer, frames);
+    assert.ok(await evaluate(viewer, bodyRemoved));
+    assert.deepEqual(await evaluate(viewer, cursors), [null, 0, null]);
+    assert.equal(await evaluate(sender, 'localInvalidations'), 1);
+    assert.deepEqual(await evaluate(sender, 'deleteSignals'), [null]);
+    assert.equal(await evaluate(viewer, 'focusEvents'), 0);
+    for (const client of [sender, viewer]) {
+      assert.ok(await evaluate(client, `document.visibilityState === 'visible' && visibilityChanges === 0`), 'Both Console windows must stay visible');
+    }
+  } finally {
+    viewer?.close();
+    await sender.send('Target.closeTarget', { targetId });
+  }
 }
 
 export async function checkCaptureRetention({ settings, port, base, changeDays, save, click, shot }) {

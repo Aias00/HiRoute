@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { connectPage, evaluate, waitFor } from './cdp-client.mjs';
-import { checkCaptureRetention } from './capture-retention-scenario.mjs';
+import { checkCaptureRetention, checkSessionDeletion } from './capture-retention-scenario.mjs';
 const [port, base, output] = process.argv.slice(2);
 const client = await connectPage(Number(port));
 const results = [];
@@ -168,5 +168,11 @@ try {
     await checkCaptureRetention({ settings: client, port, base, changeDays: value => input('capture-retention', value),
       save: () => click('Save capacity and retention'), click, shot });
   });
+  for (const language of ['en', 'zh']) {
+    for (const scope of ['content_only', 'facts_and_content']) {
+      await check(`session-deletion-withdraws-open-upstream-bodies-${scope}-${language}`, () =>
+        checkSessionDeletion({ sender: client, port, base, language, scope }));
+    }
+  }
 } finally { await writeFile(path.join(output,'capture-storage-results.json'),JSON.stringify(results,null,2)); await client.close(); }
 if(results.some(x=>x.status!=='passed'))process.exitCode=1;

@@ -10,6 +10,7 @@ import { firstRealUserText, splitLeadingAgentContext } from './session-title';
 import { formatCacheHit, formatCacheHitCoverage, formatTokenCount, usageValue, type CacheHitSummary, type UsageMetric } from './usage-presentation';
 import { nativeConnectionReadText } from '../native-connection';
 import { safeDiagnosticCode } from '../error-code';
+import { notifyContentInvalidated } from './content-invalidation';
 import { observationRead as read } from './observation-client';
 import { observationAccessLost, observationCancelled, observationFailureCode } from './observation-failure';
 import { observationRecoveryText, readObservation, readObservationPages, recoverObservation, type ObservationReader, type ObservationRecoveryStatus } from './observation-recovery';
@@ -416,7 +417,7 @@ export function Sessions({ management = false, initialSession = null, initialReq
         showToast(text('已取消清理，记录没有改变。', 'Cleanup cancelled. The session is unchanged.'));
         return;
       }
-      window.dispatchEvent(new Event('hiroute-content-invalidated'));
+      notifyContentInvalidated();
       if (data_class === 'content_only') {
         setSessionContentStates(current => ({ ...current, [selectedSession]: 'cleared' }));
         setRequestContentStates(current => ({ ...current, ...Object.fromEntries(requests.map(item => [item.request_id, 'cleared' as const])) }));
