@@ -58,8 +58,15 @@ impl PgPool {
         if query_enabled {
             // Deletion must finish before the first stream, tombstone or event write.
             // Compatible writers can stage independent batches concurrently.
-            crate::observation_query::ingest::begin_direct(&tx, workspace, control_epoch).await?;
-            lock_direct_identities(&tx, workspace, control_epoch, &batch.records).await?;
+            // Current Gateways seal batches at 32 records. Bound PG advisory
+            // lock consumption without rejecting larger compatible reports.
+            if batch.records.len() <= 32 {
+                crate::observation_query::ingest::begin_direct(&tx, workspace, control_epoch)
+                    .await?;
+                lock_direct_identities(&tx, workspace, control_epoch, &batch.records).await?;
+            } else {
+                crate::observation_query::ingest::lock(&tx, workspace, control_epoch).await?;
+            }
         }
 
         let mut affected = BTreeSet::new();

@@ -45,7 +45,7 @@ pub(crate) async fn reconcile(
         return Err(Error::InvalidQuery);
     }
     ingest::lock(tx, workspace, epoch).await.map_err(storage)?;
-    reconcile_locked(tx, workspace, epoch, limit, now).await
+    reconcile_locked(tx, workspace, epoch, limit).await
 }
 
 /// Caller holds the metadata row FOR UPDATE (maintenance) or FOR NO KEY
@@ -55,7 +55,6 @@ pub(in crate::observation_query) async fn reconcile_locked(
     workspace: &str,
     epoch: &str,
     limit: u32,
-    now: i64,
 ) -> Result<usize, Error> {
     let limit = limit.min(200);
     if limit == 0 {

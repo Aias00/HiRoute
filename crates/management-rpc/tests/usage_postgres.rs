@@ -228,6 +228,7 @@ async fn failed_commit_has_no_ack_lost_ack_retry_and_restart_are_exactly_once() 
     let migration = PgPool::open(config(&manifest, "migrate")).await.unwrap();
     migration.bootstrap("hiroute_runtime").await.unwrap();
     migration.install_tier1_schema().await.unwrap();
+    migration.install_observation_query_schema().await.unwrap();
     let runtime = PgPool::open(config(&manifest, "runtime")).await.unwrap();
     let lose_ack = Arc::new(AtomicBool::new(false));
     let committed = Arc::new(Notify::new());

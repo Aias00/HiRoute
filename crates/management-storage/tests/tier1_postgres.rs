@@ -522,45 +522,51 @@ async fn direct_writers_overlap_before_projection_and_drain_a_queued_eraser() {
             writer.commit_direct_tier1_batch(W, E, &batch).await
         }));
     }
-    // Each blocked transaction must already have written tier1_event (RowExclusiveLock).
-    // No timing guess: observe both lock holders and the queued deletion before releasing.
-    for count in [2_i64, 3] {
-        tokio::time::timeout(std::time::Duration::from_secs(4),async {
+    // Observe the actual locks, not a fixed sleep. Both transactions have
+    // already inserted events, but no observer may see those writes yet.
+    let wait_for_lock = async |expected: i64, require_event_write: bool| {
+        tokio::time::timeout(std::time::Duration::from_secs(4), async {
             loop {
-                let waiting:i64=observer.query_one(
+                let row = observer.query_one(
                     "SELECT count(*) FROM pg_stat_activity a WHERE a.datname=current_database()
                      AND a.usename=current_user AND a.wait_event_type='Lock'
                      AND a.query LIKE '%observation_query_meta%'
-                     AND ($1::bigint=3 OR EXISTS(SELECT 1 FROM pg_locks l WHERE l.pid=a.pid
+                     AND (NOT $1 OR EXISTS(SELECT 1 FROM pg_locks l WHERE l.pid=a.pid
                        AND l.relation='tier1_event'::regclass AND l.mode='RowExclusiveLock' AND l.granted))",
-                    &[&count]).await.unwrap().get(0);
-                if waiting>=count { break; }
+                    &[&require_event_write],
+                ).await.unwrap();
+                if row.get::<_, i64>(0) >= expected {
+                    break;
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(15)).await;
             }
-        }).await.expect("both writers must stage independent events before the shared projection gate");
-        if count == 2 {
-            let invisible: i64 = observer
-                .query_one("SELECT count(*) FROM tier1_event WHERE workspace=$1", &[&W])
-                .await
-                .unwrap()
-                .get(0);
-            assert_eq!(invisible, 0);
-            let eraser = pool.clone();
-            writers.push(tokio::spawn(async move {
-                let db=eraser.get().await.unwrap();
-                db.query_one("SELECT revision FROM observation_query_meta WHERE workspace=$1 AND control_epoch=$2 FOR UPDATE",&[&W,&E]).await.unwrap();
-                Ok(Default::default())
-            }));
-        }
-    }
+        }).await.expect("writers and eraser must reach the projection gate");
+    };
+    wait_for_lock(2, true).await;
+    let invisible: i64 = observer
+        .query_one("SELECT count(*) FROM tier1_event WHERE workspace=$1", &[&W])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(invisible, 0);
+    let eraser = pool.clone();
+    let deletion = tokio::spawn(async move {
+        let db = eraser.get().await.unwrap();
+        db.query_one(
+            "SELECT revision FROM observation_query_meta WHERE workspace=$1 AND control_epoch=$2 FOR UPDATE",
+            &[&W, &E],
+        ).await.unwrap();
+    });
+    wait_for_lock(3, false).await;
     tx.commit().await.unwrap();
-    for writer in writers {
-        tokio::time::timeout(std::time::Duration::from_secs(5), writer)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-    }
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        for writer in writers {
+            writer.await.unwrap().unwrap();
+        }
+        deletion.await.unwrap();
+    })
+    .await
+    .expect("a queued eraser must not deadlock the two writers");
     let row=observer.query_one("SELECT revision,(SELECT count(*) FROM tier1_event WHERE workspace=$1),
         (SELECT count(*) FROM observation_query_relation WHERE workspace=$1) FROM observation_query_meta WHERE workspace=$1 AND control_epoch=$2",&[&W,&E]).await.unwrap();
     assert_eq!(

@@ -336,14 +336,7 @@ pub(crate) async fn refresh(
         super::turns::project(tx, ws, epoch, fact).await?;
     }
     super::analysis::reasons::project(tx, ws, epoch, &memberships).await?;
-    let now = i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis(),
-    )
-    .map_err(|_| crate::tier1::ReportError::DataLoss)?;
-    super::analysis::numeric::reconcile_locked(tx, ws, epoch, 200, now)
+    super::analysis::numeric::reconcile_locked(tx, ws, epoch, 200)
         .await
         .map_err(|e| match e {
             Error::Corrupt => crate::tier1::ReportError::DataLoss,
