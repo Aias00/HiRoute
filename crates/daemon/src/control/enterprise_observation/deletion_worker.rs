@@ -121,3 +121,6 @@ mod tests {
         assert_eq!((sweep.after, sweep.through), (0, None));
     }
 }
+
+#[cfg(test)]
+mod redis_pg;
