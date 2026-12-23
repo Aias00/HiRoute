@@ -682,23 +682,62 @@ class ChartTest(unittest.TestCase):
                               "redis.contentEncryption.existingSecret=old-key")
         self.assertEqual(legacy["Deployment", "hiroute-gateway"], current["Deployment", "hiroute-gateway"])
 
-    def test_upgrade_keeps_gateway_and_references_existing_claims(self):
-        base = self.values("bundled", "workloads") + list(IMAGES)
-        stage = self.render(*base, "--is-upgrade", "--set",
-                            "phase=gateway,management.paused=true",
-                            "--set", "bootstrap.enabled=true",
-                            "--set", "postgresql.bundled.storage.existingClaim=held-db,"
-                                     "management.storage.existingClaim=held-management",
-                            namespace="other-namespace")
-        self.assertFalse(any(kind == "PersistentVolumeClaim" for kind, _ in stage))
-        self.assertEqual(stage["Deployment", "hiroute-management"]["spec"]["replicas"], 0)
-        self.assertEqual(stage["Deployment", "hiroute-gateway"]["spec"]["replicas"], 2)
-        self.assertIn(("Job", "hiroute-bootstrap-r1"), stage)
-        for deploy, volume, claim in [("hiroute-postgres", "data", "held-db"),
-                                      ("hiroute-management", "state", "held-management")]:
-            volumes = by_name(pod(stage["Deployment", deploy])["volumes"])
-            self.assertEqual(volumes[volume]["persistentVolumeClaim"]["claimName"], claim)
-        self.assertIn(("ClusterRole", "other-namespace-hiroute-tokenreview"), stage)
+    def test_maintenance_can_outlast_gateway_lease_and_restore_configured_replicas(self):
+        base = self.values("bundled", "workloads") + list(IMAGES) + [
+            "--is-upgrade", "--set", "phase=gateway,gateway.replicas=3",
+            "--set", "postgresql.bundled.storage.existingClaim=held-db,"
+                     "management.storage.existingClaim=held-management",
+        ]
+        settings = "management.paused=true,management.gatewayDrained=true"
+        namespace = "other-namespace"
+        closed = self.render(*base, namespace=namespace)
+        paused = self.render(*base, "--set", settings, namespace=namespace)
+        migration = self.render(*base, "--set", settings,
+                                "--set", "bootstrap.enabled=true,bootstrap.activeDeadlineSeconds=900",
+                                namespace=namespace)
+        restored = self.render(*base, "--set", "management.paused=false,management.gatewayDrained=false",
+                               "--set", "bootstrap.enabled=false", namespace=namespace)
+
+        job = ("Job", "hiroute-bootstrap-r1")
+        service = ("Service", "hiroute-gateway")
+        self.assertEqual(closed[service]["spec"]["selector"]["hiroute.io/traffic"], "closed")
+        for stage in (closed, paused, migration, restored):
+            self.assertEqual(stage[service], closed[service])
+            self.assertFalse(any(kind == "PersistentVolumeClaim" for kind, _ in stage))
+            for deploy, volume, claim in [("hiroute-postgres", "data", "held-db"),
+                                          ("hiroute-management", "state", "held-management")]:
+                volumes = by_name(pod(stage["Deployment", deploy])["volumes"])
+                self.assertEqual(volumes[volume]["persistentVolumeClaim"]["claimName"], claim)
+            self.assertIn(("ClusterRole", "other-namespace-hiroute-tokenreview"), stage)
+        for stage in (closed, paused, restored):
+            self.assertNotIn(job, stage)
+
+        # Model a successful Job after the manifest lease has expired and all
+        # workload Pods are gone. Helm only needs zero Ready traffic replicas
+        # during this wait. After the Job, Management can issue a new lease.
+        sync = json.loads(migration["ConfigMap", "hiroute-management-config"]["data"]["sync.json"])
+        deadline = migration[job]["spec"]["activeDeadlineSeconds"]
+        lease = sync["policy"]["manifest_ttl_ms"] // 1000
+        self.assertGreater(deadline, lease + 60)
+        for component, replicas in (("management", 1), ("gateway", 3)):
+            deployment = ("Deployment", "hiroute-" + component)
+            self.assertEqual(closed[deployment]["spec"]["replicas"], replicas)
+            for stage in (paused, migration):
+                self.assertEqual(stage[deployment]["spec"]["replicas"], 0)
+                self.assertEqual(stage[deployment]["spec"]["template"], closed[deployment]["spec"]["template"])
+            self.assertEqual(restored[deployment], closed[deployment])
+        self.assertIn("probe", migration[job]["spec"]["template"]["spec"]["containers"][0]["command"][-1])
+
+    def test_gateway_maintenance_requires_explicit_drain_in_closed_phase(self):
+        base = self.values("external", "workloads") + list(IMAGES) + ["--is-upgrade", "--set"]
+        for settings, error in [
+            ("phase=gateway,management.paused=true", "management.gatewayDrained=true"),
+            ("phase=gateway,management.gatewayDrained=true", "only during paused Gateway maintenance"),
+            ("phase=serving,management.paused=true,management.gatewayDrained=true",
+             "serving requires active Management"),
+        ]:
+            with self.subTest(settings=settings):
+                self.assert_chart_error(self.template(*base, settings), error)
 
     def test_invalid_values_fail_closed(self):
         base = self.values("external", "workloads") + list(IMAGES)

@@ -78,6 +78,21 @@
 {{- if and (eq $phase "serving") .Values.management.paused -}}
   {{- fail "serving requires active Management" -}}
 {{- end -}}
+{{- $pausedGateway := and (eq $phase "gateway") .Values.management.paused -}}
+{{- if and $pausedGateway (not .Values.management.gatewayDrained) -}}
+  {{- fail "close the Gateway Service and verify request and usage drain before setting management.gatewayDrained=true" -}}
+{{- end -}}
+{{- if and .Values.management.gatewayDrained (not $pausedGateway) -}}
+  {{- fail "management.gatewayDrained may be set only during paused Gateway maintenance" -}}
+{{- end -}}
+{{- if $pausedGateway -}}
+  {{- with (lookup "v1" "Service" .Release.Namespace "hiroute-gateway") -}}
+    {{- if not (deepEqual (dig "spec" "selector" (dict) .)
+                         (dict "app.kubernetes.io/name" "hiroute-gateway" "hiroute.io/traffic" "closed")) -}}
+      {{- fail "close the existing Gateway Service in a separate upgrade before pausing Management" -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
 {{- if and (eq $phase "serving") .Release.IsInstall -}}
   {{- fail "serving requires an upgrade after staged acceptance" -}}
 {{- end -}}

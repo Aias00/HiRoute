@@ -89,6 +89,7 @@
         "image": {"$ref": "#/definitions/appImage"},
         "imagePullPolicy": {"$ref": "#/definitions/pullPolicy"},
         "paused": {"type": "boolean"},
+        "gatewayDrained": {"type": "boolean"},
         "tlsSecret": {"$ref": "#/definitions/optionalName"},
         "caConfigMap": {"$ref": "#/definitions/optionalName"},
         "rootsSecret": {"$ref": "#/definitions/optionalName"},

@@ -131,6 +131,16 @@ k get endpointslices -l kubernetes.io/service-name=hiroute-gateway -o wide
 
 确认客户端 ClusterIP 指向预期 Ready 副本后开放外部入口。Service selector 只控制普通入口，集群访问策略还需限制绕过入口的 Pod 直连。
 
+### 继续已经写入的阶段
+
+阶段命令报错后，先保持外部入口关闭。用 `h history "$RELEASE"` 确认目标修订号和状态，`h get values "$RELEASE" --revision <修订号> --all` 核对 phase、Management 暂停状态和 bootstrap 开关，再检查 Deployment、Service selector 及 EndpointSlice。仅由一个执行者操作该 release。继续时使用匹配的 Chart 版本和原候选镜像。阶段命令需要读取目标 namespace 的 Job、Deployment、Service 和 EndpointSlice。
+
+- 最新修订为 `deployed` 且已处在命令的目标阶段时，重跑原命令即可。脚本以只读方式复核 release、bootstrap、Deployment rollout 和 Service。`gateway` 要求 selector 关闭且无 endpoint，`serve --accepted` 要求 selector 已开且所有配置的 Gateway 副本均有 Ready endpoint。
+- 最新修订为 `failed` 且已记录目标阶段时，先排除故障，再显式执行 `deploy_hiroute gateway --recover` 或 `deploy_hiroute serve --accepted --recover`。脚本以该失败修订的有效 values 重试同一阶段。恢复 `gateway` 时，保留入口关闭，允许补建尚未创建的 Gateway 资源。恢复 `serving` 时，selector 已切换的 Service 允许等待部分完成的 rollout。如果 selector 仍关闭，则先通过完整 rollout 和无 endpoint 检查。
+- 每次运行 `serve` 都需要操作人用 `--accepted` 确认该候选已经通过逐 Pod 请求和 PG 回执验收。已经切换到 `serving` 也不能代替这项确认。如果验收未知或失效，维持外部停流。由运维明确恢复到关闭阶段并重新验收后，再运行开流命令。
+
+如果最新修订未记录目标阶段、处于 pending、Chart 版本不匹配、存在未完成的引导，或者实时资源与该阶段的入口条件不符，先核实集群现场及 Helm 历史。旧阶段仍是 `deployed` 时，排除故障后使用原推进命令。跨版本操作使用完整核对后的 values，并按下节升级流程单独处理。
+
 ### Gateway 资源
 
 常规配置只需镜像、拉取策略、副本数和资源。此例沿用默认资源，可省略除镜像之外的字段。
@@ -181,19 +191,23 @@ monitoring:
 
 **从 Chart 0.3.x 迁移到 0.4.0** 时先检查自定义值。移除 `gateway.listenerWorkerThreads`、`gateway.replaySizeLimit`、`gateway.contentSizeLimit`、`management.tokenReviewCache`、`postgresql.acquireTimeoutMs`、`postgresql.connectTimeoutMs` 和 `bootstrap.runId`。旧字段会被 schema 拒绝。旧环境如果关闭了认证缓存或自定义过容量，请先评估新默认值。跨版本升级请传入核对后的完整 values 和明确的阶段，不要复用包含旧字段的 values。此次配置精简本身不需要迁移 PG 表。
 
-新装脚本自动管理阶段。直接使用 Helm 时，初装默认只准备数据库，升级须保留或明确传入 `phase`，以免意外撤下在用的服务。维护可使用 `phase=database|management|gateway|serving`、`bootstrap.enabled` 和 `bootstrap.activeDeadlineSeconds`。只有数据库阶段或暂停的 Management 可以引导。首次安装不能直接开流。下例仅用于首次数据库阶段失败后的重试，须先确认没有运行中的 Management、Gateway 或上一个引导任务。
+新装脚本自动管理阶段。直接使用 Helm 时，初装默认只准备数据库，升级须保留或明确传入 `phase`，以免意外撤下在用的服务。维护可使用 `phase=database|management|gateway|serving`、`bootstrap.enabled` 和 `bootstrap.activeDeadlineSeconds`。只有数据库阶段或暂停的 Management 可以引导。首次安装不能直接开流。下例仅用于首次数据库阶段失败后的重试。确认 Chart 版本匹配、新装使用的 values 已核对，且没有运行中的 Management、Gateway 或上一个引导任务。用完整的原新装 values 显式重试，以免 Helm 从前一个成功修订合并配置。
 
 ```sh
-h upgrade "$RELEASE" "$CHART" --reuse-values --set phase=database,bootstrap.enabled=true --wait --wait-for-jobs --timeout 15m
-h upgrade "$RELEASE" "$CHART" --reuse-values --set phase=management,bootstrap.enabled=false --wait --timeout 15m
+h upgrade "$RELEASE" "$CHART" -f "$PG_VALUES" -f "$CHART/examples/workloads.yaml" -f "$SITE_VALUES" \
+  --set phase=database,bootstrap.enabled=true --wait --wait-for-jobs --timeout 15m
+h upgrade "$RELEASE" "$CHART" -f "$PG_VALUES" -f "$CHART/examples/workloads.yaml" -f "$SITE_VALUES" \
+  --set phase=management,bootstrap.enabled=false --wait --timeout 15m
 ```
 
 已有工作区升级时按下列顺序操作。
 
-1. 保存匹配的旧镜像 digest、部署 values、PG 备份和 Management 持久卷信息。停止外部入流，切回 `phase=gateway` 并确认客户端 Service 无 endpoint。排空在途请求和 Direct 队列，核对 PG 回执；管理端不可达时不得把队列清空或 Pod 退出当作投递成功。
-2. 需要迁移时，先用一次独立 Helm upgrade 设置 `phase=gateway,management.paused=true`，且保持 `bootstrap.enabled=false`。等旧 Management Pod 和数据库会话全部退出，再用新候选 Management 镜像及 `bootstrap.enabled=true` 发起另一轮 upgrade。等 Job Complete 并复核运行身份 probe，以 Job 状态作为迁移关卡。
-3. 设置 `bootstrap.enabled=false` 并恢复 Management，核对配置、TLS、发布和用量接收，再滚动更新 Gateway。重验新请求、对应 PG 事实和计费及 Ready 副本后切回 `serving`。变更阶段时继续使用经核对的其他配置。
-4. 回退镜像前，以运行身份执行[目标版本检查](management-postgres.md#roles-and-schema-bootstrap)，使用目标二进制的实际控制 schema 版本。Helm revision 不会回退 PG 或 Redis 数据。兼容性检查失败时维持停流，按[备份恢复手册](management-pg-recovery.md)协调恢复和重新授权。避免 Helm 自动回滚跨过迁移和开流步骤。
+1. 保存匹配的旧镜像 digest、部署 values、PG 备份和 Management 持久卷信息。先关闭外部入口及其他业务入流，保留当前 Pod。排空在途请求和 Direct 队列并核对 PG 回执，然后单独升级到 `phase=gateway`，保持 Management 运行和 bootstrap 关闭。核对 ClusterIP 的关闭 selector 和空 EndpointSlice，确认 Gateway 无剩余业务请求或待投递用量。Management 不可达时，以实际回执为准。
+2. 确认关流和排空后，用一次独立 Helm upgrade 设置 `phase=gateway,management.paused=true,management.gatewayDrained=true,bootstrap.enabled=false`。这个确认仅用于本次维护。Chart 在暂停期间将两个 Deployment 的目标副本数设为零，保留 Service、持久卷和配置中的 `gateway.replicas`。等待旧 Gateway、Management Pod 和数据库会话全部退出。
+3. 用新候选 Management 镜像和同样的暂停参数执行下一次 upgrade，改为 `bootstrap.enabled=true` 并使用 `--wait --wait-for-jobs`。按迁移时长设置 `bootstrap.activeDeadlineSeconds`，Helm 的 `--timeout` 应留出更长时间供资源更新和等待。两个 Deployment 在引导期间均无需 Ready Pod，Job 即使超过 300 秒的 Gateway 快照租约也可完成。以当前修订号的 Job Complete 和运行身份 probe 为迁移关卡。失败后保持停流和暂停，确认失败原因及 Job、数据库会话状态后再决定重试。
+4. 以 `phase=gateway,management.paused=false,management.gatewayDrained=false,bootstrap.enabled=false` 恢复 Management 和配置中的 Gateway 副本数。Gateway 等 Management 发出有效租约后恢复 Ready。核对配置、TLS、发布和用量接收，必要时在关闭阶段滚动更新 Gateway。重验每个副本的新请求、计费及 PG 回执，通过后执行 `deploy_hiroute serve --accepted`，复核 Service 后再开放外部入口。
+
+回退镜像前，以运行身份执行[目标版本检查](management-postgres.md#roles-and-schema-bootstrap)，使用目标二进制的实际控制 schema 版本。Helm revision 不会回退 PG 或 Redis 数据。兼容性检查失败时维持停流，按[备份恢复手册](management-pg-recovery.md)协调恢复和重新授权。避免 Helm 自动回滚跨过迁移和开流步骤。
 
 已保留的 PG 卷不能只修改 `distribution` 来切换 Alpine 与 Debian。改变运行 UID/GID 前，先由数据库和存储所有者完成停写、备份与恢复核验，并明确迁移卷内属主及匹配镜像。发行版或账户校验失败时保留卷，不能删库重建。
 

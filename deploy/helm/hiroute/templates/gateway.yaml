@@ -27,7 +27,8 @@ metadata:
   name: hiroute-gateway
   namespace: {{ .Release.Namespace | quote }}
 spec:
-  replicas: {{ .Values.gateway.replicas | default 2 }}
+  {{- /* A paused Management cannot refresh Gateway leases. Keep the configured count for resume. */}}
+  replicas: {{ ternary 0 (.Values.gateway.replicas | default 2) .Values.management.paused }}
   strategy: {type: RollingUpdate}
   selector:
     matchLabels:
