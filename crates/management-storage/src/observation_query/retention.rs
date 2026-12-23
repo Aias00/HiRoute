@@ -1,7 +1,10 @@
 //! PostgreSQL erasure is one durable local transaction. Redis compensation and
 //! replica clearance are deliberately owned by T34, not this storage adapter.
 use super::*;
+use crate::tier1::ReportError;
+use hiroute_control_protocol::v1::{UsageRecord, UsageStream};
 use hiroute_domain::*;
+use hiroute_integrations::gateway::project_execution_payload;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use tokio_postgres::Transaction;
@@ -31,7 +34,7 @@ fn database_failure(stage: &'static str, error: tokio_postgres::Error) -> Error 
     storage(error)
 }
 
-pub(crate) async fn scrub_reports(
+async fn scrub_reports(
     tx: &Transaction<'_>,
     workspace: &str,
     epoch: &str,
@@ -45,6 +48,46 @@ pub(crate) async fn scrub_reports(
     }
     Ok(())
 }
+/// A session tombstone also fences a request first observed in a late usage batch.
+pub(crate) async fn retire_deleted_session(
+    tx: &Transaction<'_>,
+    ws: &str,
+    epoch: &str,
+    record: &UsageRecord,
+) -> Result<bool, ReportError> {
+    if record.stream != UsageStream::ExecutionFact as i32 {
+        return Ok(false);
+    }
+    let fact = project_execution_payload(&record.envelope)
+        .map_err(|_| crate::tier1::ReportError::InvalidRecord)?;
+    let session = fact.correlation.conversation_id.as_str();
+    let occurred = fact.occurred_at_ms().map_err(|_| ReportError::DataLoss)?;
+    let Some(tombstone) = tx
+        .query_opt(
+            "SELECT content_only,delete_rollups,deleted_at_ms
+         FROM observation_query_session_tombstone
+         WHERE workspace=$1 AND control_epoch=$2 AND session_id=$3 AND through_ms>=$4",
+            &[&ws, &epoch, &session, &occurred],
+        )
+        .await?
+    else {
+        return Ok(false);
+    };
+    let inserted = tx.execute(
+        "INSERT INTO observation_query_tombstone(workspace,control_epoch,request_id,session_id,content_only,delete_rollups,deleted_at_ms)
+         VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING",
+        &[&ws,&epoch,&record.request_id,&session,&tombstone.get::<_, bool>(0),
+          &tombstone.get::<_, bool>(1),&tombstone.get::<_, i64>(2)],
+    ).await?;
+    if inserted > 0 {
+        scrub_reports(tx, ws, epoch, &record.request_id)
+            .await
+            .map_err(|_| ReportError::Storage(PgError::Database))?;
+        tx.execute("DELETE FROM observation_query_relation WHERE workspace=$1 AND control_epoch=$2 AND request_id=$3",&[&ws,&epoch,&record.request_id]).await?;
+    }
+    Ok(inserted > 0)
+}
+
 #[allow(clippy::too_many_arguments)] // One transaction owns the explicit deletion scope and policy.
 pub(super) async fn erase_request(
     tx: &Transaction<'_>,

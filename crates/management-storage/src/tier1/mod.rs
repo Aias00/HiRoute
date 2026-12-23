@@ -2,7 +2,7 @@
 mod billing;
 mod direct;
 pub use billing::BilledAttempt;
-pub(crate) use billing::bill_records;
+pub(crate) use billing::{bill_records, rebill_retained_attempts};
 pub use direct::content_addressed_batch_id;
 
 use crate::{PgError, PgPool};

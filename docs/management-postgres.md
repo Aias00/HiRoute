@@ -299,10 +299,11 @@ batch ID and submitted stream records. Its `through_sequence` represents the
 committed records covered by that receipt, not proof that every earlier sequence
 arrived. Gateway removes only the acknowledged immutable batch.
 
-`tier1_request_billing` reads committed request-scoped records and passes frozen
-quotes and actual reported usage to the existing valuation functions. Missing
-supplier usage remains unknown. Capacity eviction, prolonged outage or Gateway
-crash can lose unacknowledged data; private Direct queue/retry/drop metrics and
+`tier1_request_billing` reads committed request-scoped records or the retained
+billing projection after content-only erasure. Both paths use the frozen quote
+and actual reported usage. Missing supplier usage remains unknown. Capacity
+eviction, prolonged outage or Gateway crash can lose unacknowledged data.
+Private Direct queue/retry/drop metrics and
 independent supplier evidence support reconciliation. There is no separate
 producer-registration, volume authority or loss-evidence receiver.
 
@@ -629,9 +630,15 @@ it does not create a separate migration coordinator.
 Request projections advance in the same Direct Tier 1 commit transaction for
 each committed record, including sparse sequences. A missing earlier observation
 does not hide later committed facts or establish an exact loss count. Rebuilding
-projections reads those same committed records. Frozen settlement, current
-API-equivalent comparison and routing timelines reuse existing arithmetic/reducers;
-the comparison never rewrites the original quote or reported token counts.
+projections reads those same committed records. After content-only erasure,
+late usage for a previously recorded attempt and request completion update the
+retained billing and terminal projections in the commit transaction. Original
+reports stay erased and the retry digest still binds the received bytes.
+The retained attempt supplies the frozen quote. Full erasure and the session
+barrier for previously unseen requests still suppress late projections.
+Frozen settlement, current API-equivalent comparison and routing timelines
+reuse existing arithmetic and reducers.
+The comparison preserves the original quote and reported token counts.
 
 | Query boundary | Current adapter coverage |
 | --- | --- |
@@ -707,8 +714,8 @@ integrated-candidate and management-process qualification before product handoff
 
 管理端观测查询公开实际提交的事实，不等待缺失的早期序号；稀疏数据不表示完整历史。
 正文和目录通过认证后的 Tier 2 入口写入 PG；缺少输入边界证明时继续返回部分状态，
-不创建本地正文缓存。保留期清理先归档金额，再删除明细；删除栅栏阻止迟到用量和正文
-重试复活已删除的数据。默认 CLI 的 session 列表、详情及 receipt 使用持久会话头、冻结 receipt 和真实消息元数据。
+不创建本地正文缓存。保留期清理先归档金额，再删除明细。仅删除正文后，已有尝试的迟到用量按保留的冻结报价结算，请求终态也可更新，原始记录继续擦除。
+完整删除和会话时间栅栏仍阻止迟到批次恢复已删事实或建立此前未见的旧请求。默认 CLI 的 session 列表、详情及 receipt 使用持久会话头、冻结 receipt 和真实消息元数据。
 Tier 2 收据版本 2 需要协调升级同一数据库上的 Management 实例。后台分批压缩同时保留原始反馈和重放证据。
 迁移次序、积压查询和磁盘统计见 [PostgreSQL Tier 2 收据操作说明](../crates/management-storage/src/observation_query/tier2/README.md#postgresql-tier-2-receipt-storage)。
 

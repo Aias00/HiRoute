@@ -1,12 +1,13 @@
 //! PostgreSQL receipt ingestion for direct Gateway delivery.
 use super::{ReportError, UsageRecord, UsageStream};
+use crate::observation_query::ingest::{self, AffectedRequests, RequestErasure};
 use crate::{PgPool, observation_projection::validate_record};
 use hiroute_control_protocol::v1::{
     DurableWatermark, ReportUsageBatchRequest, ReportUsageBatchResponse,
 };
 use prost::Message;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use tokio_postgres::Transaction;
 
 /// Derive the retry identity for a sealed usage batch from its exact records.
@@ -69,7 +70,7 @@ impl PgPool {
             }
         }
 
-        let mut affected = BTreeSet::new();
+        let mut affected = AffectedRequests::new();
         let mut native_ready = Vec::new();
         let mut committed = Vec::with_capacity(streams.len());
         for ((producer_epoch, stream), records) in streams {
@@ -107,13 +108,21 @@ impl PgPool {
                 )
                 .await?;
                 highest = highest.max(record.sequence);
-                let DirectInsert::Inserted { erased } = outcome else {
+                let DirectInsert::Inserted { erasure } = outcome else {
                     continue;
                 };
-                if erased {
+                if let Some(erasure) = erasure {
+                    if erasure == RequestErasure::ContentOnly
+                        && stream == UsageStream::ExecutionFact as i32
+                    {
+                        affected
+                            .entry(record.request_id.clone())
+                            .or_default()
+                            .push((stream_id, record));
+                    }
                     continue;
                 }
-                affected.insert(record.request_id.clone());
+                affected.entry(record.request_id.clone()).or_default();
                 if query_enabled && stream == UsageStream::ExecutionFact as i32 {
                     tx.execute(
                         "INSERT INTO observation_query_execution_delivery
@@ -144,9 +153,14 @@ impl PgPool {
         }
 
         if query_enabled {
-            crate::observation_query::ingest::refresh(&tx, workspace, control_epoch, &affected)
-                .await?;
+            ingest::refresh(&tx, workspace, control_epoch, &affected).await?;
             for (stream_id, record) in native_ready {
+                if ingest::erasure(&tx, workspace, control_epoch, &record.request_id)
+                    .await?
+                    .is_some()
+                {
+                    continue;
+                }
                 crate::observation_query::analysis::project_native_record(
                     &tx,
                     workspace,
@@ -245,7 +259,7 @@ fn validate_record_scope(
 }
 
 enum DirectInsert {
-    Inserted { erased: bool },
+    Inserted { erasure: Option<RequestErasure> },
     Duplicate,
 }
 
@@ -326,14 +340,12 @@ async fn insert_direct_event(
         return Ok(DirectInsert::Duplicate);
     }
 
-    let erased = query_enabled
-        && crate::observation_query::ingest::retired(
-            tx,
-            workspace,
-            control_epoch,
-            &record.request_id,
-        )
-        .await?;
+    let erasure = if query_enabled {
+        ingest::erasure(tx, workspace, control_epoch, &record.request_id).await?
+    } else {
+        None
+    };
+    let erased = erasure.is_some();
     let stored = if erased { Vec::new() } else { encoded.clone() };
     let inserted = if query_enabled {
         let retired = erased.then_some(digest.clone());
@@ -373,7 +385,7 @@ async fn insert_direct_event(
         .await?
     };
     if inserted == 1 {
-        return Ok(DirectInsert::Inserted { erased });
+        return Ok(DirectInsert::Inserted { erasure });
     }
 
     let row = tx

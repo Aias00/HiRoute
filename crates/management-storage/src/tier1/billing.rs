@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use hiroute_control_protocol::v1::UsageStream;
-use hiroute_domain::{ExecutionFactV1, ExecutionPricingEvidenceV1};
+use hiroute_domain::{ExecutionFactEnvelopeV1, ExecutionFactV1, ExecutionPricingEvidenceV1};
 use hiroute_integrations::gateway::project_execution_payload;
 use hiroute_observation::valuation::{
     AttemptValuationV2, ReportedAttemptUsage, value_projected_attempt,
@@ -42,6 +42,24 @@ impl PgPool {
         let records = self
             .tier1_request_records(workspace, control_epoch, request_id)
             .await?;
+        if records.is_empty() {
+            let db = self.get().await?;
+            if crate::observation_query::ingest::enabled(&db, &self.config.schema).await?
+                && let Some(row) = db.query_opt(
+                    "SELECT r.billing FROM observation_query_request r
+                     JOIN observation_query_tombstone t USING(workspace,control_epoch,request_id,session_id)
+                     WHERE r.workspace=$1 AND r.control_epoch=$2 AND r.request_id=$3
+                       AND t.content_only AND r.billing IS NOT NULL
+                       AND EXISTS(SELECT 1 FROM observation_query_fact f
+                           WHERE (f.workspace,f.control_epoch,f.request_id)=(r.workspace,r.control_epoch,r.request_id)
+                             AND f.safe_fact::jsonb->>'sensitive_fields_deleted'='true')",
+                    &[&workspace, &control_epoch, &request_id],
+                ).await?
+            {
+                let body: String = row.get(0);
+                return serde_json::from_str(&body).map_err(|_| ReportError::DataLoss);
+            }
+        }
         bill_records(records)
     }
 }
@@ -113,4 +131,31 @@ pub(crate) fn bill_records(
     }
     result.sort_by_key(|attempt| attempt.ordinal);
     Ok(result)
+}
+
+/// Start and price authority already live in billing. Reapply the ordered
+/// retained usage frames with the same cumulative/delta reducer after erasure.
+pub(crate) fn rebill_retained_attempts(
+    mut attempts: Vec<BilledAttempt>,
+    facts: &[ExecutionFactEnvelopeV1],
+) -> Result<Vec<BilledAttempt>, ReportError> {
+    let mut frames = BTreeMap::<&str, Vec<ExecutionFactV1>>::new();
+    for fact in facts {
+        if let Some(id) = &fact.attempt_id
+            && matches!(fact.fact, ExecutionFactV1::UsageAndCache { .. })
+        {
+            frames
+                .entry(id.as_str())
+                .or_default()
+                .push(fact.fact.clone());
+        }
+    }
+    for attempt in &mut attempts {
+        if let Some(events) = frames.get(attempt.attempt_id.as_str()) {
+            (attempt.usage, attempt.valuation) =
+                value_projected_attempt(attempt.pricing.as_ref(), events)
+                    .map_err(|_| ReportError::DataLoss)?;
+        }
+    }
+    Ok(attempts)
 }
