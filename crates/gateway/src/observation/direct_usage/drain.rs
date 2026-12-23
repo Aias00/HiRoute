@@ -28,11 +28,4 @@ impl ReporterDrain {
             .unwrap_or_else(|error| error.into_inner())
             .take()
     }
-
-    pub(crate) fn pending(&self) -> bool {
-        self.request
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .is_some()
-    }
 }
