@@ -3,7 +3,7 @@
 mod usage_metrics_http;
 
 use std::net::SocketAddr;
-use std::num::{NonZeroU8, NonZeroUsize};
+use std::num::NonZeroU8;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,9 +17,7 @@ use hiroute_diagnostics::{
     runtime::{DiagnosticRuntime, RuntimeConfig},
 };
 use hiroute_domain::WorkspaceId;
-use hiroute_gateway::server::core_runtime::observation::direct_usage::{
-    DEFAULT_MAX_BATCHES, DEFAULT_MAX_BYTES, DirectUsageBuffer,
-};
+use hiroute_gateway::server::core_runtime::observation::direct_usage::DirectUsageBuffer;
 use hiroute_gateway::server::remote::{
     ControlPlaneOrigin, RemoteSyncOptions, Tier2SenderOptions, channel::ManagementChannel,
 };
@@ -72,15 +70,6 @@ struct Cli {
     /// Delay between completed synchronization attempts in milliseconds (default 5000).
     #[arg(long, requires = "control_plane_ca_file", value_parser = clap::value_parser!(u64).range(1..))]
     sync_interval_ms: Option<u64>,
-    /// Maximum in-memory direct usage buffer size in bytes.
-    #[arg(long, requires = "control_plane_ca_file")]
-    usage_buffer_max_bytes: Option<NonZeroUsize>,
-    /// Maximum number of sealed batches retained by direct usage delivery.
-    #[arg(long, requires = "control_plane_ca_file")]
-    usage_buffer_max_batches: Option<NonZeroUsize>,
-    /// Optional private Prometheus listener for direct usage delivery metrics.
-    #[arg(long, requires = "control_plane_ca_file")]
-    usage_metrics_listen: Option<SocketAddr>,
     /// Enable optional telemetry with a separate exclusive Content emptyDir.
     #[arg(long, requires_all = ["control_plane_ca_file", "tier2_timeout_ms"])]
     tier2_content_directory: Option<PathBuf>,
@@ -241,26 +230,30 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     let sync = cli.sync_options()?;
     let redis = cli.shared_redis()?;
-    let direct = if sync.is_some() {
-        Some(Arc::new(DirectUsageBuffer::new(
-            cli.usage_buffer_max_bytes
-                .map_or(DEFAULT_MAX_BYTES, NonZeroUsize::get),
-            cli.usage_buffer_max_batches
-                .map_or(DEFAULT_MAX_BATCHES, NonZeroUsize::get),
-        )))
-    } else {
-        None
-    };
-    let _usage_metrics = cli
-        .usage_metrics_listen
-        .zip(direct.as_ref())
-        .map(|(listen, buffer)| {
-            let metrics = buffer.metrics();
+    let direct = sync
+        .as_ref()
+        .map(|_| Arc::new(DirectUsageBuffer::default()));
+    // Keep the metrics socket on the same interface as the model listener.
+    // A loopback-only instance must not start a wildcard listener.
+    let _usage_metrics = if let Some(buffer) = &direct {
+        let mut listen = cli.listen;
+        listen.set_port(usage_metrics_http::PORT);
+        if listen == cli.listen {
+            return Err(format!(
+                "Gateway model listener conflicts with internal metrics at {listen}"
+            )
+            .into());
+        }
+        let metrics = buffer.metrics();
+        Some(
             usage_metrics_http::MetricsListener::start_renderer(listen, move || {
                 metrics.render_prometheus()
             })
-        })
-        .transpose()?;
+            .map_err(|err| format!("Cannot start Gateway metrics at {listen}: {err}"))?,
+        )
+    } else {
+        None
+    };
     let diagnostics = cli.diagnostics_root.as_ref().map(|root| {
         DiagnosticRuntime::start(RuntimeConfig {
             root: root.clone(),
@@ -453,10 +446,7 @@ mod tests {
             ("--usage-buffer-max-batches", "5"),
         ] {
             assert!(Cli::try_parse_from(["hirouted", flag, value]).is_err());
-            assert!(Cli::try_parse_from(args(inputs.len()).chain([flag, value])).is_ok());
-        }
-        for flag in ["--usage-buffer-max-bytes", "--usage-buffer-max-batches"] {
-            assert!(Cli::try_parse_from(args(inputs.len()).chain([flag, "0"])).is_err());
+            assert!(Cli::try_parse_from(args(inputs.len()).chain([flag, value])).is_err());
         }
         let sync = cli.sync_options().unwrap().unwrap();
         assert_eq!(sync.workspace, WorkspaceId::default());

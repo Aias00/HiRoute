@@ -11,12 +11,21 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+#[path = "support/metrics_port.rs"]
+mod metrics_port;
+
 const DEFAULT_LKG: &str = "hiroute-gateway-lkg.json";
 const NONCE: &str = "source-selection-fixture-nonce-00000001";
 
 #[test]
-fn removed_disk_reporting_options_are_rejected_before_startup() {
-    for flag in ["--wal-directory", "--wal-metrics-listen"] {
+fn removed_reporting_options_are_rejected_before_startup() {
+    for flag in [
+        "--wal-directory",
+        "--wal-metrics-listen",
+        "--usage-buffer-max-bytes",
+        "--usage-buffer-max-batches",
+        "--usage-metrics-listen",
+    ] {
         let root = TestRoot::new();
         let listen = available_address();
         let output = failure(
@@ -135,11 +144,9 @@ const AUTHENTICATED_REMOTE: &[&str] = &[
 fn authenticated_remote_starts_direct_usage_without_creating_local_state() {
     let root = TestRoot::new();
     let address = available_address();
-    let metrics = available_address();
-    let mut args = AUTHENTICATED_REMOTE.to_vec();
-    let metrics_addr = metrics.to_string();
-    args.extend(["--usage-metrics-listen", &metrics_addr]);
-    let mut process = Process::spawn(&root, address, &args);
+    let _port = metrics_port::reserve();
+    let metrics = SocketAddr::new(address.ip(), 9317);
+    let mut process = Process::spawn(&root, address, AUTHENTICATED_REMOTE);
     assert!(
         process
             .wait_response(address, "/_hiroute/ready", "")
@@ -148,11 +155,32 @@ fn authenticated_remote_starts_direct_usage_without_creating_local_state() {
     let response = process.wait_response(metrics, "/metrics", "");
     assert!(response.starts_with("HTTP/1.1 200"));
     assert!(response.contains("hiroute_usage_queue_batches 0\n"));
+    let business = process.wait_response(address, "/metrics", "");
+    assert!(!business.contains("hiroute_usage_"));
     assert_eq!(root.entries(), 0);
 }
 
 #[test]
+fn occupied_metrics_port_fails_authenticated_startup_but_not_file_mode() {
+    let _port = metrics_port::reserve();
+    let root = TestRoot::new();
+    let metrics: SocketAddr = "127.0.0.1:9317".parse().unwrap();
+    let conflict = failure(&root, metrics, AUTHENTICATED_REMOTE);
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("conflicts with internal metrics"));
+    let _occupied = TcpListener::bind(metrics).unwrap();
+    let output = failure(&root, available_address(), AUTHENTICATED_REMOTE);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("127.0.0.1:9317"));
+    let address = available_address();
+    let mut file = Process::spawn(&root, address, &[]);
+    assert!(
+        file.wait_response(address, "/_hiroute/ready", "")
+            .starts_with("HTTP/1.1 200")
+    );
+}
+
+#[test]
 fn tier2_starts_with_direct_usage_and_keeps_its_own_content_root() {
+    let _port = metrics_port::reserve();
     let root = TestRoot::new();
     let address = available_address();
     let content = root.path().canonicalize().unwrap().join("content");

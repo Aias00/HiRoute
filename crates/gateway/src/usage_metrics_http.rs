@@ -8,6 +8,7 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+pub(crate) const PORT: u16 = 9317;
 const REQUEST_LIMIT: usize = 8192;
 const RESPONSE_LIMIT: usize = 64 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);

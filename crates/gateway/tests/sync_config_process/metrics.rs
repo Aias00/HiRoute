@@ -52,6 +52,7 @@ fn upstream(listener: TcpListener) {
 #[cfg(unix)]
 #[test]
 fn direct_usage_retries_over_tls_and_flushes_on_sigterm() {
+    let _port = metrics_port::reserve();
     let root = EvidenceRoot::new();
     let dir = root.path();
     let authority = Authority::new();
@@ -70,9 +71,8 @@ fn direct_usage_retries_over_tls_and_flushes_on_sigterm() {
     stage(dir, "reject");
     let _peer = start_peer(dir, peer, &authority.leaf("localhost"));
     let address = available_address();
-    let metrics = available_address();
-    let mut gateway =
-        start_gateway_with_metrics(dir, peer, address, "main", "client-ca.pem", Some(metrics));
+    let metrics = SocketAddr::new(address.ip(), 9317);
+    let mut gateway = start_gateway(dir, peer, address, "main", "client-ca.pem");
     wait_for(|| {
         gateway.ensure_running();
         records(dir, "reject", "main")

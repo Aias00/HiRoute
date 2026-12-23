@@ -18,11 +18,14 @@ use sha2::{Digest, Sha256};
 
 #[path = "sync_config_process/metrics.rs"]
 mod metrics;
+#[path = "support/metrics_port.rs"]
+mod metrics_port;
 #[path = "sync_config_process/peer.rs"]
 mod peer;
 
 #[test]
 fn sync_config_real_gateway_tls_rotation() {
+    let _port = metrics_port::reserve();
     let root = EvidenceRoot::new();
     let ca_a = Authority::new();
     let ca_b = Authority::new();
@@ -141,29 +144,6 @@ fn sync_config_real_gateway_tls_rotation() {
     peer = start_peer(root.path(), address, &leaf_b);
     wait_for_certificate(root.path(), "new-root-leaf", &leaf_b.0);
 
-    stage(root.path(), "stale-client-refused");
-    let stale_peer_address = available_address();
-    let stale_peer = start_peer(root.path(), stale_peer_address, &leaf_b);
-    let stale_address = available_address();
-    let mut stale = start_gateway(
-        root.path(),
-        stale_peer_address,
-        stale_address,
-        "stale",
-        "old-only.pem",
-    );
-    wait_http(stale_address);
-    wait_for_rejection(root.path(), "stale-client-refused", stale_peer_address);
-    assert_ready(stale_address, false);
-    assert!(
-        all_records(root.path())
-            .iter()
-            .all(|r| r["pod_uid"] != "stale")
-    );
-    stale.ensure_running();
-    drop(stale);
-    drop(stale_peer);
-
     stage(root.path(), "removed-old-root");
     let previous_peer = latest_peer(root.path(), "main");
     rotate_ca(root.path(), ca_b.certificate.pem().as_bytes());
@@ -177,53 +157,51 @@ fn sync_config_real_gateway_tls_rotation() {
     drop(peer);
     stage(root.path(), "wrong-service-name");
     peer = start_peer(root.path(), address, &wrong_name);
-    let bad_name_peer_address = available_address();
-    let bad_name_peer = start_peer(root.path(), bad_name_peer_address, &wrong_name);
-    let bad_name_address = available_address();
-    let mut bad_name = start_gateway(
-        root.path(),
-        bad_name_peer_address,
-        bad_name_address,
-        "bad-name",
-        "new-only.pem",
-    );
-    wait_http(bad_name_address);
-    wait_for_rejection(root.path(), "wrong-service-name", bad_name_peer_address);
     wait_for_rejection(root.path(), "wrong-service-name", address);
-    assert_ready(bad_name_address, false);
     assert!(records(root.path(), "wrong-service-name", "main").is_empty());
-    bad_name.ensure_running();
-    drop(bad_name);
-    drop(bad_name_peer);
 
     drop(peer);
     stage(root.path(), "removed-root-refused");
     peer = start_peer(root.path(), address, &leaf_a);
-    let removed_peer_address = available_address();
-    let removed_peer = start_peer(root.path(), removed_peer_address, &leaf_a);
-    let removed_address = available_address();
-    let mut removed = start_gateway(
-        root.path(),
-        removed_peer_address,
-        removed_address,
-        "removed-root",
-        "new-only.pem",
-    );
-    wait_http(removed_address);
-    wait_for_rejection(root.path(), "removed-root-refused", removed_peer_address);
     wait_for_rejection(root.path(), "removed-root-refused", address);
-    assert_ready(removed_address, false);
     assert!(records(root.path(), "removed-root-refused", "main").is_empty());
-    removed.ensure_running();
-    drop(removed);
-    drop(removed_peer);
 
     drop(peer);
     stage(root.path(), "recovered-new-root");
-    let _peer = start_peer(root.path(), address, &leaf_b);
+    let recovered_peer = start_peer(root.path(), address, &leaf_b);
     wait_for_certificate(root.path(), "recovered-new-root", &leaf_b.0);
     gateway.ensure_running();
     assert_ready(gateway_address, true);
+    // Exercise the fresh-process refusals after the live rotation so the
+    // processes can use the same fixed internal port on a single test host.
+    drop(gateway);
+    drop(recovered_peer);
+    for (label, uid, ca, leaf) in [
+        ("stale-client-refused", "stale", "old-only.pem", &leaf_b),
+        (
+            "wrong-service-name",
+            "bad-name",
+            "new-only.pem",
+            &wrong_name,
+        ),
+        (
+            "removed-root-refused",
+            "removed-root",
+            "new-only.pem",
+            &leaf_a,
+        ),
+    ] {
+        stage(root.path(), label);
+        let endpoint = available_address();
+        let _server = start_peer(root.path(), endpoint, leaf);
+        let listen = available_address();
+        let mut cold = start_gateway(root.path(), endpoint, listen, uid, ca);
+        wait_http(listen);
+        wait_for_rejection(root.path(), label, endpoint);
+        assert_ready(listen, false);
+        assert!(all_records(root.path()).iter().all(|r| r["pod_uid"] != uid));
+        cold.ensure_running();
+    }
     fs::write(root.path().join("summary.json"), serde_json::to_vec_pretty(&json!({
         "status": "passed", "management": "controlled shared-wire peer",
         "gateway": gateway_executable(),
@@ -311,17 +289,6 @@ fn start_gateway(
     uid: &str,
     ca: &str,
 ) -> Process {
-    start_gateway_with_metrics(root, peer, listen, uid, ca, None)
-}
-
-fn start_gateway_with_metrics(
-    root: &Path,
-    peer: SocketAddr,
-    listen: SocketAddr,
-    uid: &str,
-    ca: &str,
-    metrics: Option<SocketAddr>,
-) -> Process {
     let state = root.join(format!("gateway-{uid}"));
     fs::create_dir_all(&state).unwrap();
     let state = state.canonicalize().unwrap();
@@ -348,7 +315,6 @@ fn start_gateway_with_metrics(
                 "--sync-interval-ms",
                 "100",
             ])
-            .args(metrics.map(|addr| format!("--usage-metrics-listen={addr}")))
             .env("HIROUTE_REPLAY_ROOT", state.join("replay"))
             .current_dir(state)
             .env_remove("HIROUTE_LAUNCHER_EXECUTABLE_SHA256")
