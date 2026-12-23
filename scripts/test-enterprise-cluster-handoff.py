@@ -68,24 +68,35 @@ def demo(now):
     real["price"] = dict(before=sample(15, 154, **price, rates=deepcopy(rates)),
                          after=sample(360, 155, **price, rates=deepcopy(rates)))
 
-    def identity(index, producer):
+    def identity(index, producer, sequence=5):
         return dict(request_id=token(index + 1), event_id=token(index + 2),
-                    producer_epoch=producer, stream=1, sequence=5)
+                    producer_epoch=producer, stream=1, sequence=sequence)
 
-    def receipt(offset, ref, pod, coord, accounting, through=5):
+    def sealed_report(offset, ref, pod, accounting, batch, records):
+        return sample(offset, ref, **accounting, pod=pod["pod"], process=pod["process"],
+                      source="report_usage_batch_request", rpc_id=token(ref + 2000),
+                      batch_id=batch, records=deepcopy(records))
+
+    def receipt(offset, ref, pod, coord, accounting, report, through=5):
         return sample(offset, ref, **accounting, pod=pod["pod"], process=pod["process"],
                       producer_epoch=coord["producer_epoch"], stream=coord["stream"], through_sequence=through,
-                      state="committed", schema_version="hiroute.direct-usage-receipt/v1", batch_id=token(ref + 1000), response_matched=True)
+                      state="committed", schema_version="hiroute.direct-usage-receipt/v1",
+                      source="report_usage_batch_response", rpc_id=report["rpc_id"],
+                      batch_id=report["batch_id"], response_matched=True)
 
     def pg(offset, index, coord, accounting, **fields):
         return sample(offset, index, **accounting, **coord, attempt_id=token(index + 3),
                       fact_rows=1, fact_kind="request_finished", outcome="accepted", facts_completeness="complete",
                       attempts_started=1, billed_attempts=1, coverage="complete", currency="USD",
-                      through_sequence=7, amount_micros=27, **fields)
+                      through_sequence=coord["sequence"] + 2, amount_micros=27, **fields)
 
-    def streamed(start, index, label, session, via="direct"):
+    def streamed(start, index, label, session, via="direct", sequence=5):
         pod = pods[label]
-        coord = identity(index, pod["producer"]["producer_epoch"])
+        coord = identity(index, pod["producer"]["producer_epoch"], sequence)
+        later = identity(index + 500, coord["producer_epoch"], sequence + 2)
+        auxiliary = dict(identity(index + 600, token(index + 700)), stream=2)
+        report = sealed_report(start + 25, index + 7, pod, scope, token(index + 1000),
+                               [later, coord, auxiliary])
         persisted = pg(start + 40, index, coord, scope, started_ms=base + start + 1,
                        provider_request=token(index + 4), plan=real["plan"], binding=real["binding"],
                        session=session, publication_revision=11, publication_digest=token(64), input_tokens=10,
@@ -96,7 +107,8 @@ def demo(now):
                       started_ms=base + start, via=via, http_status=200, protocol="responses_sse",
                       terminal_event="response.completed", response_status="completed", terminal_count=1,
                       client_posts=1, input_tokens=10, output_tokens=3, request_id=coord["request_id"],
-                      session=session, pg=persisted, receipt=receipt(start + 30, index + 6, pod, coord, scope))
+                      session=session, pg=persisted, sealed_report=report,
+                      receipt=receipt(start + 30, index + 6, pod, coord, scope, report, through=sequence + 2))
 
     def audit(offset, ref, source, start, end, posts, **fields):
         return sample(offset, ref, source=source, complete=True, from_ms=base + start, to_ms=base + end,
@@ -114,7 +126,7 @@ def demo(now):
                                   diagnostic_reason="successful_prefix_reuse", cleaned_prefix_len=3,
                                   expected_prefix_len=3, predecessor_prefix=token(159), matched_prefix=token(159))
 
-    entry = streamed(180, 220, "B", token(160), "multi_replica_ingress")
+    entry = streamed(180, 220, "B", token(160), "multi_replica_ingress", sequence=8)
     route = token(161)
     real["ingress"] = dict(scope, kind="multi_replica_ingress", route=route, deployment=real["deployment"],
                            before=sample(160, 162, route=route, ready_targets=[pods["A"]["pod"], pods["B"]["pod"]]),
@@ -130,16 +142,19 @@ def demo(now):
     original = identity(230, token(180))
     original_pg = pg(320, 231, original, lab_scope)
     replay_pg = {**original_pg, **sample(380, 232)}
-    old_receipt = receipt(340, 181, old, original, lab_scope, through=0)
-    old_receipt.update(batch_id=token(190), state="unacknowledged", schema_version=None, response_matched=None)
+    first_report = sealed_report(305, 233, old, lab_scope, token(190), [original])
+    retry_report = sealed_report(365, 234, new, lab_scope, token(190), [original])
+    old_receipt = receipt(340, 181, old, original, lab_scope, first_report, through=0)
+    old_receipt.update(state="unacknowledged", schema_version=None, source=None, response_matched=None)
     controlled = dict(
-        lab_scope, kind="isolated_ack_loss", deployment=token(182), before=old, after=new,
+        lab_scope, kind="direct_ack_retry", deployment=token(182), before=old, after=new,
         management=runtime(11, 183, "management", 184, 185),
         queued_record=sample(300, 186, **lab_scope, **original, batch_id=token(190), pod=old["pod"], process=old["process"]),
+        sealed_report=first_report, retry_report=retry_report,
         fault=sample(330, 187, **lab_scope, **original, pod=old["pod"], process=old["process"],
                      kind="committed_response_dropped", batch_id=token(190), committed_ms=base + 310),
         pg_before=original_pg, pg_after=replay_pg, receipt_before=old_receipt,
-        receipt_after=dict(receipt(370, 188, new, original, lab_scope), batch_id=token(190)),
+        receipt_after=receipt(370, 188, new, original, lab_scope, retry_report),
         upstream=audit(400, 189, "controlled_upstream_receiver", 330, 390, []),
     )
     return dict(schema=handoff.SCHEMA + "-input/v1", purpose="fixture", source_sha=CANDIDATE, run_id=RUN_ID,
@@ -225,8 +240,25 @@ class HandoffTests(unittest.TestCase):
             (first + ("pg", "amount_micros"), 0, "stream_accounting", "pg_cost_mismatch"),
             (first + ("pg", "amount_micros"), True, "stream_accounting", "invalid_integer"),
             (first + ("pg", "price_generation"), token(199), "stream_accounting", "pinned_quote_mismatch"),
+            (first + ("sealed_report", "batch_id"), token(999), "stream_accounting", "receipt_batch_mismatch"),
+            (first + ("sealed_report", "workspace"), token(999), "stream_accounting", "accounting_scope_mismatch"),
+            (first + ("sealed_report", "process"), token(122), "stream_accounting", "report_owner_mismatch"),
+            (first + ("sealed_report", "records", 1, "producer_epoch"), token(128), "stream_accounting",
+             "report_producer_mismatch"),
+            (first + ("sealed_report", "records", 1, "request_id"), token(999), "stream_accounting",
+             "report_record_missing"),
+            (first + ("sealed_report", "records", 1, "event_id"), token(999), "stream_accounting",
+             "report_record_missing"),
+            (first + ("sealed_report", "records", 1, "sequence"), 6, "stream_accounting", "report_record_missing"),
+            (first + ("sealed_report", "records", 1, "sequence"), 7, "stream_accounting", "report_sequence_repeated"),
+            (first + ("receipt", "batch_id"), "f" * 64, "stream_accounting", "receipt_batch_mismatch"),
+            (first + ("receipt", "rpc_id"), token(999), "stream_accounting", "receipt_rpc_mismatch"),
+            (first + ("receipt", "source"), "client_match_flag", "stream_accounting", "receipt_source_mismatch"),
+            (first + ("receipt", "evidence_sha256"), token(207), "stream_accounting", "report_receipt_evidence_reused"),
+            (first + ("receipt", "process"), token(122), "stream_accounting", "receipt_owner_mismatch"),
             (first + ("receipt", "producer_epoch"), token(128), "stream_accounting", "receipt_stream_mismatch"),
             (first + ("receipt", "through_sequence"), 4, "stream_accounting", "request_ack_does_not_cover_fact"),
+            (first + ("receipt", "through_sequence"), 6, "stream_accounting", "request_ack_does_not_cover_fact"),
             (first + ("receipt", "at_ms"), NOW - 20_000, "stream_accounting", "sample_outside_run_window"),
             (first + ("receipt", "state"), "unacknowledged", "stream_accounting", "receipt_state_invalid"),
             (other + ("upstream", "source"), "gateway_attempts", "stream_accounting", "independent_counter_source_required"),
@@ -241,9 +273,14 @@ class HandoffTests(unittest.TestCase):
             (other + ("ingress", "access", "posts", 0, "pod"), token(101),
              "ingress_withdrawal", "post_did_not_reach_surviving_replica"),
             (lab + ("fault",), None, "direct_ack_retry", "missing_fault"),
+            (lab + ("kind",), "isolated_ack_loss", "direct_ack_retry", "controlled_fault_required"),
+            (lab + ("deployment",), token(63), "direct_ack_retry", "fault_deployment_not_isolated"),
             (lab + ("control_epoch",), token(62), "direct_ack_retry", "fault_deployment_not_isolated"),
             (lab + ("fault", "kind"), "restart_only", "direct_ack_retry", "ack_loss_unproven"),
             (lab + ("receipt_after", "batch_id"), token(191), "direct_ack_retry", "retry_batch_mismatch"),
+            (lab + ("receipt_after", "rpc_id"), token(2233), "direct_ack_retry", "receipt_rpc_mismatch"),
+            (lab + ("receipt_before", "state"), "committed", "direct_ack_retry", "receipt_state_invalid"),
+            (lab + ("retry_report", "records", 0, "event_id"), token(1), "direct_ack_retry", "report_record_missing"),
             (lab + ("fault", "batch_id"), token(191), "direct_ack_retry", "retry_batch_mismatch"),
             (first + ("receipt", "response_matched"), False, "stream_accounting", "receipt_response_mismatch"),
             (first + ("receipt", "schema_version"), "hiroute.gateway.tier1-confirmed-prefix/v1", "stream_accounting", "receipt_schema_mismatch"),
@@ -261,6 +298,58 @@ class HandoffTests(unittest.TestCase):
                 check = next(suite[name] for suite in report["checks"].values() if name in suite)
                 self.assertEqual(check["reason"], reason, report["checks"])
                 self.assertIn(report["verdict"], ("pending", "rejected"))
+
+    def test_documented_controlled_kind_matches(self):
+        self.assertEqual(self.bundle["controlled"]["kind"], "direct_ack_retry")
+        self.assertEqual(self.report()["checks"]["controlled"]["direct_ack_retry"],
+                         {"status": "matched", "reason": None})
+
+    def test_unobserved_sealed_report_is_pending(self):
+        first = self.bundle["real_upstream"]["requests"]["first"]
+        del first["sealed_report"]
+        self.assertEqual(self.report()["checks"]["real_upstream"]["stream_accounting"],
+                         {"status": "pending", "reason": "missing_sealed_report"})
+
+    def test_sparse_watermark_requires_exact_membership(self):
+        first = self.bundle["real_upstream"]["requests"]["first"]
+        self.assertEqual(self.report()["checks"]["real_upstream"]["stream_accounting"]["status"], "matched")
+        self.assertGreater(first["receipt"]["through_sequence"], first["pg"]["sequence"])
+        del first["sealed_report"]["records"][1]
+        self.assertEqual(self.report()["checks"]["real_upstream"]["stream_accounting"],
+                         {"status": "rejected", "reason": "report_record_missing"})
+
+    def test_cross_replica_batch_swap_is_rejected(self):
+        requests = self.bundle["real_upstream"]["requests"]
+        for key in ("sealed_report", "receipt"):
+            requests["first"][key], requests["next"][key] = requests["next"][key], requests["first"][key]
+        self.assertEqual(self.report()["checks"]["real_upstream"]["stream_accounting"],
+                         {"status": "rejected", "reason": "report_owner_mismatch"})
+
+    def test_batch_identity_cannot_be_reused_across_producers(self):
+        requests = self.bundle["real_upstream"]["requests"]
+        batch = requests["next"]["sealed_report"]["batch_id"]
+        for key in ("sealed_report", "receipt"):
+            requests["first"][key]["batch_id"] = batch
+        self.assertEqual(self.report()["checks"]["real_upstream"]["stream_accounting"],
+                         {"status": "rejected", "reason": "request_batch_reused"})
+
+    def test_ingress_rejects_other_batch_from_same_producer(self):
+        real = self.bundle["real_upstream"]
+        entry = real["ingress"]["request"]
+        next_request = real["requests"]["next"]
+        entry["receipt"]["batch_id"] = next_request["receipt"]["batch_id"]
+        self.assertEqual(self.report()["checks"]["real_upstream"]["ingress_withdrawal"],
+                         {"status": "rejected", "reason": "receipt_batch_mismatch"})
+        entry["sealed_report"] = deepcopy(next_request["sealed_report"])
+        self.assertEqual(self.report()["checks"]["real_upstream"]["ingress_withdrawal"],
+                         {"status": "rejected", "reason": "report_record_missing"})
+
+    def test_controlled_retry_rejects_changed_members_with_same_batch_id(self):
+        lab = self.bundle["controlled"]
+        original = lab["retry_report"]["records"][0]
+        lab["retry_report"]["records"].append(dict(original, event_id=token(999), sequence=6))
+        self.assertEqual(self.report()["checks"]["controlled"]["direct_ack_retry"],
+                         {"status": "rejected", "reason": "retry_batch_mismatch"})
 
     def test_duplicate_provider_post_including_same_provider_id_rejected(self):
         ledger = self.bundle["real_upstream"]["upstream"]

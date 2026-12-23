@@ -37,7 +37,7 @@ python3 scripts/enterprise_cluster_handoff.py \
 | --- | --- |
 | 制品、双副本与同步 | A/B 使用不同的实际 Pod／进程。独立核对运行二进制、镜像、Pod UID、readiness、Redis healthy，以及 PG `gateway_sync_sessions` 当前进程已确认的 BundleVersion 和控制代。两次端口转发到同一 Pod 不算双副本。 |
 | 请求与供应商次数 | 普通 Native Responses 目标，专用会话强制先到 A 再到 B。分别记录客户端 POST、SSE `response.completed`、status、令牌与时间窗。供应商完整审计覆盖迟到尝试及失败发送，用供应商 HTTP 请求 ID 关联 PG attempt；响应体 ID 与供应商 ID 不互相替代。 |
-| 持久事实与账务 | 通过普通 CLI 分页核对 Plan、绑定、发布、会话、usage 和终态。独立 PG 快照核对相同 workspace／control epoch、request／event／producer／stream／sequence 的唯一终态及金额。Direct 批次回执必须与原报告身份对应。readiness、空队列和 Tier 2 回执不证明计费完整。 |
+| 持久事实与账务 | 通过普通 CLI 分页核对 Plan、绑定、发布、会话、usage 和终态。独立 PG 快照核对相同 workspace／control epoch、request／event／producer／stream／sequence 的唯一终态及金额。每条请求的终态必须出现在原始 Direct 已封批次中，并由同次调用的管理端回执确认。readiness、空队列和 Tier 2 回执不证明计费完整。 |
 | 价格 | 请求前后读取同一 Binding 的有效价格、代、币种和待生效状态；与冻结 quote、usage 及 PG 已提交金额一致。未知用量或价格保持缺项，不能补零。 |
 | 强制 A→B 接续 | 使用共享历史 Plan，保存 A 完整前序和 B 实际规范化前缀的 HMAC／长度；B 诊断需关联第二请求及 `successful_prefix_reuse`、精确清理长度。只有相同会话或 Redis healthy 不足。 |
 | 正式入口摘除 | 实际可选后端从 A+B 变为 B 后，经正式入口发送一条新 SSE。入口和两个后端计数以及供应商审计证明仅 B 接收且上游只收到一次；单 Pod 转发不足。 |
@@ -51,13 +51,35 @@ python3 scripts/enterprise_cluster_handoff.py \
 
 - `observation.gateways.A/B` 的 `producer` 保存进程对应的 producer epoch 和 stream；
   不包含卷 claim 或登记凭证。运行记录仍需 Pod、process、镜像和可执行文件摘要。
-- 请求的 `receipt` 使用 `state=committed`、
-  `schema_version=hiroute.direct-usage-receipt/v1`、原 producer／stream、
-  `through_sequence`、`batch_id` 和 `response_matched=true`。PG 与供应商证据分别提供。
-- `controlled.kind=direct_ack_retry` 使用 `queued_record`、丢响应 `fault`、
-  `pg_before/pg_after`、`receipt_before/receipt_after`。前后保持同 Pod／进程与原事件坐标，queued record、fault 和两份回执使用相同 batch ID。
-  重试前回执为 `unacknowledged`、水位为 0；之后为匹配的 committed 回执。
+- 为 `real_upstream.requests.first/next` 和 `real_upstream.ingress.request` 各提交
+  `sealed_report` 和 `receipt`。`sealed_report.source=report_usage_batch_request` 对应实际发出的
+  `ReportUsageBatchRequest`。保留其原始 `batch_id`、调用标识 `rpc_id`、Pod／进程、
+  workspace／control epoch 及按原顺序投影的 `records`。workspace 取自批次成员的
+  `bundle_version`，成员应属于同一 workspace 和控制代。每个成员提供
+  `request_id`、`event_id`、`producer_epoch`、`stream` 和 `sequence`。其中请求终态的五个字段
+  须与原请求及独立 PG 事实完全一致，执行事件 producer 须属于实际处理该请求的进程。
+- `receipt.source=report_usage_batch_response` 对应同次实际调用收到的管理端
+  `ReportUsageBatchResponse`。`state=committed`，使用
+  `schema_version=hiroute.direct-usage-receipt/v1`，从响应本身摘取 `batch_id` 和 control epoch，
+  从 `committed` 中选取对应 producer／stream 的 `through_sequence`。Pod／进程、workspace 和
+  `rpc_id` 来自这次调用的观测上下文。`rpc_id` 与其他内部标识使用本轮 HMAC；
+  请求和响应中的 `batch_id` 分别保留各自原始摘要。`response_matched=true` 仍需提供，
+  验收以独立摘录的字段核对回执。水位只表示服务端看到的最高序号，允许中间缺号，
+  终态是否在这批中由 `records` 证明。PG 与供应商证据分别提供。
+- `controlled.kind=direct_ack_retry` 使用 `queued_record`、`sealed_report`、丢响应 `fault`、
+  `pg_before/pg_after`、`receipt_before/receipt_after` 和 `retry_report`。故障只在与交付环境
+  部署标识和 control epoch 均不同的隔离部署中注入。原发送和重试保持同 Pod／进程、
+  同一原始批次 ID 及按序成员，并用各自的 `rpc_id` 关联尝试。`receipt_before` 记录原调用
+  处于 `unacknowledged`，水位为 0；`receipt_after` 摘取重试调用实际收到的 committed 回执。
 - 每项证据有自己的 `at_ms` 和 `evidence_sha256`。无法完整证明的否定条件保留空缺。
+
+取证时分别为实际发出的请求和实际收到的响应保留各自的安全摘录，用不同的
+`evidence_sha256` 引用。授权的隔离调试构建可使用
+[共享管理通道的只读观测](../crates/gateway/src/server/remote/usage_metadata.rs)，按同一进程和
+`rpc_id` 关联 `dispatched` 的 `request` 与 `response_received` 的 `response`。该观测仅在
+Unix 调试构建启用 `e2e-test-control` 时可用。交付制品需取得该次实际调用的等价观测，
+缺少原始已封批次或回复时保持待验。离线工具核对授权取证者提交的脱敏摘录，原始材料
+由取证者私下保管和复核。
 
 ```sh
 python3 scripts/test-enterprise-cluster-handoff.py

@@ -25,6 +25,7 @@ ROLES = ("management", "gateway")
 REPLICAS = ("A", "B")
 STEPS = ("first", "next")
 BUCKETS = ("input", "output", "cache_read", "cache_write")
+DIRECT_BATCH_RECORD_LIMIT = 32
 CHECKS = {
     "observation": ("running_artifacts", "ready_and_sync"),
     "real_upstream": ("stream_accounting", "forced_continuation", "ingress_withdrawal"),
@@ -57,6 +58,18 @@ class RequestProof(NamedTuple):
     settled_ms: int
     request_id: str
     provider_request: str
+    batch_id: str
+
+
+class SealedReport(NamedTuple):
+    at_ms: int
+    evidence_sha256: str
+    batch_id: str
+    rpc_id: str
+    records: tuple
+
+    def highest_sequence(self, coord):
+        return max(record[-1] for record in self.records if record[2:4] == coord[2:4])
 
 
 def check(condition, code):
@@ -214,14 +227,37 @@ def same_deployment(row, observed):
     same_scope(row, observed)
 
 
-def coordinates(row):
+def coordinates(row, *, report_member=False):
     stream = number(row, "stream", 1)
-    text_is(stream, 1, "expected_execution_stream")
+    if report_member:
+        check(stream in (1, 2, 3), "invalid_report_stream")
+    else:
+        text_is(stream, 1, "expected_execution_stream")
     return (field(row, "request_id"), field(row, "event_id"), field(row, "producer_epoch"),
             stream, number(row, "sequence", 1))
 
 
-def prefix(row, scope, pod, coord, window, *, allow_absence=False):
+def sealed_report(row, scope, pod, coord, window):
+    at = sample(row, window)
+    same_scope(row, scope)
+    check(process(row) == process(pod), "report_owner_mismatch")
+    text_is(need(row, "source"), "report_usage_batch_request", "report_source_mismatch")
+    records = tuple(coordinates(record, report_member=True)
+                    for record in items(need(row, "records"), DIRECT_BATCH_RECORD_LIMIT))
+    require_distinct([record[2:] for record in records], "report_sequence_repeated")
+    check(all(record[2] == coord[2] for record in records if record[3] == 1),
+          "report_producer_mismatch")
+    check(coord in records, "report_record_missing")
+    return SealedReport(at, evidence(row), field(row, "batch_id"), field(row, "rpc_id"), records)
+
+
+def match_report_receipt(report, receipt, batch_mismatch):
+    text_is(field(receipt, "batch_id"), report.batch_id, batch_mismatch)
+    text_is(field(receipt, "rpc_id"), report.rpc_id, "receipt_rpc_mismatch")
+    check(evidence(receipt) != report.evidence_sha256, "report_receipt_evidence_reused")
+
+
+def receipt_watermark(row, scope, pod, coord, window, *, unacknowledged=False):
     at = sample(row, window)
     same_scope(row, scope)
     check(process(row) == process(pod),
@@ -229,13 +265,14 @@ def prefix(row, scope, pod, coord, window, *, allow_absence=False):
     check((field(row, "producer_epoch"), number(row, "stream", 1)) == coord[2:4],
           "receipt_stream_mismatch")
     through = number(row, "through_sequence")
-    field(row, "batch_id")
-    if allow_absence and need(row, "state") == "unacknowledged":
+    if unacknowledged:
+        text_is(need(row, "state"), "unacknowledged", "receipt_state_invalid")
         text_is(through, 0, "absent_receipt_nonzero")
         return at, through
     text_is(need(row, "state"), "committed", "receipt_state_invalid")
     text_is(need(row, "schema_version"), "hiroute.direct-usage-receipt/v1",
             "receipt_schema_mismatch")
+    text_is(need(row, "source"), "report_usage_batch_response", "receipt_source_mismatch")
     true_field(row, "response_matched", "receipt_response_mismatch")
     check(through > 0, "receipt_prefix_zero")
     return at, through
@@ -309,9 +346,13 @@ def request_accounting(row, pod, observed, real, quote, window, via):
             "request_receipt_publication_mismatch")
     text_is(field(row, "request_id"), coord[0], "request_id_mismatch")
     check(start <= number(pg, "started_ms", 1) <= end, "persisted_request_outside_client_window")
-    ack_at, through = prefix(need(row, "receipt"), real, pod, coord, window)
-    check(end <= ack_at <= pg_at, "request_ack_order_mismatch")
-    check(coord[-1] <= through <= pg_through, "request_ack_does_not_cover_fact")
+    report = sealed_report(need(row, "sealed_report"), real, pod, coord, window)
+    receipt = need(row, "receipt")
+    ack_at, through = receipt_watermark(receipt, real, pod, coord, window)
+    match_report_receipt(report, receipt, "receipt_batch_mismatch")
+    check(end <= ack_at <= pg_at and start <= report.at_ms <= ack_at, "request_ack_order_mismatch")
+    # Direct stream watermarks are maxima. Membership comes from the sealed report.
+    check(report.highest_sequence(coord) <= through <= pg_through, "request_ack_does_not_cover_fact")
     usage = {key + "_tokens": number(pg, key + "_tokens") for key in BUCKETS}
     text_is(need(pg, "usage_source"), "provider_completion", "pg_usage_source_mismatch")
     text_is(need(pg, "input_usage"), "includes_exclusive_cache", "unsupported_input_usage")
@@ -328,7 +369,7 @@ def request_accounting(row, pod, observed, real, quote, window, via):
             raise Pending("effective_price_unknown") from None
         raise
     text_is(amount, expected, "pg_cost_mismatch")
-    return RequestProof(start, end, pg_at, coord[0], field(pg, "provider_request"))
+    return RequestProof(start, end, pg_at, coord[0], field(pg, "provider_request"), report.batch_id)
 
 
 def ledger(row, window, source, scope_start, scope_end):
@@ -381,6 +422,7 @@ def direct_requests(real, observed, window):
           "price_samples_do_not_bracket_requests")
     require_distinct([first.request_id, second.request_id], "logical_request_reused")
     require_distinct([first.provider_request, second.provider_request], "provider_request_reused")
+    require_distinct([first.batch_id, second.batch_id], "request_batch_reused")
     provider_posts(need(real, "upstream"), window, (first, second),
                    {evidence(row["pg"]) for row in by.values()})
     return proofs, quote_times, quote
@@ -424,12 +466,13 @@ def ingress(real, observed, proofs, quote_times, quote, window):
     request = need(row, "request")
     proof = request_accounting(request, observed["gateways"]["B"], observed, real, quote,
                                window, "multi_replica_ingress")
-    start, end, pg_at, request_id, provider_id = proof
+    start, end, pg_at, request_id, provider_id, batch_id = proof
     check(max(p.settled_ms for p in proofs.values()) <= times[0] < times[1] <= start,
           "ingress_removal_not_observed_before_post")
     check(pg_at <= quote_times[1], "price_samples_do_not_bracket_requests")
     require_distinct([request_id, *(p.request_id for p in proofs.values())], "logical_request_reused")
     require_distinct([provider_id, *(p.provider_request for p in proofs.values())], "provider_request_reused")
+    require_distinct([batch_id, *(p.batch_id for p in proofs.values())], "request_batch_reused")
     upstream = need(row, "upstream")
     provider_posts(upstream, window, (proof,), {evidence(request["pg"])})
     access = need(row, "access")
@@ -444,7 +487,7 @@ def ingress(real, observed, proofs, quote_times, quote, window):
 
 
 def replay(row, observed, pins, window):
-    text_is(need(row, "kind"), "isolated_ack_loss", "controlled_fault_required")
+    text_is(need(row, "kind"), "direct_ack_retry", "controlled_fault_required")
     check(field(row, "deployment") != field(observed, "deployment")
           and field(row, "control_epoch") != field(observed, "control_epoch"),
           "fault_deployment_not_isolated")
@@ -460,6 +503,8 @@ def replay(row, observed, pins, window):
     check(process(queued) == process(old), "original_queue_owner_mismatch")
     coord = coordinates(queued)
     batch = field(queued, "batch_id")
+    report = sealed_report(need(row, "sealed_report"), row, old, coord, window)
+    text_is(report.batch_id, batch, "retry_batch_mismatch")
     loss = need(row, "fault")
     same_scope(loss, row)
     text_is(need(loss, "kind"), "committed_response_dropped", "ack_loss_unproven")
@@ -467,7 +512,8 @@ def replay(row, observed, pins, window):
     check(field(loss, "batch_id") == batch, "retry_batch_mismatch")
     lost_at = sample(loss, window)
     committed = number(loss, "committed_ms", 1)
-    check(max(queued_at, management_at) <= committed <= lost_at, "commit_before_ack_loss_unproven")
+    check(max(queued_at, management_at) <= committed <= lost_at and queued_at <= report.at_ms <= committed,
+          "commit_before_ack_loss_unproven")
 
     pg_rows = [pg_fact(need(row, key), row, window) for key in ("pg_before", "pg_after")]
     (pg_before, original, _, currency, amount), (pg_after, replayed, pg_through, currency_after, amount_after) = pg_rows
@@ -475,13 +521,18 @@ def replay(row, observed, pins, window):
     check(field(row["pg_before"], "attempt_id") == field(row["pg_after"], "attempt_id")
           and amount > 0 and (currency, amount) == (currency_after, amount_after),
           "replay_billing_mismatch")
-    before_at, before = prefix(need(row, "receipt_before"), row, old, coord, window, allow_absence=True)
-    after_at, after = prefix(need(row, "receipt_after"), row, new, coord, window)
+    before_receipt, after_receipt = (need(row, key) for key in ("receipt_before", "receipt_after"))
+    before_at, _ = receipt_watermark(before_receipt, row, old, coord, window, unacknowledged=True)
+    after_at, after = receipt_watermark(after_receipt, row, new, coord, window)
+    retry = sealed_report(need(row, "retry_report"), row, new, coord, window)
+    check(retry.batch_id == batch and retry.records == report.records, "retry_batch_mismatch")
+    check(retry.rpc_id != report.rpc_id, "retry_rpc_reused")
+    match_report_receipt(report, before_receipt, "retry_batch_mismatch")
+    match_report_receipt(retry, after_receipt, "retry_batch_mismatch")
     check(old_at <= queued_at <= committed <= pg_before <= lost_at <= before_at < new_at <= after_at <= pg_after,
           "retry_fault_order_mismatch")
-    check(all(field(row[key], "batch_id") == batch for key in ("receipt_before", "receipt_after")),
-          "retry_batch_mismatch")
-    check(before < coord[-1] <= after <= pg_through, "replay_ack_not_advanced")
+    check(before_at < retry.at_ms <= after_at, "retry_fault_order_mismatch")
+    check(retry.highest_sequence(coord) <= after <= pg_through, "replay_ack_not_advanced")
     upstream = need(row, "upstream")
     check(evidence(upstream) not in {evidence(loss), evidence(row["pg_before"]), evidence(row["pg_after"])},
           "counter_must_be_independent")
