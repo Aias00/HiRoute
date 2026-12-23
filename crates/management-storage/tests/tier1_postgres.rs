@@ -578,3 +578,180 @@ async fn direct_writers_overlap_before_projection_and_drain_a_queued_eraser() {
         (2, 2, 2)
     );
 }
+
+#[tokio::test]
+#[ignore = "requires an isolated, disposable PostgreSQL 16.16 fixture"]
+async fn direct_writer_and_exclusive_fence_do_not_deadlock_on_projection_upgrade() {
+    let manifest: Value = serde_json::from_slice(
+        &std::fs::read(std::env::var("HIROUTE_PG_FIXTURE_MANIFEST").unwrap()).unwrap(),
+    )
+    .unwrap();
+    let config = |name: &str| -> PgConfig {
+        serde_json::from_slice(&std::fs::read(manifest["configs"][name].as_str().unwrap()).unwrap())
+            .unwrap()
+    };
+    let migration = PgPool::open(config("migrate")).await.unwrap();
+    migration.bootstrap("hiroute_runtime").await.unwrap();
+    migration.install_tier1_schema().await.unwrap();
+    migration.install_observation_query_schema().await.unwrap();
+    let mut settings = config("runtime");
+    settings.pool_max_size = 6;
+    settings.statement_timeout_ms = 10000;
+    let pool = PgPool::open(settings).await.unwrap();
+    const W: &str = "enterprise/direct-three-way-fence";
+    const E: &str = "three-way-fence";
+    let observer = pool.get().await.unwrap();
+    observer
+        .execute(
+            "INSERT INTO observation_query_meta(workspace,control_epoch) VALUES($1,$2)",
+            &[&W, &E],
+        )
+        .await
+        .unwrap();
+    observer
+        .execute(
+            "INSERT INTO tier1_stream(workspace,control_epoch,producer_epoch,stream) VALUES($1,$2,$3,$4)",
+            &[&W, &E, &"mid", &(UsageStream::RunRelation as i32)],
+        )
+        .await
+        .unwrap();
+
+    // Tx1 models an in-flight Direct writer already inside ingest::refresh.
+    let mut tx1_db = pool.get().await.unwrap();
+    let tx1 = tx1_db.transaction().await.unwrap();
+    tx1.query_one(
+        "SELECT pg_advisory_xact_lock_shared(
+            hashtextextended(jsonb_build_array('hiroute.observation_query.fence', $1::text, $2::text)::text, 0)
+         )",
+        &[&W, &E],
+    )
+    .await
+    .unwrap();
+    tx1.query_one(
+        "SELECT revision FROM observation_query_meta WHERE workspace=$1 AND control_epoch=$2 FOR NO KEY UPDATE",
+        &[&W, &E],
+    )
+    .await
+    .unwrap();
+
+    // Hold Tx2's stream row briefly so Tx2 pauses right after begin_direct (holding
+    // the shared fence + FOR KEY SHARE) and before ingest::refresh (FOR NO KEY UPDATE).
+    let mut stream_db = pool.get().await.unwrap();
+    let stream_blocker = stream_db.transaction().await.unwrap();
+    stream_blocker
+        .query_one(
+            "SELECT id FROM tier1_stream WHERE workspace=$1 AND control_epoch=$2 AND producer_epoch=$3 FOR UPDATE",
+            &[&W, &E, &"mid"],
+        )
+        .await
+        .unwrap();
+
+    let make_record = |producer: &str, seq: u64, req: &str| {
+        let mut record = relation(seq, req);
+        record.request_id = req.into();
+        record.producer_epoch = producer.into();
+        record.bundle_version.as_mut().unwrap().workspace_id = W.into();
+        record.bundle_version.as_mut().unwrap().control_epoch = E.into();
+        let mut body: Value = serde_json::from_slice(&record.envelope).unwrap();
+        body["workspace_id"] = W.into();
+        body["producer_epoch"] = producer.into();
+        body["request_id"] = req.into();
+        record.envelope = serde_json::to_vec(&body).unwrap();
+        record.envelope_sha256 = Sha256::digest(&record.envelope).to_vec();
+        record
+    };
+
+    let mid_records = vec![make_record("mid", 1, "mid-req")];
+    let mid_batch = ReportUsageBatchRequest {
+        control_epoch: E.into(),
+        batch_id: content_addressed_batch_id(W, E, &mid_records),
+        records: mid_records,
+        ..Default::default()
+    };
+    let tx2_pool = pool.clone();
+    let tx2 =
+        tokio::spawn(async move { tx2_pool.commit_direct_tier1_batch(W, E, &mid_batch).await });
+
+    // Wait until Tx2 has passed begin_direct and is blocked on tier1_stream.
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        loop {
+            let waiting: i64 = observer
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
+                     AND usename=current_user AND wait_event_type='Lock'
+                     AND query LIKE '%tier1_stream%'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waiting >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("Tx2 must pause on tier1_stream after begin_direct");
+
+    // Tx3 (>32 records) takes the exclusive ingest::lock fence while Tx2 holds the
+    // shared fence and has not yet reached ingest::refresh. Without the advisory
+    // deletion fence, Tx3 would grab observation_query_meta's tuple lock and deadlock
+    // Tx2 when Tx2 upgrades to FOR NO KEY UPDATE.
+    let big_records: Vec<_> = (1..=33)
+        .map(|seq| make_record("exclusive", seq, &format!("exclusive-req-{seq}")))
+        .collect();
+    let big_batch = ReportUsageBatchRequest {
+        control_epoch: E.into(),
+        batch_id: content_addressed_batch_id(W, E, &big_records),
+        records: big_records,
+        ..Default::default()
+    };
+    let tx3_pool = pool.clone();
+    let tx3 =
+        tokio::spawn(async move { tx3_pool.commit_direct_tier1_batch(W, E, &big_batch).await });
+
+    // Wait until Tx3 is queued on the exclusive advisory deletion fence.
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        loop {
+            let waiting: i64 = observer
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
+                     AND usename=current_user AND wait_event_type='Lock'
+                     AND query LIKE '%hiroute.observation_query.fence%'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waiting >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("Tx3 must queue on the advisory deletion fence before touching meta tuple lock");
+
+    // Unblock Tx2 so it reaches ingest::refresh (FOR NO KEY UPDATE), then release Tx1.
+    stream_blocker.rollback().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    tx1.commit().await.unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tx2.await.unwrap().unwrap();
+        tx3.await.unwrap().unwrap();
+    })
+    .await
+    .expect("exclusive fence queued before Tx2 projection must not deadlock");
+
+    let row = observer
+        .query_one(
+            "SELECT revision, (SELECT count(*) FROM tier1_event WHERE workspace=$1)
+             FROM observation_query_meta WHERE workspace=$1 AND control_epoch=$2",
+            &[&W, &E],
+        )
+        .await
+        .unwrap();
+    assert_eq!((row.get::<_, i64>(0), row.get::<_, i64>(1)), (2, 34));
+}

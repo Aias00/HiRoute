@@ -24,12 +24,23 @@ pub(crate) async fn enabled(
         .is_some())
 }
 /// Writers share a deletion fence until commit. Retention and other owners
-/// still use FOR UPDATE, so erasure cannot interleave with event insertion.
+/// still take the exclusive fence before `observation_query_meta FOR UPDATE`,
+/// so erasure cannot interleave with event insertion and cannot queue on
+/// `observation_query_meta`'s tuple lock ahead of an in-flight writer's
+/// `FOR NO KEY UPDATE` projection upgrade (which would otherwise form a
+/// 3-way PostgreSQL `LockTuple`/`MultiXact` deadlock).
 pub(crate) async fn begin_direct(
     tx: &Transaction<'_>,
     ws: &str,
     epoch: &str,
 ) -> Result<(), tokio_postgres::Error> {
+    tx.query_one(
+        "SELECT pg_advisory_xact_lock_shared(
+            hashtextextended(jsonb_build_array('hiroute.observation_query.fence', $1::text, $2::text)::text, 0)
+         )",
+        &[&ws, &epoch],
+    )
+    .await?;
     ensure_meta(tx, ws, epoch).await?;
     tx.query_one("SELECT revision FROM observation_query_meta WHERE workspace=$1 AND control_epoch=$2 FOR KEY SHARE",&[&ws,&epoch]).await?;
     Ok(())
@@ -49,6 +60,13 @@ pub(crate) async fn lock(
     ws: &str,
     epoch: &str,
 ) -> Result<(), tokio_postgres::Error> {
+    tx.query_one(
+        "SELECT pg_advisory_xact_lock(
+            hashtextextended(jsonb_build_array('hiroute.observation_query.fence', $1::text, $2::text)::text, 0)
+         )",
+        &[&ws, &epoch],
+    )
+    .await?;
     ensure_meta(tx, ws, epoch).await?;
     tx.query_one("SELECT revision FROM observation_query_meta WHERE workspace=$1 AND control_epoch=$2 FOR UPDATE",&[&ws,&epoch]).await?;
     Ok(())
