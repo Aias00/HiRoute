@@ -30,14 +30,17 @@
     "deploy/helm/hiroute/templates/gateway.yaml",
     "deploy/helm/hiroute/templates/management.yaml",
     "deploy/helm/hiroute/templates/postgres.yaml",
+    "deploy/helm/hiroute/templates/usage-monitoring.yaml",
     "deploy/helm/hiroute/templates/validate.yaml",
+    "deploy/helm/hiroute/tests/usage-rules.test.yaml",
     "deploy/helm/hiroute/values.schema.json",
     "deploy/helm/hiroute/values.yaml",
     "deploy/kubernetes/README.md",
     "deploy/kubernetes/bootstrap.yaml",
     "deploy/kubernetes/gateway.yaml",
     "deploy/kubernetes/local-kind/images/Dockerfile",
-    "deploy/kubernetes/management.yaml"
+    "deploy/kubernetes/management.yaml",
+    "deploy/kubernetes/usage-monitoring.yaml"
   ],
   "include_roots": [
     ".github/",
