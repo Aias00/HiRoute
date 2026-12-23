@@ -26,12 +26,12 @@ fn lease_refresh_shares_one_full_payload_and_preserves_historical_authority() {
         .mark_publication_active(&workspace, active.publication_revision, &active.digest)
         .unwrap();
     let initial = publish(&store, 1000);
-    let mut versions = vec![initial.clone()];
+    let mut versions = vec![initial];
     for n in 1..=12 {
         let now = 1000 + 100_000 * n;
         let version = publish(&store, now);
         let restored = store.active_bundle().unwrap().unwrap().manifest;
-        assert_eq!(restored.version.as_ref(), Some(&version));
+        assert!(restored.version.as_ref() == Some(&version));
         assert_eq!(restored.validity.as_ref().unwrap().issued_at_unix_ms, now);
         assert_eq!(
             restored
@@ -52,11 +52,11 @@ fn lease_refresh_shares_one_full_payload_and_preserves_historical_authority() {
     let latest = publish(&store, 1_500_000);
     let reopened = PgGatewaySnapshots::open(pg.repository(workspace.clone()), key).unwrap();
     for v in versions.iter().chain([&changed, &latest]) {
-        assert_eq!(reopened.tier2_content_authority(v).unwrap().version(), v);
+        assert!(reopened.tier2_content_authority(v).unwrap().version() == v);
     }
     let current = reopened.active_bundle().unwrap().unwrap().manifest;
-    assert_eq!(current.upstream_capture_limits, limits.to_wire());
-    assert_eq!(current.version, Some(latest.clone()));
+    assert!(current.upstream_capture_limits == limits.to_wire());
+    assert!(current.version.as_ref() == Some(&latest));
     let sizes=pg.runtime().block_on(async {
         let pool=PgPool::open(pg.config("runtime")).await.unwrap();
         let client=pool.get().await.unwrap();
