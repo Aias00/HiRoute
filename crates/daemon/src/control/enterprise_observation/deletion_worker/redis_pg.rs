@@ -64,8 +64,10 @@ fn management_deletion_acks_only_a_real_redis_receipt() {
     .unwrap();
     let epoch = snapshots.initialize_workspace().unwrap();
     let principal = ObservationPrincipalV1::local_user(workspace.clone());
-    let mut store = PgObservationStore::from_pool(
-        pool.clone(),
+    // The synchronous worker must not depend on the parked fixture runtime
+    // to drive connections owned by the observation bridge.
+    let mut store = PgObservationStore::open(
+        fixture.config("runtime"),
         epoch.clone(),
         Arc::new(hiroute_observation::DigestAuthority::new([43; 32])),
     )
@@ -134,8 +136,16 @@ fn management_deletion_acks_only_a_real_redis_receipt() {
                 .invalidate(&target, &pending.operation_id, &scope),
         )
         .unwrap();
-    let stored:String=runtime.block_on(async {
-        pool.get().await.unwrap().query_one("SELECT barrier_generation FROM deletion_compensation WHERE workspace=$1 AND control_epoch=$2 AND operation_id=$3",&[&workspace.as_str(),&epoch,&pending.operation_id]).await.unwrap().get(0)
+    let stored: String = runtime.block_on(async {
+        let db = pool.get().await.unwrap();
+        db.query_one(
+            "SELECT barrier_generation FROM deletion_compensation
+             WHERE workspace=$1 AND control_epoch=$2 AND operation_id=$3",
+            &[&workspace.as_str(), &epoch, &pending.operation_id],
+        )
+        .await
+        .unwrap()
+        .get(0)
     });
     assert_eq!(receipt.deletion_generation, stored);
 }
