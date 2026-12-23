@@ -307,7 +307,12 @@ async fn tier1_commit_waits_for_retention_lock_before_writing_events() {
     migration.bootstrap("hiroute_runtime").await.unwrap();
     migration.install_tier1_schema().await.unwrap();
     migration.install_observation_query_schema().await.unwrap();
-    let runtime = PgPool::open(config("runtime")).await.unwrap();
+    // The eraser, two blocked writers and the NOWAIT observer must each own
+    // a connection. The normal two-slot fixture would test pool starvation.
+    let mut settings = config("runtime");
+    settings.pool_max_size = 4;
+    settings.statement_timeout_ms = 5000;
+    let runtime = PgPool::open(settings).await.unwrap();
 
     // Seed stream rows ahead of time so an observer can probe `FOR UPDATE NOWAIT`
     // while retention holds `observation_query_meta FOR UPDATE`. If a Tier 1 commit
