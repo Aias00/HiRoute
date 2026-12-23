@@ -81,6 +81,7 @@ INTEGRATION_SHARDS = {
         ("hiroute-management-storage", "instance_registry"),
         ("hiroute-management-storage", "managed_deletion"),
         ("hiroute-management-storage", "migration"),
+        ("hiroute-management-storage", "observation_analysis_content_visibility"),
         ("hiroute-management-storage", "observation_analysis_recovery"),
         ("hiroute-management-storage", "observation_analysis_recovery_schema"),
         ("hiroute-management-storage", "observation_capture_status"),

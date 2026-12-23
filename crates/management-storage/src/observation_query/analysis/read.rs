@@ -175,7 +175,7 @@ async fn once(
         return Err(ObservationQueryError::StalePreview);
     }
     if s.recovery.is_some() {
-        scope::check_live(&tx, &s).await?;
+        scope::check_live(&tx, &s, now).await?;
     }
     native::check_live(&tx, &s, now).await?;
     let original_scope = scope::digest(&s)?;
@@ -404,7 +404,7 @@ async fn once(
         .await
         .map_err(storage)?;
     super::check_native_ready(&live, &s.workspace, &s.epoch).await?;
-    scope::check_live(&live, &s).await?;
+    scope::check_live(&live, &s, now).await?;
     native::check_live(&live, &s, now).await?;
     live.commit().await.map_err(storage)?;
     admitted.check(&**db).await?;

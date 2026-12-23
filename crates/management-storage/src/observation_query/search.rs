@@ -84,7 +84,7 @@ impl PgObservationStore {
             let runs=r.allowed_runs().map(|r|r.iter().cloned().collect::<Vec<_>>());
             let population=scope.population(&*tx,from,q.to_ms,cursor.request_watermark,runs.as_ref(),recovery::ListParameters{epochs:"$2",from:"$5",to:"$6",watermark:"$8"}).await?;
             let cte=native_turns::scoped_cte(&population.prefix,population.requests,&population.scope,"$5","$6","$8","$10");
-            let sql=cte+", "+&format!(include_str!("search/candidates.sql"),requests=population.requests,scope=population.scope,content_deleted=population.content_deleted);
+            let sql=cte+", "+&format!(include_str!("search/candidates.sql"),requests=population.requests,scope=population.scope,content_deleted=population.content_deleted,visible_content=capture_storage::visible_content_sql("r","c","$7"));
             let rows=tx.query(&sql,&[&r.workspace().as_str(),&scope.epochs,&cursor.content,&cursor.watermark,&from,&q.to_ms,&now,&cursor.request_watermark,&q.session_id,&runs,&q.agent_id,&q.plan_id,&q.native_model,&q.outcome,&q.only_model_switch,&cursor.ordinal]).await.map_err(storage)?;
             let mut hits=Vec::new();let mut bytes=0;let mut more=false;let mut budget_exhausted=false;
             'blocks:for row in rows.iter().take(8){
@@ -218,7 +218,7 @@ impl PgObservationStore {
             // requests. Select the latest matching request once per session.
             let population=scope.population(&*tx,from,q.to_ms,request_watermark,runs.as_ref(),recovery::ListParameters{epochs:"$2",from:"$5",to:"$6",watermark:"$18"}).await?;
             let cte=native_turns::scoped_cte(&population.prefix,population.requests,&population.scope,"$5","$6","$18","$9");
-            let sql=cte+", "+&format!(include_str!("search/sessions.sql"),requests=population.requests,scope=population.scope,content_deleted=population.content_deleted);
+            let sql=cte+", "+&format!(include_str!("search/sessions.sql"),requests=population.requests,scope=population.scope,content_deleted=population.content_deleted,visible_content=capture_storage::visible_content_sql("r","c","$7"));
             let rows=tx.query(&sql,&[&r.workspace().as_str(),&scope.epochs,&grams,&normalized.keyword,&from,&q.to_ms,&now,&q.session_id,&runs,&q.agent_id,&q.plan_id,&q.native_model,&q.outcome,&q.only_model_switch,&cursor.last_at,&cursor.last_id,&(i64::from(q.limit)+1),&request_watermark,&content_watermark]).await.map_err(storage)?;
             let more=rows.len()>usize::from(q.limit);let mut hits=Vec::new();
             for row in rows.iter().take(usize::from(q.limit)){

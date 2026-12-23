@@ -142,7 +142,9 @@ pub(crate) async fn content(
             row.content_partial = false;
             continue;
         }
-        let parts=tx.query("SELECT catalog FROM observation_query_content WHERE workspace=$1 AND control_epoch=$2 AND request_id=$3 AND expires_at_ms>$4 AND catalog IS NOT NULL AND catalog::jsonb->>'kind' NOT IN('provider_state','reasoning_delta','reasoning_finished') ORDER BY id LIMIT 17",&[&reader.workspace().as_str(),&target.epoch,&row.request.request_id,&now]).await.map_err(storage)?;
+        let visible =
+            crate::observation_query::capture_storage::visible_content_sql("r", "c", "$4");
+        let parts=tx.query(&format!("SELECT c.catalog FROM observation_query_content c JOIN observation_query_request r USING(workspace,control_epoch,request_id) WHERE c.workspace=$1 AND c.control_epoch=$2 AND c.request_id=$3 AND {visible} AND c.catalog IS NOT NULL AND c.catalog::jsonb->>'kind' NOT IN('provider_state','reasoning_delta','reasoning_finished') ORDER BY c.id LIMIT 17"),&[&reader.workspace().as_str(),&target.epoch,&row.request.request_id,&now]).await.map_err(storage)?;
         row.content_partial = parts.len() > 16;
         row.content_state = if parts.is_empty() {
             "not_observed"

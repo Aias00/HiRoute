@@ -224,6 +224,31 @@ pub(super) async fn rejected(pool: &PgPool, workspace: &str, epoch: &str, bytes:
     let _ = tokio::time::timeout(std::time::Duration::from_secs(1), write).await;
 }
 
+/// A capture remains visible only under its original source epoch's current
+/// policy and erasure fences, even while physical cleanup is still pending.
+/// Callers supply fixed SQL aliases/parameters, never user-provided fragments.
+pub(super) fn visible_content_sql(request: &str, content: &str, now: &str) -> String {
+    let cutoff = super::content_state::cutoff_sql(request, now);
+    format!(
+        "{content}.expires_at_ms>{now} AND {request}.started_at_ms>{cutoff} \
+         AND NOT EXISTS(\
+         SELECT 1 FROM observation_query_tombstone t WHERE (t.workspace,t.control_epoch,t.request_id)=\
+         ({request}.workspace,{request}.control_epoch,{request}.request_id)) AND NOT EXISTS(\
+         SELECT 1 FROM observation_query_content_tombstone t WHERE (t.workspace,t.control_epoch,t.request_id,t.content_id)=\
+         ({content}.workspace,{content}.control_epoch,{content}.request_id,{content}.content_id))"
+    )
+}
+
+/// A keyword scope cannot outlive the admitted text that selected its members.
+/// Numeric arithmetic avoids overflowing a legal original request timestamp.
+pub(super) fn content_deadline_sql(request: &str, content: &str) -> String {
+    format!(
+        "LEAST({content}.expires_at_ms::numeric,{request}.started_at_ms::numeric+\
+         COALESCE((SELECT u.retention_days FROM observation_tier2_usage u \
+         WHERE u.workspace={request}.workspace AND u.control_epoch={request}.control_epoch),7)::numeric*86400000)"
+    )
+}
+
 pub(super) async fn cutoff(
     tx: &Transaction<'_>,
     workspace: &str,

@@ -266,7 +266,7 @@ pub(crate) async fn keyword_matches(
     range: &AnalysisTimeRangeV1,
     population: &Population,
     now: i64,
-) -> Result<(BTreeSet<(String, String)>, bool), Error> {
+) -> Result<(BTreeSet<(String, String)>, bool, Option<i64>), Error> {
     let keyword = q.query.as_ref().ok_or(Error::InvalidQuery)?;
     if keyword.trim().is_empty()
         || keyword.chars().count() > 256
@@ -304,16 +304,24 @@ pub(crate) async fn keyword_matches(
         "{} matching_requests AS (SELECT r.*, $9::text[] AS analysis_grams,$10::text AS analysis_needle FROM {} r JOIN observation_query_legacy_session se ON se.workspace=r.workspace AND se.control_epoch=r.control_epoch AND se.session_id=r.session_id WHERE r.workspace=$1 AND {} AND r.started_at_ms>=$3 AND r.started_at_ms<$4 AND r.id<=$5 AND ($6::text IS NULL OR se.agent_id=$6) AND ($7::text IS NULL OR r.plan_id=$7) AND NOT COALESCE({},FALSE)) ",
         requests.prefix, requests.requests, requests.scope, requests.content_deleted
     );
-    let rows=tx.query(&(prefix.clone()+"SELECT DISTINCT r.control_epoch,r.session_id FROM matching_requests r JOIN observation_query_content c USING(workspace,control_epoch,request_id) JOIN observation_query_content_chunk b USING(workspace,control_epoch,request_id,content_id) WHERE b.grams @> r.analysis_grams AND strpos(b.folded,r.analysis_needle)>0 AND c.expires_at_ms>$8 AND c.catalog IS NOT NULL AND c.catalog::jsonb->>'state'='complete' AND c.catalog::jsonb->>'kind' NOT IN ('provider_state','reasoning_delta','reasoning_finished')"),
+    let visible = crate::observation_query::capture_storage::visible_content_sql("r", "c", "$8");
+    let deadline = crate::observation_query::capture_storage::content_deadline_sql("r", "c");
+    let rows=tx.query(&(prefix.clone()+&format!("SELECT r.control_epoch,r.session_id,MIN({deadline})::bigint FROM matching_requests r JOIN observation_query_content c USING(workspace,control_epoch,request_id) JOIN observation_query_content_chunk b USING(workspace,control_epoch,request_id,content_id) WHERE b.grams @> r.analysis_grams AND strpos(b.folded,r.analysis_needle)>0 AND {visible} AND c.catalog IS NOT NULL AND c.catalog::jsonb->>'state'='complete' AND c.catalog::jsonb->>'kind' NOT IN ('provider_state','reasoning_delta','reasoning_finished') GROUP BY r.control_epoch,r.session_id")),
         &[&reader.workspace().as_str(),&admitted.epochs,&range.effective_from_ms,&range.effective_to_ms,&population.watermark,&q.agent_id,&q.plan_id,&now,&grams,&needle]).await.map_err(storage)?;
     let mut matching = BTreeSet::new();
+    let mut expires = None;
     for row in rows {
         reader.check(now, false, true)?;
         matching.insert((row.get(0), row.get(1)));
+        let expiry: i64 = row.try_get(2).map_err(storage)?;
+        expires = Some(expires.map_or(expiry, |current: i64| current.min(expiry)));
     }
-    let partial:bool=tx.query_one(&(prefix+"SELECT EXISTS(SELECT 1 FROM matching_requests r JOIN observation_query_content c USING(workspace,control_epoch,request_id) WHERE c.expires_at_ms>$8 AND (c.catalog IS NULL OR(c.catalog::jsonb->>'state'='complete' AND c.catalog::jsonb->>'kind' NOT IN ('provider_state','reasoning_delta','reasoning_finished') AND (c.page::jsonb->>'original_byte_count')::numeric>0 AND NOT EXISTS(SELECT 1 FROM observation_query_content_chunk b WHERE b.workspace=c.workspace AND b.control_epoch=c.control_epoch AND b.request_id=c.request_id AND b.content_id=c.content_id))))"),
-        &[&reader.workspace().as_str(),&admitted.epochs,&range.effective_from_ms,&range.effective_to_ms,&population.watermark,&q.agent_id,&q.plan_id,&now,&grams,&needle]).await.map_err(storage)?.get(0);
-    Ok((matching, partial))
+    let partial:Option<i64>=tx.query_one(&(prefix+&format!("SELECT MIN({deadline})::bigint FROM matching_requests r JOIN observation_query_content c USING(workspace,control_epoch,request_id) WHERE {visible} AND (c.catalog IS NULL OR(c.catalog::jsonb->>'state'='complete' AND c.catalog::jsonb->>'kind' NOT IN ('provider_state','reasoning_delta','reasoning_finished') AND (c.page::jsonb->>'original_byte_count')::numeric>0 AND NOT EXISTS(SELECT 1 FROM observation_query_content_chunk b WHERE b.workspace=c.workspace AND b.control_epoch=c.control_epoch AND b.request_id=c.request_id AND b.content_id=c.content_id)))")),
+        &[&reader.workspace().as_str(),&admitted.epochs,&range.effective_from_ms,&range.effective_to_ms,&population.watermark,&q.agent_id,&q.plan_id,&now,&grams,&needle]).await.map_err(storage)?.try_get(0).map_err(storage)?;
+    if let Some(expiry) = partial {
+        expires = Some(expires.map_or(expiry, |current| current.min(expiry)));
+    }
+    Ok((matching, partial.is_some(), expires))
 }
 
 pub(crate) async fn request_population(

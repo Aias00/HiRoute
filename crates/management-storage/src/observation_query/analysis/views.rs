@@ -199,7 +199,9 @@ pub(super) async fn content(
     let mut remaining = 128 * 1024usize;
     for r in rows {
         reader.check(now, true, false)?;
-        let parts=tx.query("SELECT c.catalog FROM observation_query_content c WHERE c.workspace=$1 AND c.control_epoch=$2 AND c.request_id=$3 AND c.expires_at_ms>$4 AND c.catalog IS NOT NULL AND c.catalog::jsonb->>'kind' NOT IN('provider_state','reasoning_delta','reasoning_finished') ORDER BY c.id LIMIT 17",&[&reader.workspace().as_str(),&store.epoch,&r.request.request_id,&now]).await.map_err(storage)?;
+        let visible =
+            crate::observation_query::capture_storage::visible_content_sql("r", "c", "$4");
+        let parts=tx.query(&format!("SELECT c.catalog FROM observation_query_content c JOIN observation_query_request r USING(workspace,control_epoch,request_id) WHERE c.workspace=$1 AND c.control_epoch=$2 AND c.request_id=$3 AND {visible} AND c.catalog IS NOT NULL AND c.catalog::jsonb->>'kind' NOT IN('provider_state','reasoning_delta','reasoning_finished') ORDER BY c.id LIMIT 17"),&[&reader.workspace().as_str(),&store.epoch,&r.request.request_id,&now]).await.map_err(storage)?;
         let deleted:bool=tx.query_one("SELECT EXISTS(SELECT 1 FROM observation_query_tombstone WHERE workspace=$1 AND control_epoch=$2 AND request_id=$3)",&[&reader.workspace().as_str(),&store.epoch,&r.request.request_id]).await.map_err(storage)?.get(0);
         r.content_partial = parts.len() > 16;
         r.content_state = if deleted {

@@ -47,6 +47,8 @@ fn scope(reader: &ObservationReaderContext, epoch: &str, now: i64) -> Scope {
         initial_session: None,
         initial_request: Some("req".into()),
         keyword_digest: None,
+        keyword_visibility: None,
+        keyword_expires_ms: None,
         used_edges: vec![],
         used_roots: vec![],
         source_count: 1,

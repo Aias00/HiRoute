@@ -50,6 +50,10 @@ pub(crate) struct Scope {
     pub initial_session: Option<String>,
     pub initial_request: Option<String>,
     pub keyword_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyword_visibility: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyword_expires_ms: Option<i64>,
     pub used_edges: Vec<u64>,
     pub used_roots: Vec<(String, String)>,
     pub source_count: u64,
@@ -227,7 +231,20 @@ async fn revision(tx: &Transaction<'_>, scope: &Scope) -> Result<i64, Error> {
 }
 
 /// Source validity only; the orchestrator also checks native used-edge/root leases.
-pub(crate) async fn check_live(tx: &Transaction<'_>, scope: &Scope) -> Result<(), Error> {
+pub(crate) async fn check_live(tx: &Transaction<'_>, scope: &Scope, now: i64) -> Result<(), Error> {
+    if scope.keyword_digest.is_some() {
+        // Old leases did not capture body visibility; their keyword membership
+        // cannot be established after an erasure or a time-only expiry.
+        if scope.keyword_expires_ms.is_none_or(|expiry| now >= expiry) {
+            return Err(Error::StalePreview);
+        }
+        if scope.recovery.is_none()
+            && scope.keyword_visibility
+                != Some(super::super::visibility(tx, &scope.workspace, &scope.epoch).await?)
+        {
+            return Err(Error::StalePreview);
+        }
+    }
     if let Some(capture) = &scope.recovery {
         let admitted = recovery::authorize(tx, scope).await?;
         if scope.keyword_digest.is_some() && capture.visibility != admitted.visible {
@@ -292,7 +309,7 @@ async fn keyword_matches(
     q: &ObservationAnalysisQueryV1,
     range: &AnalysisTimeRangeV1,
     now: i64,
-) -> Result<(BTreeSet<String>, bool), Error> {
+) -> Result<(BTreeSet<String>, bool, Option<i64>), Error> {
     let keyword = q.query.as_ref().ok_or(Error::InvalidQuery)?;
     if keyword.trim().is_empty()
         || keyword.chars().count() > 256
@@ -306,14 +323,23 @@ async fn keyword_matches(
         .into_iter()
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    let rows=tx.query("SELECT DISTINCT r.session_id FROM observation_query_content_chunk b JOIN observation_query_content c USING(workspace,control_epoch,request_id,content_id) JOIN observation_query_request r USING(workspace,control_epoch,request_id) JOIN observation_query_legacy_session s ON s.workspace=r.workspace AND s.control_epoch=r.control_epoch AND s.session_id=r.session_id WHERE b.workspace=$1 AND b.control_epoch=$2 AND b.grams @> $3::text[] AND strpos(b.folded,$4)>0 AND r.started_at_ms>=$5 AND r.started_at_ms<$6 AND ($7::text IS NULL OR s.agent_id=$7) AND ($8::text IS NULL OR r.plan_id=$8) AND c.expires_at_ms>$9 AND c.catalog IS NOT NULL AND c.catalog::jsonb->>'state'='complete' AND c.catalog::jsonb->>'kind' NOT IN ('provider_state','reasoning_delta','reasoning_finished')",&[&reader.workspace().as_str(),&store.epoch,&grams,&needle,&range.effective_from_ms,&range.effective_to_ms,&q.agent_id,&q.plan_id,&now]).await.map_err(storage)?;
+    let deadline = super::super::capture_storage::content_deadline_sql("r", "c");
+    let visible = super::super::capture_storage::visible_content_sql("r", "c", "$9");
+    let rows=tx.query(&format!("SELECT r.session_id,MIN({deadline})::bigint FROM observation_query_content_chunk b JOIN observation_query_content c USING(workspace,control_epoch,request_id,content_id) JOIN observation_query_request r USING(workspace,control_epoch,request_id) JOIN observation_query_legacy_session s ON s.workspace=r.workspace AND s.control_epoch=r.control_epoch AND s.session_id=r.session_id WHERE b.workspace=$1 AND b.control_epoch=$2 AND b.grams @> $3::text[] AND strpos(b.folded,$4)>0 AND r.started_at_ms>=$5 AND r.started_at_ms<$6 AND ($7::text IS NULL OR s.agent_id=$7) AND ($8::text IS NULL OR r.plan_id=$8) AND {visible} AND c.catalog IS NOT NULL AND c.catalog::jsonb->>'state'='complete' AND c.catalog::jsonb->>'kind' NOT IN ('provider_state','reasoning_delta','reasoning_finished') GROUP BY r.session_id"),&[&reader.workspace().as_str(),&store.epoch,&grams,&needle,&range.effective_from_ms,&range.effective_to_ms,&q.agent_id,&q.plan_id,&now]).await.map_err(storage)?;
     let mut matching = BTreeSet::new();
+    let mut expires = None;
     for row in rows {
         reader.check(now, false, true)?;
         matching.insert(row.try_get::<_, String>(0).map_err(storage)?);
+        let expiry: i64 = row.try_get(1).map_err(storage)?;
+        expires = Some(expires.map_or(expiry, |current: i64| current.min(expiry)));
     }
-    let partial:bool=tx.query_one("SELECT EXISTS(SELECT 1 FROM observation_query_content c JOIN observation_query_request r USING(workspace,control_epoch,request_id) JOIN observation_query_legacy_session s ON s.workspace=r.workspace AND s.control_epoch=r.control_epoch AND s.session_id=r.session_id WHERE c.workspace=$1 AND c.control_epoch=$2 AND r.started_at_ms>=$3 AND r.started_at_ms<$4 AND ($5::text IS NULL OR s.agent_id=$5) AND ($6::text IS NULL OR r.plan_id=$6) AND c.expires_at_ms>$7 AND (c.catalog IS NULL OR(c.catalog::jsonb->>'state'='complete' AND c.catalog::jsonb->>'kind' NOT IN ('provider_state','reasoning_delta','reasoning_finished') AND (c.page::jsonb->>'original_byte_count')::numeric>0 AND NOT EXISTS(SELECT 1 FROM observation_query_content_chunk b WHERE b.workspace=c.workspace AND b.control_epoch=c.control_epoch AND b.request_id=c.request_id AND b.content_id=c.content_id))))",&[&reader.workspace().as_str(),&store.epoch,&range.effective_from_ms,&range.effective_to_ms,&q.agent_id,&q.plan_id,&now]).await.map_err(storage)?.try_get(0).map_err(storage)?;
-    Ok((matching, partial))
+    let visible = super::super::capture_storage::visible_content_sql("r", "c", "$7");
+    let partial:Option<i64>=tx.query_one(&format!("SELECT MIN({deadline})::bigint FROM observation_query_content c JOIN observation_query_request r USING(workspace,control_epoch,request_id) JOIN observation_query_legacy_session s ON s.workspace=r.workspace AND s.control_epoch=r.control_epoch AND s.session_id=r.session_id WHERE c.workspace=$1 AND c.control_epoch=$2 AND r.started_at_ms>=$3 AND r.started_at_ms<$4 AND ($5::text IS NULL OR s.agent_id=$5) AND ($6::text IS NULL OR r.plan_id=$6) AND {visible} AND (c.catalog IS NULL OR(c.catalog::jsonb->>'state'='complete' AND c.catalog::jsonb->>'kind' NOT IN ('provider_state','reasoning_delta','reasoning_finished') AND (c.page::jsonb->>'original_byte_count')::numeric>0 AND NOT EXISTS(SELECT 1 FROM observation_query_content_chunk b WHERE b.workspace=c.workspace AND b.control_epoch=c.control_epoch AND b.request_id=c.request_id AND b.content_id=c.content_id)))"),&[&reader.workspace().as_str(),&store.epoch,&range.effective_from_ms,&range.effective_to_ms,&q.agent_id,&q.plan_id,&now]).await.map_err(storage)?.try_get(0).map_err(storage)?;
+    if let Some(expiry) = partial {
+        expires = Some(expires.map_or(expiry, |current| current.min(expiry)));
+    }
+    Ok((matching, partial.is_some(), expires))
 }
 #[allow(clippy::too_many_arguments)] // Keep admitted range, native population and reader authority explicit.
 pub(crate) async fn create(
@@ -384,17 +410,20 @@ pub(crate) async fn create(
         })
         .transpose()?;
     let mut index_partial = population_input.index_partial;
+    let mut keyword_expires_ms = None;
     if q.query.is_some() {
-        let (matching, partial) = if let Some(population) = &recovered {
+        let (matching, partial, expires) = if let Some(population) = &recovered {
             recovery::keyword_matches(tx, store, reader, q, &range, population, now).await?
         } else {
-            let (matching, partial) = keyword_matches(tx, store, reader, q, &range, now).await?;
+            let (matching, partial, expires) =
+                keyword_matches(tx, store, reader, q, &range, now).await?;
             (
                 matching
                     .into_iter()
                     .map(|id| (store.epoch.clone(), id))
                     .collect(),
                 partial,
+                expires,
             )
         };
         let anchors = selected
@@ -404,6 +433,7 @@ pub(crate) async fn create(
             .collect::<BTreeSet<_>>();
         selected.retain(|m| anchors.contains(&m.member.anchor));
         index_partial |= partial;
+        keyword_expires_ms = Some(expires.unwrap_or(expiry).min(expiry));
     }
     if let Some(anchor) = selected_anchor {
         selected.retain(|m| m.member.anchor == anchor);
@@ -459,6 +489,7 @@ pub(crate) async fn create(
     } else {
         None
     };
+    let current_keyword = q.query.is_some() && capture.is_none();
     let mut scope = Scope {
         id,
         binding,
@@ -485,6 +516,12 @@ pub(crate) async fn create(
             .as_ref()
             .map(|text| digest(&hiroute_observation::text_index::fold(text.trim()).0))
             .transpose()?,
+        keyword_visibility: if current_keyword {
+            Some(super::super::visibility(tx, reader.workspace().as_str(), &store.epoch).await?)
+        } else {
+            None
+        },
+        keyword_expires_ms,
         used_edges: edges.into_iter().collect(),
         used_roots,
         source_count: 0,
@@ -650,7 +687,7 @@ pub(crate) async fn load(
     } else {
         0
     };
-    check_live(tx, &scope).await?;
+    check_live(tx, &scope, now).await?;
     scope.source_revision = Some(revision(tx, &scope).await?);
     if scope.recovery.is_some() {
         let revisions = recovery::revisions(tx, &scope).await?;

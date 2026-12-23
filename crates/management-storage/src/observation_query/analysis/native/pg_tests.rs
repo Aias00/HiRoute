@@ -119,6 +119,8 @@ fn scope(
         initial_session: None,
         initial_request: None,
         keyword_digest: None,
+        keyword_visibility: None,
+        keyword_expires_ms: None,
         used_edges: population
             .members
             .iter()

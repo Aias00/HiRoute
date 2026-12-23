@@ -368,7 +368,7 @@ async fn real_pg_scope_population_cas_cursor_epoch_expiry_and_local_oracle() {
         old_revision
     );
     assert_eq!(
-        check_live(&tx, &agent_scope).await.unwrap_err(),
+        check_live(&tx, &agent_scope, f.now).await.unwrap_err(),
         Error::StalePreview,
         "cached source revisions cannot hide changed Agent attribution"
     );
