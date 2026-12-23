@@ -57,6 +57,11 @@ gateway:
   replicas: 2
   directUsage:
     metricsPort: 0
+    monitoring:
+      enabled: false
+      # An existing Prometheus collector identity. The chart grants Pod discovery only.
+      serviceAccount: ""
+      namespace: ""
     maxBufferBytes: 33554432
     maxBufferBatches: 4096
   replaySizeLimit: 512Mi

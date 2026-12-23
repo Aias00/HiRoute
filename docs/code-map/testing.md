@@ -864,7 +864,12 @@ controls only its named private data directory and verified postmaster PID.
 [Configuration admission](../../crates/management-storage/tests/config.rs) keeps
 passwords/DSNs outside public diagnostics. See [commands and evidence limits](../management-postgres.md).
 
-[Management Tier 1 commit cases](../../crates/management-storage/tests/tier1_postgres.rs) use a private PostgreSQL server to exercise commit-before-disconnect, idempotent retry, atomic rollback, contiguous ACKs and restart. The captured-record case compares recovered Gateway input to independent supplier traffic; authenticated gRPC delivery has separate acceptance.
+[Management Tier 1 commit cases](../../crates/management-storage/tests/tier1_postgres.rs)
+use isolated PostgreSQL to test overlapping event writes, atomic projection
+visibility, a queued eraser, tombstone fencing, sparse receipts and replay.
+[Prometheus rule cases](../../deploy/helm/hiroute/tests/usage-rules.test.yaml)
+exercise the [optional Direct monitor](../../deploy/helm/hiroute/templates/usage-monitoring.yaml).
+Check discovery against actual Pod UIDs separately from these synthetic samples.
 This proves the management database foundation, not a Gateway database path,
 enterprise business repository, billing ACK or complete management process.
 Shared Key quota regressions live in `gateway::key_spending::tests` (real isolated

@@ -128,9 +128,32 @@ k get endpointslices -l kubernetes.io/service-name=hiroute-gateway -o wide
 
 ### 可选的 Direct 用量指标
 
-`gateway.directUsage.metricsPort` 默认值为 `0`，不会创建监听。启用前核实网络策略实际生效，只允许可信采集端连接。设置为 `9090` 时，Gateway 通过独立的 `0.0.0.0:9090` 提供无认证的 `GET /metrics`。可选择 1024–65535 中除业务端口 8317 外的端口。Chart 只增加名为 `usage-metrics` 的容器端口，不改变业务 Service；使用 PodMonitor 按 Pod 采集并保留实例标签。
+`gateway.directUsage.metricsPort` 默认值为 `0`，不会创建监听。启用前核实网络策略实际生效，只允许可信采集端连接。设置为 `9090` 时，Gateway 通过独立的 `0.0.0.0:9090` 提供无认证的 `GET /metrics`。可选择 1024–65535 中除业务端口 8317 外的端口。Chart 增加名为 `usage-metrics` 的容器端口，业务 Service 保持原端口。采集端按 Pod 发现该端口，保留 `namespace`、`pod`、`pod_uid` 和 `instance` 标签。
 
 观察 `hiroute_usage_queue_batches`、`hiroute_usage_queue_bytes`、`hiroute_usage_oldest_batch_age_seconds`、`hiroute_usage_retries_total`、`hiroute_usage_rejected_total`、`hiroute_usage_dropped_total` 和 `hiroute_usage_last_ack_timestamp_seconds`。这些指标与同 ID 的 PG 记录共同用于确认投递情况，不能将空队列单独解释为没有丢失。
+
+启用 `gateway.directUsage.monitoring.enabled` 后，Chart 生成 `hiroute-usage-monitor` ConfigMap 和仅允许读取本 namespace Pod 的 Role／RoleBinding。指定已有 Prometheus 的 ServiceAccount 与 namespace，无需安装额外 CRD。
+
+```yaml
+gateway:
+  directUsage:
+    metricsPort: 9090
+    monitoring:
+      enabled: true
+      serviceAccount: prometheus
+      namespace: monitoring
+```
+
+将 ConfigMap 的 `prometheus.yaml` 中的 `scrape_configs` 合并到采集端的现有配置，并加载 `rules.yaml`。同 namespace 的独立采集端也可以把 ConfigMap 挂到 `/etc/hiroute-usage`，使用 `--config.file=/etc/hiroute-usage/prometheus.yaml`。跨 namespace 的采集端需要通过原有配置管理流程复制这两份配置，不能跨 namespace 直接挂载 ConfigMap。Chart 不安装采集进程，也不修改已有 Prometheus／Alertmanager。配置完成后检查 `/targets` 中每个 Gateway 对应的 target 均为 UP，规则页已加载四条告警，并验证告警渠道能实际送达。
+
+| 告警 | 判据 | 处理方向 |
+| --- | --- | --- |
+| `HiRouteUsageDropped` | 过去 5 分钟丢弃记录增加 | 查积压、内存上限和退出记录，按上游凭证对账 |
+| `HiRouteUsageRejected` | 过去 5 分钟接收拒绝增加 | 查工作区、进程／配置确认及管理端日志 |
+| `HiRouteUsageBacklog` | 最旧记录超过 30 秒且队列非空，持续 2 分钟 | 查 Management／PG，替换 Pod 前先排空 |
+| `HiRouteUsageScrapeUnavailable` | 抓取失败、指标缺失或发现不到 target，持续 2 分钟 | 查监听、发现权限、网络和采集进程 |
+
+阈值是初始运维值，可在采集端按上报延迟目标调整。采集间隔为 15 秒。两个采样点之间进程丢失的尾部及首次采样之前的 counter 增量无法由这些规则完整计数。采集端自身故障需要外围健康监控。更新配置后用 `promtool check config`、`promtool check rules` 校验，并运行 [规则场景](../deploy/helm/hiroute/tests/usage-rules.test.yaml)。场景引用同目录的 `rules.yaml`，应将实际渲染的文件与场景复制到一个独立验证目录再执行 `promtool test rules usage-rules.test.yaml`；场景默认 namespace 为 `hiroute-system`。
 
 ## 升级、回滚与凭据轮换
 

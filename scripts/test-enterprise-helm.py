@@ -28,7 +28,7 @@ DECODE_MANIFEST = r'''
   {{- if $doc }}{{ $objects = append $objects $doc }}{{ end -}}
 {{- end -}}
 {{- dict "apiVersion" "v1" "kind" "ConfigMap" "metadata" (dict "name" "decoded")
-    "data" (dict "objects" ($objects | mustToJson)) | mustToJson }}
+    "data" (dict "objects" ($objects | mustToJson) "nested" (.Files.Get "nested.yaml" | fromYaml | mustToJson)) | mustToJson }}
 '''
 
 
@@ -261,6 +261,73 @@ class ChartTest(unittest.TestCase):
             with self.subTest(port=port):
                 result = self.template(*base, "--set", f"gateway.directUsage.metricsPort={port}")
                 self.assert_chart_error(result, "gateway.directUsage.metricsPort")
+
+    def decode_yaml(self, document):
+        self.decoder.joinpath("nested.yaml").write_text(document, encoding="utf-8")
+        value = self.success(self.helm("template", "decode", self.decoder))
+        config = json.loads(next(line for line in value.splitlines() if line.startswith("{")))
+        return json.loads(config["data"]["nested"])
+
+    def test_direct_monitoring_discovers_each_pod_and_alerts_without_public_service(self):
+        base = self.values("external", "workloads") + list(IMAGES) + ["--is-upgrade"]
+        settings = ["--set", "gateway.directUsage.metricsPort=9090,"
+                    "gateway.directUsage.monitoring.enabled=true,"
+                    "gateway.directUsage.monitoring.serviceAccount=prometheus,"
+                    "gateway.directUsage.monitoring.namespace=monitoring"]
+        quiet = self.render(*base, "--set", "phase=serving")
+        self.assertNotIn(("ConfigMap", "hiroute-usage-monitor"), quiet)
+        for phase in ("database", "management"):
+            self.assertNotIn(("ConfigMap", "hiroute-usage-monitor"),
+                             self.render(*base, "--set", f"phase={phase}", *settings))
+        rendered = self.render(*base, "--set", "phase=serving", *settings)
+        self.assertEqual(rendered[("Service", "hiroute-gateway")],
+                         quiet[("Service", "hiroute-gateway")])
+        config = rendered[("ConfigMap", "hiroute-usage-monitor")]["data"]
+        scrape = self.decode_yaml(config["prometheus.yaml"])
+        self.assertEqual(scrape["rule_files"], ["/etc/hiroute-usage/rules.yaml"])
+        job, = scrape["scrape_configs"]
+        self.assertEqual(job["job_name"], f"hiroute-usage-{NAMESPACE}")
+        self.assertEqual(job["kubernetes_sd_configs"],
+                         [{"role": "pod", "namespaces": {"names": [NAMESPACE]}}])
+        selectors = {tuple(rule["source_labels"]): rule for rule in job["relabel_configs"]}
+        self.assertEqual(selectors[("__meta_kubernetes_pod_container_port_name",)]["regex"],
+                         "usage-metrics")
+        self.assertEqual(selectors[("__meta_kubernetes_pod_phase",)]["regex"], "Running")
+        self.assertEqual(selectors[("__meta_kubernetes_pod_uid",)]["target_label"], "pod_uid")
+        role = rendered[("Role", "hiroute-usage-monitor")]
+        self.assertEqual(role["rules"],
+                         [{"apiGroups": [""], "resources": ["pods"],
+                           "verbs": ["get", "list", "watch"]}])
+        subject, = rendered[("RoleBinding", "hiroute-usage-monitor")]["subjects"]
+        self.assertEqual(subject, {"kind": "ServiceAccount", "name": "prometheus",
+                                   "namespace": "monitoring"})
+        rules = self.decode_yaml(config["rules.yaml"])["groups"][0]["rules"]
+        self.assertEqual({rule["alert"] for rule in rules},
+                         {"HiRouteUsageDropped", "HiRouteUsageRejected",
+                          "HiRouteUsageBacklog", "HiRouteUsageScrapeUnavailable"})
+        for rule in rules:
+            self.assertIn(f'job="hiroute-usage-{NAMESPACE}"', rule["expr"])
+        unavailable = next(rule for rule in rules if rule["alert"] == "HiRouteUsageScrapeUnavailable")
+        self.assertIn("absent(up", unavailable["expr"])
+        self.assertIn("unless on(job,instance)", unavailable["expr"])
+        self.assertEqual(unavailable["for"], "2m")
+        # The independent manifest is generated with the same chart and fixed example identity.
+        example = self.decode(ROOT.joinpath("deploy/kubernetes/usage-monitoring.yaml").read_text(),
+                              "hiroute-system")
+        expected = self.render(*base, "--set", "phase=serving", *settings,
+                               namespace="hiroute-system")
+        for resource, item in example.items():
+            self.assertEqual(item, expected[resource])
+
+    def test_monitoring_requires_an_enabled_port_and_explicit_collector_identity(self):
+        base = self.values("external", "workloads") + list(IMAGES) + [
+            "--set", "phase=serving,gateway.directUsage.monitoring.enabled=true"]
+        self.assert_chart_error(self.template(*base), "requires a nonzero metricsPort")
+        self.assert_chart_error(self.template(*base, "--set", "gateway.directUsage.metricsPort=9090"),
+                                "monitoring.serviceAccount")
+        self.assert_chart_error(self.template(*base, "--set", "gateway.directUsage.metricsPort=9090,"
+                                             "gateway.directUsage.monitoring.serviceAccount=prometheus"),
+                                "monitoring.namespace")
 
     def test_gateway_direct_staging_and_management_authority(self):
         base = self.values("external", "workloads") + list(IMAGES) + ["--is-upgrade"]

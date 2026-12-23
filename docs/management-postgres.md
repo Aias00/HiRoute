@@ -282,6 +282,15 @@ before `commit_direct_tier1_batch`. Direct delivery uses content-addressed immut
 batches; each original UsageRecord retains its producer epoch, sequence, event ID
 and request-pinned BundleVersion.
 
+With query projection enabled, ordinary Direct batches (up to 32 records)
+hold a shared deletion fence on the workspace and control epoch. Writers acquire
+transaction-scoped request and event locks in sorted order before stream locks.
+Independent producers can write events concurrently. Shared session, turn,
+quality, native graph and numeric projections take a single ordered turn under
+`FOR NO KEY UPDATE` before commit. Erasure and maintenance retain `FOR UPDATE`.
+Larger reports take the exclusive path to bound advisory lock use. These are
+internal lock modes. The tables, payload format and ACK boundary are unchanged.
+
 A PG transaction commits every received record, including records after a missing
 sequence, and projects them without waiting for an unavailable prefix. Scoped event
 IDs and stored payload digests make identical retries idempotent; conflicting

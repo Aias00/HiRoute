@@ -71,6 +71,22 @@ Scraping reads in-memory counters without filesystem work. Alert on sustained
 backlog growth, old pending data, rejected delivery and increases in drops.
 Readiness and Redis health are separate from accounting delivery progress.
 
+The optional Helm `gateway.directUsage.monitoring` configuration creates a
+namespace-scoped Pod-discovery Role/RoleBinding and a ConfigMap for an existing
+Prometheus collector. It discovers the named `usage-metrics` container port on
+each running Gateway and retains Pod UID and instance labels. The model Service
+never exposes the metrics port. The [standalone example](../deploy/kubernetes/usage-monitoring.yaml)
+contains the same discovery configuration and rules without requiring a monitoring CRD.
+Load the configuration and rules into the collector and connect its Alertmanager
+before treating monitoring as active. A ConfigMap alone does not collect samples.
+
+The supplied rules alert on record drops, receiver rejections, a nonempty backlog
+older than 30 seconds for two minutes, and unavailable or missing scrape targets.
+Counter resets do not count as new losses. A process lost between scrapes can
+still have an unobserved tail. An external monitor must detect collector failure.
+The [rule scenarios](../deploy/helm/hiroute/tests/usage-rules.test.yaml) cover idle
+queues, backlog duration, drops, rejections, counter reset and missing targets.
+
 ## Configuration and optional capture
 
 Each new Gateway process starts without configuration and must install a full,
