@@ -1030,24 +1030,25 @@ Source SPEC comments:
 
 Enterprise optional content and lifecycle ingestion SHALL retain the existing
 versioned envelopes and per-stream feedback independently of Tier 1 accounting.
-Every receive operation SHALL use fresh authenticated workload identity and a
-trusted management producer assignment. Payload coordinates SHALL NOT create
-workspace, accounting-epoch, Pod or producer authority. Original content identity
-and bytes SHALL be verified against the exact retained bundle's historical HMAC;
-current keys and independent query-cursor keys SHALL NOT replace that proof.
+Every receive operation SHALL use an authenticated workload identity and a
+management-issued channel grant. Payload coordinates SHALL NOT create workspace,
+accounting-epoch, Pod or producer authority. Original content identity and bytes
+SHALL be verified against the exact retained bundle's historical HMAC. Current
+keys and independent query-cursor keys SHALL NOT replace that proof.
 
-The optional internal Tier 2 service SHALL share management TLS and fresh bound-Pod
-TokenReview while retaining an independent versioned service/descriptor. Frozen
-GatewayControl SHALL retain its two existing RPCs. Omitting explicit management
-and Gateway Tier 2 startup configuration SHALL preserve the previous behavior.
-Management MAY explicitly authorize allowed channels for a holder joined to its
-existing trusted WAL volume registration. Its first temporary stream binding
-SHALL commit with the current T12 process-session check in the same PG transaction.
-The grant's workspace, control epoch, SA and Pod UID must match. A different holder,
-process or stream SHALL NOT overwrite that binding; changes require explicit
-durable revocation and a distinct authorization ID. Exact static tuple assignments
-remain supported without granting dynamic registration. Grant omission SHALL NOT
-be interpreted as global revocation across replicas.
+The optional internal Tier 2 service SHALL share management TLS and bound-Pod
+TokenReview policy while retaining an independent versioned service/descriptor.
+GatewayControl SHALL retain SyncConfig and ReportUsageBatch. Omitting Tier 2
+configuration SHALL leave direct Tier 1 reporting available.
+
+For managed capture, Management SHALL derive each grant from the workspace,
+control epoch, authenticated namespace, service account, Pod name, Pod UID and
+channel. Stream binding SHALL check the current process session in the same
+PostgreSQL transaction. A new current process for the same Pod SHALL retire the
+previous binding before taking the active slot. Retired stream coordinates SHALL
+remain reserved. A stale process or a different holder SHALL NOT replace the
+binding. Operator-provided volume registrations and static producer assignments
+SHALL NOT be accepted by the deployment configuration.
 
 Only a durable committed processed prefix may receive successful feedback.
 Rejected records SHALL NOT publish tentative bodies, metadata or attached loss
@@ -1068,14 +1069,13 @@ settlement or competence evidence. Disabling content capture SHALL neither store
 bodies nor mislabel the policy decision as capture loss. Existing exclusions for
 setup, opaque provider state and encrypted reasoning remain unchanged.
 
-#### Scenario: A restarted producer announces an unassigned stream
+#### Scenario: A producer restarts within the same Pod
 
-- **WHEN** a Gateway under a new process epoch announces streams for an existing
-  holder grant, or another holder replays its previous coordinates
-- **THEN** the old binding remains immutable; the new process needs an explicitly
-  revoked prior authorization and a new management grant. No announcement creates
-  its own volume or channel permission, and stale replicas cannot bypass durable
-  revocation.
+- **WHEN** a Gateway establishes a new current process session and announces a
+  fresh stream on an authorized channel
+- **THEN** Management retires the prior process binding and binds the fresh
+  stream to the authenticated workload. Replaying the retired tuple or claiming
+  another Pod's coordinates cannot confer permission to write.
 
 #### Scenario: A rejected content record carries a measured loss range
 
