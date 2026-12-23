@@ -1,4 +1,4 @@
-//! Bind RPC identity to the original envelope before admitting an ordinary WAL record.
+//! Bind RPC identity to the original envelope before admitting a direct usage record.
 use hiroute_control_protocol::v1::{UsageRecord, UsageStream};
 use hiroute_domain::{
     NATIVE_CONTINUATION_SCHEMA_V1, NativeContinuationEvidenceV1, RunObservationLink,

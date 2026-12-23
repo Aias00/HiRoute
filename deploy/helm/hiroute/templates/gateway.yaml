@@ -1,6 +1,5 @@
 {{- if has .Values.phase (list "gateway" "serving") }}
 {{- $contentSecret := include "hiroute.redisContentSecret" . }}
-{{- $direct := eq .Values.gateway.usageDelivery "direct" }}
 {{- $directUsage := .Values.gateway.directUsage | default dict }}
 apiVersion: v1
 kind: ServiceAccount
@@ -21,39 +20,15 @@ spec:
     hiroute.io/traffic: {{ ternary "accepted" "closed" (eq .Values.phase "serving") }}
   ports:
     - {name: http, port: 8317, targetPort: http}
-{{- if not $direct }}
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: hiroute-gateway-headless
-  namespace: {{ .Release.Namespace | quote }}
-spec:
-  clusterIP: None
-  selector:
-    app.kubernetes.io/name: hiroute-gateway
-  ports:
-    - {name: http, port: 8317, targetPort: http}
-{{- end }}
 ---
 apiVersion: apps/v1
-kind: {{ ternary "Deployment" "StatefulSet" $direct }}
+kind: Deployment
 metadata:
   name: hiroute-gateway
   namespace: {{ .Release.Namespace | quote }}
 spec:
-{{- if $direct }}
   replicas: {{ .Values.gateway.replicas | default 2 }}
   strategy: {type: RollingUpdate}
-{{- else }}
-  serviceName: hiroute-gateway-headless
-  replicas: 2
-  podManagementPolicy: Parallel
-  updateStrategy: {type: OnDelete}
-  persistentVolumeClaimRetentionPolicy:
-    whenDeleted: Retain
-    whenScaled: Retain
-{{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: hiroute-gateway
@@ -61,7 +36,7 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: hiroute-gateway
-        {{- if and $direct (eq .Values.phase "serving") }}
+        {{- if eq .Values.phase "serving" }}
         hiroute.io/traffic: accepted
         {{- end }}
     spec:
@@ -112,7 +87,6 @@ spec:
             - $(POD_UID)
             - --sync-workspace
             - {{ .Values.workspace | quote }}
-            {{- if $direct }}
             {{- with $directUsage.maxBufferBytes }}
             - --usage-buffer-max-bytes
             - {{ printf "%d" (int .) | quote }}
@@ -124,14 +98,6 @@ spec:
             {{- with $directUsage.metricsPort }}
             - --usage-metrics-listen
             - {{ printf "0.0.0.0:%d" (int .) | quote }}
-            {{- end }}
-            {{- else }}
-            - --wal-directory
-            - /var/lib/hiroute/wal/records
-            {{- with .Values.gateway.wal.metricsPort }}
-            - --wal-metrics-listen
-            - {{ printf "0.0.0.0:%d" (int .) | quote }}
-            {{- end }}
             {{- end }}
             - --tier2-managed-content
             - --tier2-content-directory
@@ -154,9 +120,6 @@ spec:
             - {{ .Values.redis.prefix | quote }}
           env:
             - {name: HIROUTE_REPLAY_ROOT, value: /var/run/hiroute-replay/requests}
-            {{- if not $direct }}
-            - {name: HIROUTE_WAL_REGISTRATION_FILE, value: /var/lib/hiroute/wal/current-producer.json}
-            {{- end }}
             - name: POD_NAMESPACE
               valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
             - name: SERVICE_ACCOUNT
@@ -167,14 +130,8 @@ spec:
               valueFrom: {fieldRef: {fieldPath: metadata.uid}}
           ports:
             - {name: http, containerPort: 8317}
-            {{- if $direct }}
             {{- with $directUsage.metricsPort }}
             - {name: usage-metrics, containerPort: {{ . }}}
-            {{- end }}
-            {{- else }}
-            {{- with .Values.gateway.wal.metricsPort }}
-            - {name: wal-metrics, containerPort: {{ . }}}
-            {{- end }}
             {{- end }}
           lifecycle:
             preStop:
@@ -198,9 +155,6 @@ spec:
             {{- toYaml .Values.gateway.resources | nindent 12 }}
           volumeMounts:
             - {name: tmp, mountPath: /tmp}
-            {{- if not $direct }}
-            - {name: wal, mountPath: /var/lib/hiroute/wal}
-            {{- end }}
             - {name: replay, mountPath: /var/run/hiroute-replay}
             - {name: content, mountPath: /run/hiroute-content}
             - {name: control-identity, mountPath: /var/run/hiroute/control, readOnly: true}
@@ -238,12 +192,6 @@ spec:
             secretName: {{ .Values.redis.existingSecret | quote }}
             defaultMode: 0440
             items: [{key: password, path: password}, {key: ca.pem, path: ca.pem}]
-{{- if not $direct }}
-  volumeClaimTemplates:
-    - metadata: {name: wal}
-      spec:
-        {{- include "hiroute.claim" .Values.gateway.wal | nindent 8 }}
-{{- end }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget

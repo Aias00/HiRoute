@@ -10,16 +10,14 @@ use hiroute_control_protocol::v1::{BundleVersion, InstanceIdentity};
 use pingora_core::{server::ShutdownWatch, services::background::BackgroundService};
 use tokio::sync::{Mutex, Notify, watch};
 
-use super::{
-    GatewayLaunchIdentity, GatewayLauncher, GatewayLauncherError, RemoteSyncOptions, UsageDelivery,
-};
+use super::{GatewayLaunchIdentity, GatewayLauncher, GatewayLauncherError, RemoteSyncOptions};
 use crate::server::core_runtime::observation::{
     ContentResourceSnapshot, GatewayObservation,
+    direct_usage::{DirectUsageBuffer, ReportGeneration},
     tier2::{
         LifecycleQueueSnapshot, Tier2Lanes, Tier2ProducerRun, Tier2ReportPort, lanes,
         spill::{ContentSpillRecovery, Tier2ContentSpill},
     },
-    wal::{Tier1Wal, reporter::ReportGeneration},
 };
 
 pub struct Tier2SenderOptions {
@@ -53,13 +51,13 @@ impl Tier2SenderMonitor {
 }
 
 impl GatewayLauncher {
-    /// Use the ordinary authenticated listener and WAL with a separate Tier 2
+    /// Use the ordinary authenticated listener with a separate Tier 2
     /// transport. The caller supplies the management adapter and Content mount.
     pub fn standalone_control_plane_with_tier2(
         listen: std::net::SocketAddr,
         launch_identity: GatewayLaunchIdentity,
         sync: RemoteSyncOptions,
-        wal: Arc<Tier1Wal>,
+        buffer: Arc<DirectUsageBuffer>,
         redis: Option<Arc<crate::shared_redis::SharedRedis>>,
         options: Tier2SenderOptions,
         #[cfg(feature = "e2e-test-control")] test_control: Option<
@@ -70,7 +68,7 @@ impl GatewayLauncher {
             listen,
             launch_identity,
             sync,
-            UsageDelivery::Wal(wal),
+            buffer,
             redis,
             options,
             #[cfg(feature = "e2e-test-control")]
@@ -82,7 +80,7 @@ impl GatewayLauncher {
         listen: std::net::SocketAddr,
         launch_identity: GatewayLaunchIdentity,
         sync: RemoteSyncOptions,
-        delivery: UsageDelivery,
+        buffer: Arc<DirectUsageBuffer>,
         redis: Option<Arc<crate::shared_redis::SharedRedis>>,
         options: Tier2SenderOptions,
         #[cfg(feature = "e2e-test-control")] test_control: Option<
@@ -105,25 +103,14 @@ impl GatewayLauncher {
         }
         let replay = crate::replay::ReplayConfig::from_environment()
             .map_err(|error| GatewayLauncherError::Listener(error.to_string()))?;
-        let wal_root = match &delivery {
-            UsageDelivery::Wal(wal) => Some(wal.root()),
-            UsageDelivery::Direct(_) => None,
-        };
-        let spill =
-            Tier2ContentSpill::open_with_roots(&options.content_directory, wal_root, &replay.root)
-                .map_err(|error| GatewayLauncherError::Listener(error.to_string()))?;
+        let spill = Tier2ContentSpill::open_isolated(&options.content_directory, &replay.root)
+            .map_err(|error| GatewayLauncherError::Listener(error.to_string()))?;
         let recovery = spill.recovery();
         let provision_content = options.capture_content || options.managed_capture;
         let (sink, lanes) = lanes(provision_content);
         let retired = sink.retired.clone();
-        let mut observation = match &delivery {
-            UsageDelivery::Wal(wal) => wal
-                .observation_with_tier2(512 * 1024, 128 * 1024 * 1024, sink, spill)
-                .map_err(|error| GatewayLauncherError::Listener(error.to_string()))?,
-            UsageDelivery::Direct(buffer) => {
-                GatewayObservation::with_direct_usage_and_tier2(buffer.clone(), sink, spill)
-            }
-        };
+        let mut observation =
+            GatewayObservation::with_direct_usage_and_tier2(buffer.clone(), sink, spill);
         if options.managed_capture {
             observation.require_managed_content_policy();
         }
@@ -140,7 +127,7 @@ impl GatewayLauncher {
         let mut launcher = Self::compose_remote(
             listen,
             launch_identity,
-            Some((sync, delivery)),
+            Some((sync, buffer)),
             Some(observation),
             redis,
             Some((options.capture_content, scope)),

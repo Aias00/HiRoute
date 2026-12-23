@@ -1,8 +1,7 @@
 //! Tier2 business adapter for a fresh T09-reviewed caller. Its separate optional
 //! wire service never returns Tier1 accounting watermarks.
 use std::{
-    collections::{HashMap, HashSet},
-    future::Future,
+    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -14,17 +13,8 @@ use hiroute_management_storage::observation_query::tier2::{
 use tokio::sync::{RwLock, Semaphore};
 use tonic::Status;
 
-use crate::{WorkloadIdentity, usage::registration::WalMount};
+use crate::WorkloadIdentity;
 pub mod wire;
-
-/// Management-owned admission, not a declaration supplied in a content batch.
-pub struct Tier2ProducerAssignment {
-    pub channel: Tier2Channel,
-    pub producer_id: String,
-    pub producer_epoch: String,
-    pub stream_id: String,
-    pub holder: WorkloadIdentity,
-}
 
 /// All limits are explicit deployment inputs; no production calibration is
 /// inferred from the Tier1 receiver or the optional-content sender's queue.
@@ -36,7 +26,7 @@ pub struct Tier2ReceiverLimits {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("invalid Tier2 receiver configuration or producer assignment")]
+#[error("invalid Tier2 receiver configuration")]
 pub struct InvalidTier2Configuration;
 
 #[derive(Clone)]
@@ -44,8 +34,6 @@ pub struct Tier2Receiver {
     store: Arc<PgTier2Store>,
     admission: Arc<RwLock<Admission>>,
     limits: Arc<Limits>,
-    live_managed: bool,
-    direct_managed: bool,
 }
 
 struct Limits {
@@ -56,49 +44,25 @@ struct Limits {
     permits: Semaphore,
 }
 
-type StreamKey = (Tier2Channel, String, String, String);
-type HolderKey = (String, String, String, String, Tier2Channel);
-
 struct Authority {
     workspace: String,
     epoch: String,
-    assignments: HashMap<StreamKey, WorkloadIdentity>,
-    holders: HashMap<HolderKey, Tier2HolderGrant>,
 }
-
 enum Admission {
     Active(Authority),
-    Paused,
     Fenced,
 }
-
 impl Admission {
     fn authority(&self) -> Result<&Authority, Status> {
         match self {
             Self::Active(authority) => Ok(authority),
-            Self::Paused | Self::Fenced => Err(quarantined()),
+            Self::Fenced => Err(quarantined()),
         }
-    }
-
-    async fn refresh(
-        &mut self,
-        update: impl Future<Output = Result<Option<Authority>, InvalidTier2Configuration>>,
-    ) -> Result<(), InvalidTier2Configuration> {
-        if matches!(self, Self::Fenced) {
-            return Err(InvalidTier2Configuration);
-        }
-        *self = Self::Paused;
-        if let Some(authority) = update.await? {
-            *self = Self::Active(authority);
-        }
-        Ok(())
     }
 }
-
 impl Tier2Receiver {
-    pub fn new(
+    pub fn new_direct_managed(
         store: Arc<PgTier2Store>,
-        assignments: Vec<Tier2ProducerAssignment>,
         limits: Tier2ReceiverLimits,
     ) -> Result<Self, InvalidTier2Configuration> {
         if limits.max_batch_records == 0
@@ -110,11 +74,7 @@ impl Tier2Receiver {
         {
             return Err(InvalidTier2Configuration);
         }
-        let authority = Authority::new(
-            store.workspace().as_str(),
-            store.control_epoch(),
-            assignments,
-        )?;
+        let authority = Authority::new(store.workspace().as_str(), store.control_epoch())?;
         Ok(Self {
             store,
             admission: Arc::new(RwLock::new(Admission::Active(authority))),
@@ -125,8 +85,6 @@ impl Tier2Receiver {
                 capacity: limits.max_in_flight,
                 permits: Semaphore::new(limits.max_in_flight),
             }),
-            live_managed: false,
-            direct_managed: false,
         })
     }
 
@@ -209,7 +167,7 @@ impl Tier2Receiver {
             // a queued generation withdrawal. Keep this read guard through commit.
             let guard = self.admission.read().await;
             let authority = guard.authority()?;
-            let grants = if self.direct_managed {
+            let grants = {
                 authority.validate_direct_records(&records, deadline)?;
                 let mut by_channel: HashMap<Tier2Channel, Tier2HolderGrant> = HashMap::new();
                 let mut grants = Vec::with_capacity(records.len());
@@ -232,8 +190,6 @@ impl Tier2Receiver {
                     grants.push(Some(grant));
                 }
                 grants
-            } else {
-                authority.authorize_managed(&caller, &records, deadline)?
             };
             let result = self
                 .store
@@ -269,54 +225,18 @@ impl Tier2Receiver {
         result
     }
 }
-
 impl Authority {
-    fn new(
-        workspace: &str,
-        epoch: &str,
-        assignments: Vec<Tier2ProducerAssignment>,
-    ) -> Result<Self, InvalidTier2Configuration> {
+    fn new(workspace: &str, epoch: &str) -> Result<Self, InvalidTier2Configuration> {
         if !portable(workspace) || !portable(epoch) {
             return Err(InvalidTier2Configuration);
-        }
-        let mut by_stream = HashMap::with_capacity(assignments.len());
-        for assignment in assignments {
-            if [
-                &assignment.producer_id,
-                &assignment.producer_epoch,
-                &assignment.stream_id,
-                &assignment.holder.namespace,
-                &assignment.holder.service_account,
-                &assignment.holder.pod_name,
-                &assignment.holder.pod_uid,
-            ]
-            .into_iter()
-            .any(|value| !portable(value))
-            {
-                return Err(InvalidTier2Configuration);
-            }
-            let key = (
-                assignment.channel,
-                assignment.producer_id,
-                assignment.producer_epoch,
-                assignment.stream_id,
-            );
-            if by_stream.insert(key, assignment.holder).is_some() {
-                return Err(InvalidTier2Configuration);
-            }
         }
         Ok(Self {
             workspace: workspace.into(),
             epoch: epoch.into(),
-            assignments: by_stream,
-            holders: HashMap::new(),
         })
     }
-
-    #[cfg(test)]
-    fn authorize(
+    fn validate_direct_records(
         &self,
-        caller: &WorkloadIdentity,
         records: &[Tier2Record],
         deadline: Instant,
     ) -> Result<(), Status> {
@@ -330,9 +250,7 @@ impl Authority {
                 return Err(Status::invalid_argument("invalid Tier2 source version"));
             }
             let stream = record.stream();
-            self.authorize_stream(
-                caller,
-                record.channel(),
+            check_producer_coordinates(
                 stream.producer_id.as_str(),
                 stream.producer_epoch.as_str(),
                 stream.stream_id.as_str(),
@@ -340,39 +258,7 @@ impl Authority {
         }
         Ok(())
     }
-
-    #[cfg(test)]
-    fn authorize_stream(
-        &self,
-        caller: &WorkloadIdentity,
-        channel: Tier2Channel,
-        producer_id: &str,
-        producer_epoch: &str,
-        stream_id: &str,
-    ) -> Result<(), Status> {
-        if [producer_id, producer_epoch, stream_id]
-            .into_iter()
-            .any(|value| !portable(value))
-        {
-            return Err(Status::invalid_argument(
-                "invalid Tier2 producer coordinates",
-            ));
-        }
-        let key = (
-            channel,
-            producer_id.to_owned(),
-            producer_epoch.to_owned(),
-            stream_id.to_owned(),
-        );
-        if self.assignments.get(&key) != Some(caller) {
-            return Err(Status::permission_denied(
-                "unassigned Tier2 producer stream",
-            ));
-        }
-        Ok(())
-    }
 }
-
 fn check_instance(caller: &WorkloadIdentity, instance: &InstanceIdentity) -> Result<(), Status> {
     if !portable(&instance.process_epoch)
         || instance.namespace != caller.namespace
@@ -415,11 +301,8 @@ fn quarantined() -> Status {
 
 #[cfg(test)]
 mod tests;
-
 impl Tier2Receiver {
-    /// An announcement uses an exact existing assignment or an independently
-    /// granted holder/channel. First tuple binding is persisted with the live
-    /// process fence; incoming coordinates never create the underlying grant.
+    /// Bind fresh workload-authenticated channel identities to the current process.
     pub async fn announce_before(
         &self,
         caller: WorkloadIdentity,
@@ -464,7 +347,7 @@ impl Tier2Receiver {
                 if !channels.insert(channel) {
                     return Err(Status::invalid_argument("duplicate Tier2 channel"));
                 }
-                let grant = if self.direct_managed {
+                let grant = {
                     check_producer_coordinates(
                         &stream.producer_id,
                         &stream.producer_epoch,
@@ -478,16 +361,6 @@ impl Tier2Receiver {
                                 Status::unavailable("Tier2 direct holder admission unconfirmed")
                             })?,
                     )
-                } else {
-                    authority
-                        .authorize_or_holder(
-                            &caller,
-                            channel,
-                            &stream.producer_id,
-                            &stream.producer_epoch,
-                            &stream.stream_id,
-                        )?
-                        .cloned()
                 };
                 grants.push(grant);
                 notices.push(hiroute_management_storage::observation_query::tier2::Tier2TailNotice {
@@ -515,263 +388,7 @@ impl Tier2Receiver {
             .map_err(|_| deadline_elapsed())??;
         check_deadline(deadline)
     }
-    pub fn new_managed(
-        store: Arc<PgTier2Store>,
-        mounts: &[WalMount],
-        limits: Tier2ReceiverLimits,
-        live: bool,
-    ) -> Result<Self, InvalidTier2Configuration> {
-        let grants = managed_grants(store.workspace().as_str(), store.control_epoch(), mounts)?;
-        let mut receiver = Self::new(store, Vec::new(), limits)?;
-        receiver.live_managed = live;
-        receiver.install_initial_grants(grants, Vec::new())?;
-        Ok(receiver)
-    }
-
-    pub fn new_direct_managed(
-        store: Arc<PgTier2Store>,
-        limits: Tier2ReceiverLimits,
-    ) -> Result<Self, InvalidTier2Configuration> {
-        let mut receiver = Self::new(store, Vec::new(), limits)?;
-        receiver.direct_managed = true;
-        Ok(receiver)
-    }
-
-    /// Apply a complete live WAL mount snapshot after draining admitted writes.
-    /// An absent or failed update withdraws local authority until a valid retry.
-    pub async fn refresh_managed(
-        &self,
-        mounts: Option<&[WalMount]>,
-    ) -> Result<(), InvalidTier2Configuration> {
-        if !self.live_managed {
-            return Err(InvalidTier2Configuration);
-        }
-        self.admission
-            .write()
-            .await
-            .refresh(async {
-                let Some(mounts) = mounts else {
-                    return Ok(None);
-                };
-                let workspace = self.store.workspace().as_str();
-                let epoch = self.store.control_epoch();
-                let grants = managed_grants(workspace, epoch, mounts)?;
-                let mut authority = Authority::new(workspace, epoch, Vec::new())?;
-                authority.set_holders(&grants)?;
-                self.store
-                    .replace_managed_holder_grants(&grants)
-                    .await
-                    .map_err(|_| InvalidTier2Configuration)?;
-                Ok(Some(authority))
-            })
-            .await
-    }
-
-    /// The policy and its volume/holder join come only from management. The
-    /// first announced process/tuple is fixed in PG. Static grants require an
-    /// explicit revocation and a distinct ID when the process changes.
-    pub fn new_with_holder_grants(
-        store: Arc<PgTier2Store>,
-        assignments: Vec<Tier2ProducerAssignment>,
-        grants: Vec<Tier2HolderGrant>,
-        revoked: Vec<String>,
-        limits: Tier2ReceiverLimits,
-    ) -> Result<Self, InvalidTier2Configuration> {
-        let receiver = Self::new(store, assignments, limits)?;
-        receiver.install_initial_grants(grants, revoked)?;
-        Ok(receiver)
-    }
-
-    fn install_initial_grants(
-        &self,
-        grants: Vec<Tier2HolderGrant>,
-        revoked: Vec<String>,
-    ) -> Result<(), InvalidTier2Configuration> {
-        if revoked.iter().any(|id| !portable(id)) {
-            return Err(InvalidTier2Configuration);
-        }
-        let mut admission = self
-            .admission
-            .try_write()
-            .map_err(|_| InvalidTier2Configuration)?;
-        let Admission::Active(authority) = &mut *admission else {
-            return Err(InvalidTier2Configuration);
-        };
-        authority.set_holders(&grants)?;
-        self.store
-            .install_holder_grants_blocking(grants, revoked, self.live_managed)
-            .map_err(|_| InvalidTier2Configuration)
-    }
 }
-
-fn managed_grants(
-    workspace: &str,
-    epoch: &str,
-    mounts: &[WalMount],
-) -> Result<Vec<Tier2HolderGrant>, InvalidTier2Configuration> {
-    mounts
-        .iter()
-        .map(|mount| {
-            if mount.volume.workspace_id != workspace || mount.volume.control_epoch != epoch {
-                return Err(InvalidTier2Configuration);
-            }
-            let holder = &mount.holder;
-            let digest = hiroute_domain::CanonicalDigest::of(&(
-                &mount.volume.claim_uid,
-                &holder.namespace,
-                &holder.service_account,
-                &holder.pod_name,
-                &holder.pod_uid,
-            ))
-            .map_err(|_| InvalidTier2Configuration)?;
-            Ok(Tier2HolderGrant {
-                authorization_id: format!("managed-wal:{digest}"),
-                claim_uid: mount.volume.claim_uid.clone(),
-                namespace: holder.namespace.clone(),
-                service_account: holder.service_account.clone(),
-                pod_name: holder.pod_name.clone(),
-                pod_uid: holder.pod_uid.clone(),
-                channels: vec![Tier2Channel::ConversationContent, Tier2Channel::Lifecycle],
-            })
-        })
-        .collect()
-}
-
-impl Authority {
-    fn set_holders(
-        &mut self,
-        grants: &[Tier2HolderGrant],
-    ) -> Result<(), InvalidTier2Configuration> {
-        let mut holders = HashMap::new();
-        let mut ids = HashSet::new();
-        for grant in grants {
-            if [
-                &grant.authorization_id,
-                &grant.claim_uid,
-                &grant.namespace,
-                &grant.service_account,
-                &grant.pod_name,
-                &grant.pod_uid,
-            ]
-            .into_iter()
-            .any(|value| !portable(value))
-                || !ids.insert(&grant.authorization_id)
-                || grant.channels.is_empty()
-                || grant.channels.len() > 2
-            {
-                return Err(InvalidTier2Configuration);
-            }
-            for channel in &grant.channels {
-                let key = (
-                    grant.namespace.clone(),
-                    grant.service_account.clone(),
-                    grant.pod_name.clone(),
-                    grant.pod_uid.clone(),
-                    *channel,
-                );
-                if holders.insert(key, grant.clone()).is_some() {
-                    return Err(InvalidTier2Configuration);
-                }
-            }
-        }
-        self.holders = holders;
-        Ok(())
-    }
-
-    fn authorize_or_holder(
-        &self,
-        caller: &WorkloadIdentity,
-        channel: Tier2Channel,
-        producer_id: &str,
-        producer_epoch: &str,
-        stream_id: &str,
-    ) -> Result<Option<&Tier2HolderGrant>, Status> {
-        if [producer_id, producer_epoch, stream_id]
-            .into_iter()
-            .any(|value| !portable(value))
-        {
-            return Err(Status::invalid_argument(
-                "invalid Tier2 producer coordinates",
-            ));
-        }
-        let key = (
-            channel,
-            producer_id.to_owned(),
-            producer_epoch.to_owned(),
-            stream_id.to_owned(),
-        );
-        if let Some(assigned) = self.assignments.get(&key) {
-            return if assigned == caller {
-                Ok(None)
-            } else {
-                Err(Status::permission_denied(
-                    "Tier2 stream belongs to another holder",
-                ))
-            };
-        }
-        self.holders
-            .get(&(
-                caller.namespace.clone(),
-                caller.service_account.clone(),
-                caller.pod_name.clone(),
-                caller.pod_uid.clone(),
-                channel,
-            ))
-            .map(Some)
-            .ok_or_else(|| Status::permission_denied("unassigned Tier2 producer holder"))
-    }
-    fn authorize_managed(
-        &self,
-        caller: &WorkloadIdentity,
-        records: &[Tier2Record],
-        deadline: Instant,
-    ) -> Result<Vec<Option<Tier2HolderGrant>>, Status> {
-        records
-            .iter()
-            .map(|record| {
-                check_deadline(deadline)?;
-                let source = record.source();
-                if source.workspace_id != self.workspace || source.control_epoch != self.epoch {
-                    return Err(quarantined());
-                }
-                let stream = record.stream();
-                self.authorize_or_holder(
-                    caller,
-                    record.channel(),
-                    stream.producer_id.as_str(),
-                    stream.producer_epoch.as_str(),
-                    stream.stream_id.as_str(),
-                )
-                .map(|grant| grant.cloned())
-            })
-            .collect()
-    }
-
-    fn validate_direct_records(
-        &self,
-        records: &[Tier2Record],
-        deadline: Instant,
-    ) -> Result<(), Status> {
-        for record in records {
-            check_deadline(deadline)?;
-            let source = record.source();
-            if source.workspace_id != self.workspace || source.control_epoch != self.epoch {
-                return Err(quarantined());
-            }
-            if source.bundle_revision == 0 || source.bundle_sha256.len() != 32 {
-                return Err(Status::invalid_argument("invalid Tier2 source version"));
-            }
-            let stream = record.stream();
-            check_producer_coordinates(
-                stream.producer_id.as_str(),
-                stream.producer_epoch.as_str(),
-                stream.stream_id.as_str(),
-            )?;
-        }
-        Ok(())
-    }
-}
-
 fn check_producer_coordinates(
     producer_id: &str,
     producer_epoch: &str,

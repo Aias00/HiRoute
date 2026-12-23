@@ -12,12 +12,12 @@ use hiroute_control_protocol::v1::{BundleVersion, InstanceIdentity};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time::{sleep, timeout};
 
+use super::direct_usage::ReportGeneration;
 pub use super::producer::LifecycleQueueSnapshot;
 use super::producer::{
     DELIVERY_BATCH_RECORDS, LIFECYCLE_BATCH_RECORDS, feedback_matches_record,
     receiver_unavailable_nack,
 };
-use super::wal::reporter::ReportGeneration;
 use super::{
     ObservationAck, ObservationFeedbackIdentityV1, ObservationNack, ObservationRecord,
     ObservationRecordSink, accounted_acknowledgement,

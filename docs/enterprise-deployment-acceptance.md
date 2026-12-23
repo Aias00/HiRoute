@@ -15,15 +15,15 @@ T01/T02/T96、Higress、Desktop 或发布制品验收。43 项清单区分生产
 
 For executable startup steps, use [Kubernetes deployment](enterprise-kubernetes.zh-CN.md),
 [Linux image preparation](enterprise-container-images.zh-CN.md) and
-[WAL registration](enterprise-wal-registration.zh-CN.md).
+[Direct delivery contract](gateway-enterprise-state.md).
 
 A successful startup verifies the mounts and process configuration. To check billing,
-send a model request and compare its provider receipt, original WAL identity,
+send a model request and compare its provider receipt, original request/event identity,
 PostgreSQL records and durable acknowledgement. Keep these results tied to the
 tested build and deployment.
 
 启动成功只证明挂载和进程配置符合预期。验证计费时，请发送模型请求，并按同一请求核对
-供应商回执、原始 WAL 身份、PostgreSQL 记录和持久确认。结果须绑定实际构建和部署环境。
+供应商回执、原始请求／事件身份、PostgreSQL 记录和持久确认。结果须绑定实际构建和部署环境。
 
 ## 1. Keep the authorities separate / 分开部署权限
 
@@ -45,10 +45,10 @@ workload SA tokens have independent authority.
 | Migration owner | Private PG migration config | `bootstrap-control`, `bootstrap-observation` receipts |
 | Management administrator | Existing Console/Local Control owner, normal source/price/Plan operations | Stable operation IDs, terminal state, source/binding/Plan revisions, price quote |
 | Employee access issuer | Employee credential bound to the intended Plan/protocol and publication | Grant identity/generation and actual active publication; not the key |
-| Workload/volume operator | Authentic Pod/SA/UID and owned WAL volume; original producer registration | Current accounting epoch, claim/holder/producer identity and accepted registration |
-| Gateway | Read-only CA/token mounts and private WAL/Replay/Content roots | Readiness, applied publication, original producer/sequence/event IDs |
+| Workload operator | Authentic Pod/SA/UID and projected token | Current accounting epoch, process identity and confirmed configuration |
+| Gateway | Read-only CA/token mounts and private Replay/Content roots | Readiness, applied publication, original producer/sequence/event IDs |
 
-Real Kubernetes SA projection, Pod extras and PVC ownership require the deployment
+Real Kubernetes SA projection and Pod extras require the deployment
 owner's actual authority. A controlled TokenReview issuer or host-owned directory
 is useful for bounded native acceptance, but must retain that label.
 
@@ -90,15 +90,14 @@ hirouted --role management \
 `sync.json` uses the complete current
 [SyncConfig deployment contract](management-gateway-sync.md#deployment-inputs),
 including TLS, API trust, allowed namespace/SA and explicit lease/capacity values.
-Omitting `usage_authority_file` is sync-only: it cannot acknowledge accounting.
-Initialize authorship before exposing model traffic; after trusted volume/producer
-registration, restart with the actual authority file to attach the durable receiver.
-Keep these startup stages in the evidence rather than claiming sync-only is fully
-accounting-ready.
+The listener always includes the Direct usage receiver. It derives admission from
+TLS/TokenReview identity and the PG-confirmed process; no producer-registration or
+accounting-volume configuration is required. Initialize authorship and employee
+authorization, then confirm both Gateways before exposing model traffic.
 
 管理端 `HIROUTE_RUNTIME_DIR=/run/hiroute-management` 指向正常 CLI 的 Local Control。
-初始化、作者操作与授权期间先不放行员工模型流量；接上可信 WAL 归属后再放行。
-省略 `usage_authority_file` 的同步就绪不能作为账务接收就绪。
+用量接收器随 SyncConfig 启动；模型流量开放前，先完成正常作者操作、员工授权及两个
+Gateway 的完整配置确认。用量 ACK 表示对应 PostgreSQL 事务已提交。
 
 ## 3. Author a Native source, price and Plan / 正常业务写入
 
@@ -180,7 +179,7 @@ substitute fixture SQL or invented commands.
 | Price and Plan authoring | Normal price and routing Preview/Apply + retained Operation | Inserting a compiled publication manually |
 | Employee Plan access grant | Production `employee-grant` operator, using actual published Plans and exact CAS head | `t95_prepare_observation mode=grant`, Agent connect with unrelated host side effects, editing publication bytes |
 | Read current accounting epoch | Production `hiroute-management-db gateway-epoch --workspace W`; no initialisation on read | Guessing epoch from config or accepting the Gateway report as authority |
-| Register owned WAL holder/producer | Existing production `usage_authority_file`, read at management start; owner supplies actual mount/holder and original generated producer registration, using discovered current epoch | Granting volume authority from an untrusted announcement; copying a host test claim as PVC proof |
+| Authenticate Gateway usage | Projected Pod-bound token, TLS and current PG-confirmed process | Copying a fixture identity or treating readiness alone as a usage acknowledgement |
 
 所选候选若缺少这些入口，应交生产 owner 解决，不能在外部驱动里自行写库、签发员工
 权限或补造 epoch/水位。测试 helper 只能留在明确标记的夹具验收中。
@@ -225,37 +224,22 @@ Plan修订替代。员工token只由明确私有文件生成/复用；stdout只�
 served aliases。T93 record hash与Gateway payload hash不同，输入分别保存，禁止重标。
 按相同grant/token重试，不在不确定提交后换身份新建。
 
-### Discover the epoch and register WAL / 读取代次并登记WAL
+### Discover the epoch / 读取当前代次
 
-After the first sync-only management start has initialised the workspace, use the
-runtime identity for the production read-only discovery entry:
+After management initializes the workspace, use the runtime identity for the
+production read-only discovery entry:
 
 ```sh
 hiroute-management-db --config /run/hiroute/runtime.json gateway-epoch --workspace enterprise/main
 ```
 
-The flat response contains `workspace_id`, `control_epoch` and `recovery_ready`.
-An absent workspace returns a null epoch and false readiness without creating it;
-a recovery-in-progress workspace returns its current epoch with false readiness.
-Do not register or admit traffic until the returned epoch is present and ready.
-The command rejects migration/owner identity and checks the actual schema. Retain
-the deployed candidate's actual epoch response with the WAL registration evidence.
+The response contains `workspace_id`, `control_epoch` and `recovery_ready`.
+An absent workspace returns a null epoch and false readiness without creating it.
+Wait for a present, ready epoch before admitting traffic. Retain that response and
+the current Pod/process Sync confirmation. No per-Gateway registration is needed.
 
-For each Gateway, collect its original `producer-<sha256>.json` from its own WAL.
-The operator independently confirms the real PVC UID (or explicitly labelled
-host-owned volume), Pod/SA/UID holder and all three producer tuples. Build the
-operator-owned `usage_authority_file` using the exact
-[three-stream registration format](management-gateway-sync.md#discover-the-epoch-and-register-wal-ownership).
-Use one mount per actual Gateway and its own producer entries; the Gateway cannot
-grant this ownership to itself. Restart every affected management receiver to load
-the snapshot, then obtain full sync/confirmation before opening model traffic.
-A process restart adds new coordinates and preserves still-pending old producers;
-PVC takeover first fences the old holder/receivers globally.
-
-`gateway-epoch`只读，不初始化缺失工作区；返回当前代且`recovery_ready=true`后才可
-登记。运维从每个Gateway自己的WAL取原始三流注册，同时独立验证实际卷和Pod持有者，
-不能让Gateway自授权。接收器只在启动时读取一次归属文件，更新后须重启各接收器。
-旧生产者尚有积压时保留其原坐标；接管前先围栏旧持有者与旧接收器。
+`gateway-epoch` 只读，不初始化工作区或解除恢复围栏。当前代已就绪且两个 Gateway
+确认完整配置后才开放流量；新进程通过原身份验证重新同步。
 
 ### Limited-Key opening / 受限 Key 开账
 
@@ -290,8 +274,8 @@ actual Gateway confirmation, without inventing a restart requirement.
 
 ## 5. Start two Gateways / 两个独立执行进程
 
-Start Gateway A and B with distinct Pod/UID identities, owned WAL directories,
-Replay roots, listen ports and original registered producer tuples. They use the
+Start Gateway A and B with distinct Pod/UID identities,
+Replay roots and listen ports. They use the
 same management origin, workspace and allowed SA. In a real deployment, mount the
 short-lived projected token and CA directory rather than `subPath` files.
 
@@ -301,8 +285,7 @@ HIROUTE_REPLAY_ROOT=/var/run/hiroute-replay-a/requests \
   --control-plane https://management.example.invalid:7443 \
   --control-plane-ca-file /run/hiroute/ca.pem --control-plane-token-file /run/hiroute/gateway-token \
   --pod-namespace hiroute --pod-name gateway-a --pod-uid ACTUAL_UID_A \
-  --service-account gateway --sync-workspace enterprise/main \
-  --wal-directory /var/lib/hiroute-wal-a
+  --service-account gateway --sync-workspace enterprise/main
 ```
 
 Repeat for B with its actual identity and independent directories/port. Do not
@@ -310,11 +293,11 @@ invent Pod UIDs. Gateways receive no PG DSN/credentials. Before employee traffic
 require both `GET /_hiroute/ready` responses to identify the expected active
 publication, plus separate actual Sync confirmation. Readiness alone is not the
 confirmation RPC or a durable usage ACK. Optional Tier2 Content uses its own
-512MiB directory and explicit receiving grants; never overlap WAL or Replay.
+512 MiB directory and a managed receiver; never overlap Replay.
 
-两个 Gateway 的确切 producer tuple 取自被管理方登记的原始注册，不从模型请求
-自报。两实例都完整安装预期发布后，独立核对确认记录。真实 PVC、身份轮换、滚动
-重启及排空仍在对应43项故障验收中，不由这两个 ready 响应推断。
+两个 Gateway 使用真实且不同的 Pod／进程身份。两实例完整安装预期发布后，独立核对
+确认记录和实际请求事实。Direct 32 MiB／4096 批次缓冲在积压、强杀和替换时可能丢失
+未确认数据；滚动重启和排空证据须覆盖投递结果与丢弃指标。
 
 ## 6. External smoke and final evidence / 外部验收入口
 
@@ -345,7 +328,7 @@ model listener. Otherwise use loopback/port-forward or an actual HTTPS endpoint
 with its CA; the script never downgrades an HTTPS request. This choice does not
 change the independently mandatory TLS/TokenReview management RPC boundary.
 
-A `fresh_deployment_smoke_passed` result requires both distinct registered producers,
+A `fresh_deployment_smoke_passed` result requires both distinct authenticated Gateway processes,
 expected Plan/publication/binding/model, one accepted attempt per request, complete
 fact pagination, foreground/recorded input-output usage agreement and known persisted
 cost equal to the stable effective price calculation. Unknown usage/price/cost fails
@@ -356,7 +339,7 @@ and effective quote stability is not a fabricated per-attempt frozen-quote field
 The source SHA is an operator-supplied deployment identity, not remote executable
 attestation. Retain exact artifact/source hashes and actual startup/Sync records
 separately. Provider HTTP request IDs can be absent and are distinct from Responses body IDs.
-The driver retains both without assuming equality, and uses the exact registered
+The driver retains both without assuming equality, and uses the exact observed
 producer and isolated request window rather than inventing an identifier join. An HTTP401 alone does not prove zero supplier calls; an independent
 supplier ledger is required for that negative assertion. Persisted CLI projection
 is not direct PG full-wire-byte equality. Those stronger proofs keep their own
@@ -365,5 +348,5 @@ receipts in the final 43-item inventory.
 正式完成43项还须收齐同一冻结源的协议、鉴权、PG故障/恢复、Redis双副本、额度、
 prepared/delivered、删除补偿、Tier2/精确丢失、容量和长SSE排空证据。
 `enterprise-acceptance-plan.json` 的每项都有所需证据，初始状态均为未执行；smoke
-不会把未执行项自动改成通过。真实集群投射/PVC和发布范围另行标记，禁止用本机
+不会把未执行项自动改成通过。真实集群投射身份和发布范围另行标记，禁止用本机
 受控issuer/目录冒称现场集群资格。

@@ -21,7 +21,7 @@ pub struct ContentSpillRecovery {
 
 #[derive(Debug, Error)]
 pub enum ContentSpillError {
-    #[error("Content emptyDir must be exclusive and separate from Tier 1 WAL and Replay")]
+    #[error("Content emptyDir must be exclusive and separate from Replay")]
     InvalidRoot,
     #[error("Content emptyDir contains unsafe or unreclaimed prior-process scratch")]
     RecoveryPending,
@@ -34,44 +34,25 @@ pub enum ContentSpillError {
 /// Construct once during background/startup assembly, before admitting traffic.
 /// Payload encoding, backing IO and reclamation stay in the existing workers.
 pub struct Tier2ContentSpill {
-    root: PathBuf,
     factory: OverflowFactory,
     recovery: ContentSpillRecovery,
 }
 
 impl Tier2ContentSpill {
     #[cfg(test)]
-    pub(crate) fn open(root: &Path, tier1_root: &Path) -> Result<Self, ContentSpillError> {
+    pub(crate) fn open(root: &Path) -> Result<Self, ContentSpillError> {
         let replay = root
             .parent()
             .ok_or(ContentSpillError::InvalidRoot)?
             .join("replay");
-        Self::open_isolated(root, tier1_root, &replay)
+        Self::open_isolated(root, &replay)
     }
 
-    pub fn open_isolated(
-        root: &Path,
-        tier1_root: &Path,
-        replay_root: &Path,
-    ) -> Result<Self, ContentSpillError> {
-        Self::open_with_roots(root, Some(tier1_root), replay_root)
-    }
-
-    pub(crate) fn open_with_roots(
-        root: &Path,
-        tier1_root: Option<&Path>,
-        replay_root: &Path,
-    ) -> Result<Self, ContentSpillError> {
+    pub fn open_isolated(root: &Path, replay_root: &Path) -> Result<Self, ContentSpillError> {
         let root = canonical_target(root)?;
         let replay_root = resolved_target(replay_root)?;
         if overlaps(&root, &replay_root)? {
             return Err(ContentSpillError::InvalidRoot);
-        }
-        if let Some(tier1_root) = tier1_root {
-            let tier1_root = resolved_target(tier1_root)?;
-            if overlaps(&root, &tier1_root)? || overlaps(&tier1_root, &replay_root)? {
-                return Err(ContentSpillError::InvalidRoot);
-            }
         }
         // The root-level lock covers startup orphan disposal and every clone of
         // the factory, including ranges surviving their original request.
@@ -118,11 +99,7 @@ impl Tier2ContentSpill {
                 return Err(ContentSpillError::RecoveryPending);
             }
         }
-        Ok(Self {
-            root,
-            factory,
-            recovery,
-        })
+        Ok(Self { factory, recovery })
     }
 
     pub fn recovery(&self) -> ContentSpillRecovery {
@@ -132,27 +109,6 @@ impl Tier2ContentSpill {
     pub(crate) fn factory(&self) -> OverflowFactory {
         self.factory.clone()
     }
-
-    pub(crate) fn check_tier1_root(&self, root: &Path) -> Result<(), ContentSpillError> {
-        let root = resolved_target(root)?;
-        if overlaps(&self.root, &root)? {
-            return Err(ContentSpillError::InvalidRoot);
-        }
-        Ok(())
-    }
-}
-
-/// Check the durable and request-owned roots before either owner's startup IO.
-pub(crate) fn check_wal_replay_roots(
-    tier1_root: &Path,
-    replay_root: &Path,
-) -> Result<(), ContentSpillError> {
-    let tier1_root = resolved_target(tier1_root)?;
-    let replay_root = resolved_target(replay_root)?;
-    if overlaps(&tier1_root, &replay_root)? {
-        return Err(ContentSpillError::InvalidRoot);
-    }
-    Ok(())
 }
 
 fn canonical_target(path: &Path) -> Result<PathBuf, ContentSpillError> {

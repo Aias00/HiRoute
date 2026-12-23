@@ -327,7 +327,7 @@ impl ContentPublishFailure {
 struct SequenceOwner {
     shared: Arc<ProducerShared>,
     sequence: u64,
-    bundle_version: Option<Arc<super::super::super::wal::WalBundleVersion>>,
+    bundle_version: Option<Arc<super::super::super::RequestBundleVersion>>,
     armed: bool,
 }
 
@@ -463,7 +463,7 @@ impl ByteBoundedObservationProducer {
         timing: Option<super::super::super::latency::RequestLatency>,
         admission: ContentAdmission,
         spool: &Arc<ContentSpool>,
-        bundle_version: Option<Arc<super::super::super::wal::WalBundleVersion>>,
+        bundle_version: Option<Arc<super::super::super::RequestBundleVersion>>,
         build: F,
     ) -> Result<(), ContentPublishFailure>
     where

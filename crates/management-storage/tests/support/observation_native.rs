@@ -1,8 +1,9 @@
 use super::*;
+use hiroute_control_protocol::v1::UsageStream;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires isolated PG16.16 and retained Gateway WAL"]
+#[ignore = "requires isolated PG16.16 and retained Gateway usage"]
 async fn native_turn_model_changes_match_local_before_display_filters() {
     let epoch = format!(
         "t95-native-{}",
@@ -105,7 +106,7 @@ async fn native_turn_model_changes_match_local_before_display_filters() {
         });
     }
     local.settle_pending_valuations(200).unwrap();
-    pg.commit_tier1_batch(WorkspaceId::DEFAULT, &epoch, &batch(&epoch, all))
+    pg.commit_direct_tier1_batch(WorkspaceId::DEFAULT, &epoch, &batch(&epoch, all))
         .await
         .unwrap();
     let store = PgObservationStore::open(config, epoch.clone(), Arc::new(authority)).unwrap();
@@ -158,7 +159,7 @@ async fn native_turn_model_changes_match_local_before_display_filters() {
             .unwrap();
         assert!(matches!(outcome, IngestOutcome::Ack(_)), "{outcome:?}");
     }
-    pg.commit_tier1_batch(WorkspaceId::DEFAULT, &epoch, &batch(&epoch, ties))
+    pg.commit_direct_tier1_batch(WorkspaceId::DEFAULT, &epoch, &batch(&epoch, ties))
         .await
         .unwrap();
     let mut page = query(tie_now);

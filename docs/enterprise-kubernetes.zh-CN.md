@@ -8,7 +8,7 @@
 
 在有支持 `wait --for=create` 的 `kubectl`、Bash、OpenSSL 和 Python 3 的终端，从**包含本页和部署清单的提交**运行。准备以下输入：
 
-- 一个可用的 Kubernetes 集群和默认动态 StorageClass，支持 `ReadWriteOnce` 及 `fsGroup: 10001` 卷权限设置。示例给管理状态和每个 Gateway WAL 各申请 1 GiB。若没有默认类，在管理 PVC 和 Gateway 的 `volumeClaimTemplates` 填入实际 `storageClassName`。双副本验收需要两个可调度 worker，并核对实际分布。
+- 一个可用的 Kubernetes 集群和默认动态 StorageClass，支持 `ReadWriteOnce` 及 `fsGroup: 10001` 卷权限设置。示例仅为管理状态申请 1 GiB PVC；Gateway 使用无状态 Deployment，不申请持久卷。若没有默认类，在管理 PVC 填入实际 `storageClassName`。双副本验收需要两个可调度 worker，并核对实际分布。
 - 可从集群访问的 PostgreSQL 16（16.16 或已支持的更高补丁版本），启用 TLS。示例数据库为 `hiroute_enterprise`，schema 为 `hiroute`，迁移身份为 `hiroute_migration`，运行身份为 `hiroute_runtime`。DBA 先创建专库、schema 和角色，按 [PG 权限说明](management-postgres.md#roles-and-schema-bootstrap)授予权限。
 - 可从两个 Gateway 访问的 TLS Redis、独立的 Gateway ACL 用户及专用键前缀。示例使用 DB 0、用户 `hiroute-gateway` 和前缀 `hiroute:enterprise:main:`。按部署实际调整，两个副本使用同一组设置。[Redis 接入契约](gateway-redis.md)
 - Linux 管理镜像和 Gateway 镜像，架构匹配节点。管理镜像提供 `/usr/local/bin/hirouted`（来自 `hiroute-daemon`）、`hiroute`、`hiroute-management-db` 和 `/opt/hiroute/console`；Gateway 镜像里的同名程序来自 `hiroute-gateway`。使用可拉取的内部镜像，或先把本地镜像加载到 kind 的所有节点。[构建、核验与加载命令](enterprise-container-images.zh-CN.md)
@@ -122,9 +122,9 @@ TTL 清理后重新 apply 会创建新 Job，重复执行相同 schema 的 boots
 三个工作负载均使用 UID/GID `10001:10001`、`fsGroup: 10001`、RuntimeDefault seccomp、只读根文件系统，
 禁用权限提升并移除全部 Linux capabilities。`/tmp` 使用单独的可写 `emptyDir`，Secret 和 Gateway 投射身份卷的模式为 `0440`。
 管理进程在 `/state` 下创建并保护自己的私有子目录，PVC 挂载根由存储驱动通过 fsGroup 提供组写权限。
-管理状态与 WAL PVC 使用 `fsGroupChangePolicy: OnRootMismatch`，卷根权限满足要求时，kubelet 跳过递归改权限，
+管理状态 PVC 使用 `fsGroupChangePolicy: OnRootMismatch`，卷根权限满足要求时，kubelet 跳过递归改权限，
 使应用创建的私有文件在重挂载后保持原模式。若由 CSI 驱动直接设置挂载组，请核对该驱动在重挂载时保留私有权限。
-从旧的 root 部署升级时，先停止相关进程，由存储管理员将现有管理状态和 WAL 应用文件的 UID/GID 迁移为
+从旧的 root 部署升级时，先停止相关进程，由存储管理员将现有管理状态应用文件的 UID/GID 迁移为
 `10001:10001`，保留私有目录 `0700` 和私有文件 `0600`。确认卷根为组 `10001`、具备组读写执行及 setgid
 （例如 `2770`），再核对应用目录可读写。fsGroup 不会替应用迁移旧文件的所有者。
 
@@ -135,8 +135,8 @@ TTL 清理后重新 apply 会创建新 Job，重复执行相同 schema 的 boots
 Gateway readiness 使用 `/_hiroute/ready`，liveness 使用 TCP 监听端口，避免外部 Redis 或配置快照失效引起反复重启。
 Gateway `preStop` 先等待 10 秒供 kube-proxy/Ingress 端点摘除，再由 SIGTERM 进入 `GATEWAY_DRAINING`；
 该等待计入 130 秒终止宽限期，为 SIGTERM 后保留原先的 120 秒预算。
-该预算需要覆盖最长已接收请求、两个各 5 秒的本地/上报窗口和监听器关闭，长流部署应据实际请求时限增大宽限期。`PodDisruptionBudget` 要求至少一个可用 Gateway，节点维护前应核对其状态，
-Pod 接管继续遵守 WAL holder 流程。
+该预算需要覆盖最长已接收请求、两个各 5 秒的本地队列/上报窗口和监听器关闭，长流部署应据实际请求时限增大宽限期。`PodDisruptionBudget` 要求至少一个可用 Gateway，节点维护前应核对其状态，
+更新 Gateway 前核对 Direct 队列和丢弃指标；进程替换不能恢复未确认的内存用量。
 
 管理端可接收连接后，先在 Console 中保存 Native 模型来源、设置价格、发布 Plan，再通过 `hiroute-management-db employee-grant` 签发员工模型访问凭据。操作与所需输入见[来源、价格和 Plan](enterprise-deployment-acceptance.md#3-author-a-native-source-price-and-plan--正常业务写入)及[员工授权](enterprise-deployment-acceptance.md#publish-employee-access--发布员工模型授权)。CLI 操作在管理 Pod 的同一 HOME 和 Local Control 环境中执行；示例配置使用 `/run/pg-config/runtime.json`。首次操作可在两个终端分别运行：
 
@@ -167,26 +167,24 @@ k exec deployment/hiroute-management -c management -- sh -ec \
 
 收据列出获授权的模型别名。员工密钥保存在管理卷的私有文件中，通过组织的凭据交付渠道提供给获授权调用者。首次签发结果不确定时，保留同一文件、授权 ID 及原版本参数再核对结果。
 
-然后启动 Gateway。每个 Pod 通过 downward API 取得自己的 Pod UID，通过投射的短期 ServiceAccount Token 连接管理服务。两个副本各自挂载 WAL PVC，配置快照驻内存。完整参数见 [gateway.yaml](../deploy/kubernetes/gateway.yaml)。
+然后启动 Gateway。每个 Pod 通过 downward API 取得自己的 Pod UID，通过投射的短期 ServiceAccount Token 连接管理服务。两个副本使用 Deployment，配置快照和待投递用量驻内存。完整参数见 [gateway.yaml](../deploy/kubernetes/gateway.yaml)。
 
 ```bash
 k apply -f "$MANIFEST_DIR/gateway.yaml"
-for pod in hiroute-gateway-0 hiroute-gateway-1; do
-  k wait --for=create "pod/$pod" --timeout=2m
-  k wait --for=condition=Ready "pod/$pod" --timeout=5m
-done
+k rollout status deployment/hiroute-gateway --timeout=5m
 k get pods -l app.kubernetes.io/name=hiroute-gateway -o wide
 k get pvc
 ```
 
 Gateway 清单使用匹配构建的 `--tier2-managed-content`、`--tier2-content-directory`
-和 `--tier2-timeout-ms`，只在独立 content `emptyDir` 上准备发送端。新工作区的正文采集
-默认为 OFF，首次部署无需变更工作区采集策略。现有 StatefulSet 的容器参数变更需要替换
-Pod。先封闭业务入口及直连调用，停止旧接收器并确认其数据库会话已退出，确认旧 WAL
-写入者终止且原 PVC 已无挂载者，再接纳保留 PVC 上的新 Pod UID 和新 producer 登记。
-保留旧 producer 历史并核验后再恢复流量。
+和 `--tier2-timeout-ms`，在独立 Content `emptyDir` 上准备发送端。新工作区正文采集
+默认为 OFF，首次部署无需变更工作区采集策略。管理端通过已验证的 Pod／进程派生
+用量与可选采集准入，不需要卷登记、额外授权文件或重启接收器。
 
-**开放业务流量前还有一步。** 此时管理端处于 sync-only 阶段。按[首次 WAL 登记指南](enterprise-wal-registration.zh-CN.md)采集两个真实 Pod/PVC 和各自的三流 producer，挂载 `usage_authority_file` 并重启管理端，核对两个 Gateway 的实际发布版本，再分别直连两台 Gateway 发受控验收请求，并核对对应的持久 ACK 和计费收据。将启用上报后的配置与挂载保存在实际部署源中。以后重启时使用这份最终配置。需要无人值守登记时按 [自动登记与热刷新](enterprise-wal-registration.zh-CN.md#4-启用自动登记与热刷新) 配置受信执行器。
+开放业务前，核对两个 Gateway 的实际发布版本和管理端确认记录，再分别直连两台
+发受控验收请求，核对对应的 PostgreSQL 事实、用量及计费收据。Direct 缓冲上限为
+32 MiB／4096 批次，故障积压、强杀或替换可能丢失未确认数据；监控私有投递指标，
+并按[状态契约](gateway-enterprise-state.md)安排排空与对账。
 
 使用受限供应商 Key 时，另需准备独立的额度签发工具并完成[预算开账](management-postgres.md#provision-a-limited-key-ledger)，并为企业预算查询挂载独立的[只读 Redis 账户](management-gateway-sync.md#deployment-inputs)。这些操作与签发员工凭据各自独立。
 
@@ -198,13 +196,13 @@ Pod。先封闭业务入口及直连调用，停止旧接收器并确认其数�
 : "${KUBE_CONTEXT:?请指定已部署集群的 context}" "${NS:?请指定现有 namespace}"
 k() { kubectl --context "$KUBE_CONTEXT" -n "$NS" "$@"; }
 k get deployments,statefulsets,pods,pvc -o wide
-for pod in hiroute-gateway-0 hiroute-gateway-1; do
+for pod in $(k get pods -l app.kubernetes.io/name=hiroute-gateway -o jsonpath='{.items[*].metadata.name}'); do
   k exec "$pod" -c gateway -- curl -fsS http://127.0.0.1:8317/_hiroute/ready
   k exec "$pod" -c gateway -- curl -fsS http://127.0.0.1:8317/_hiroute/redis
 done
 ```
 
-预期管理端 `1/1`、Gateway `2/2`，两个 readiness 响应均为 HTTP 200，发布版本与摘要与管理员实际发布相符，Redis 状态为 `healthy`。新进程取得首份有效快照前返回 503。若长时间没有就绪，先查 `k logs job/hiroute-management-bootstrap`、`k logs deployment/hiroute-management -c management` 和 `k logs hiroute-gateway-0 -c gateway`，对照 PG 证书名、RPC CA、SA/audience、Plan 发布和 PVC 绑定状态。
+预期管理端 `1/1`、Gateway `2/2`，两个 readiness 响应均为 HTTP 200，发布版本与摘要与管理员实际发布相符，Redis 状态为 `healthy`。新进程取得首份有效快照前返回 503。若长时间没有就绪，先查 `k logs job/hiroute-management-bootstrap`、`k logs deployment/hiroute-management -c management` 和 `k logs deployment/hiroute-gateway -c gateway`，对照 PG 证书名、RPC CA、SA/audience、Plan 发布和当前 Pod／进程身份。
 
 需要从本机访问模型接口时，可转发 Gateway Service：
 
@@ -216,14 +214,14 @@ k port-forward service/hiroute-gateway 18317:8317
 
 ## 已有集群的日常启动与重启
 
-在现有 namespace 中先查询工作负载。管理端重启使用当前 Deployment 配置，其 PVC、Secret 和 WAL 授权应持续保留：
+在现有 namespace 中先查询工作负载。管理端重启使用当前 Deployment 配置，其 PVC 和 Secret 应持续保留：
 
 ```bash
 k rollout restart deployment/hiroute-management
 k rollout status deployment/hiroute-management --timeout=3m
 ```
 
-Gateway StatefulSet 使用 `OnDelete`。更换 Pod 会更换 UID，需要按 [WAL holder 接管流程](enterprise-wal-registration.zh-CN.md)围栏旧实例并更新授权；直接缩放副本或重建 namespace 会影响接管和计费。
+Gateway 使用 Deployment 滚动更新。先确认另一副本可用及待投递缓冲已排空，再更新匹配镜像并等待 rollout 完成。终止过程会拒绝新请求、排尽已接收请求并在有限窗口内提交用量；超时尾部会丢弃并计数。新 Pod 通过投射身份取得完整配置后才就绪，无需手动登记。
 
 ### 本机 kind 启动命令
 
@@ -236,7 +234,7 @@ kubeconfig、context、namespace 和 Docker context。若使用其他容器运�
 colima start "$COLIMA_PROFILE" --activate=false --ssh-config=false
 kubectl --context "$KUBE_CONTEXT" -n "$NS" get nodes
 kubectl --context "$KUBE_CONTEXT" -n "$NS" get deploy,sts,pods,pvc -o wide
-for pod in hiroute-gateway-0 hiroute-gateway-1; do
+for pod in $(kubectl --context "$KUBE_CONTEXT" -n "$NS" get pods -l app.kubernetes.io/name=hiroute-gateway -o jsonpath='{.items[*].metadata.name}'); do
   kubectl --context "$KUBE_CONTEXT" -n "$NS" exec "$pod" -c gateway -- \
     curl -fsS http://127.0.0.1:8317/_hiroute/ready
 done
@@ -247,11 +245,11 @@ done
 
 ```bash
 kubectl --kubeconfig "$KUBECONFIG" --context "$KUBE_CONTEXT" -n "$NS" \
-  port-forward pod/hiroute-gateway-0 18317:8317
+  port-forward service/hiroute-gateway 18317:8317
 ```
 
 如果 VM 已启动而 API 仍未就绪，用 `docker --context "$DOCKER_CONTEXT" ps -a` 核对原 kind 节点。
-仅在已确认的原节点容器存在且停止时启动这些容器，再核对两个 Gateway 的快照和 WAL 登记。
+仅在已确认的原节点容器存在且停止时启动这些容器，再核对两个 Gateway 的快照与投递指标。
 节点本地卷的跨节点迁移取决于实际 StorageClass。
 
-若 VM 重启导致 Gateway 进程重建，恢复模型流量前按[重启与接管](enterprise-wal-registration.zh-CN.md#5-接管撤销与异常恢复)核对新 producer 和实际 holder，并保留旧 WAL。
+若 VM 重启导致 Gateway 进程重建，先核对完整配置同步与实际 Pod／进程身份。未确认的内存用量不能恢复；按供应商与 PostgreSQL 证据对账。

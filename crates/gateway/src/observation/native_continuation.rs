@@ -162,7 +162,7 @@ impl GatewayObservation {
         self.channels
             .native_continuation
             .in_bundle(authorized.request_snapshot().map(|snapshot| {
-                std::sync::Arc::new(super::wal::WalBundleVersion::from(&snapshot.version))
+                std::sync::Arc::new(super::RequestBundleVersion::from(&snapshot.version))
             }))
             .publish(
                 move |producer, sequence, _loss| NativeContinuationEvidenceV1 {

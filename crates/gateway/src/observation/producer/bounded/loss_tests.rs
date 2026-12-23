@@ -1,8 +1,8 @@
 //! Scope survives best-effort loss without borrowing a newer request's bundle.
 use super::*;
 
-fn bundle(epoch: &str, revision: u64) -> Arc<super::super::super::super::wal::WalBundleVersion> {
-    Arc::new(super::super::super::super::wal::WalBundleVersion {
+fn bundle(epoch: &str, revision: u64) -> Arc<super::super::super::super::RequestBundleVersion> {
+    Arc::new(super::super::super::super::RequestBundleVersion {
         workspace_id: "workspace".into(),
         control_epoch: epoch.into(),
         bundle_revision: revision,

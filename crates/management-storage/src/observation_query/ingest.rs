@@ -54,7 +54,7 @@ pub(crate) async fn refresh(
         if retired(tx, ws, epoch, request).await? {
             continue;
         }
-        let rows=tx.query("SELECT e.stream_id,e.sequence::text,e.record FROM tier1_event e JOIN tier1_stream s ON s.id=e.stream_id WHERE s.workspace=$1 AND s.control_epoch=$2 AND e.request_id=$3 AND (s.loss_tolerant OR e.sequence<=s.through_sequence) AND octet_length(e.record)>0 ORDER BY s.producer_epoch,s.stream,e.sequence",&[&ws,&epoch,&request]).await?;
+        let rows=tx.query("SELECT e.stream_id,e.sequence::text,e.record FROM tier1_event e JOIN tier1_stream s ON s.id=e.stream_id WHERE s.workspace=$1 AND s.control_epoch=$2 AND e.request_id=$3 AND e.sequence<=s.through_sequence AND octet_length(e.record)>0 ORDER BY s.producer_epoch,s.stream,e.sequence",&[&ws,&epoch,&request]).await?;
         let mut facts = Vec::new();
         let mut records = Vec::new();
         for row in rows {
@@ -404,7 +404,7 @@ fn quality_effects(facts: &[ExecutionFactEnvelopeV1]) -> Result<String, crate::t
         .collect::<Vec<_>>();
     serde_json::to_string(&effects).map_err(|_| crate::tier1::ReportError::DataLoss)
 }
-/// A session tombstone also fences a request first observed in a late WAL page.
+/// A session tombstone also fences a request first observed in a late usage batch.
 pub(crate) async fn retire_deleted_session(
     tx: &Transaction<'_>,
     ws: &str,

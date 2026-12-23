@@ -28,15 +28,15 @@ BUCKETS = ("input", "output", "cache_read", "cache_write")
 CHECKS = {
     "observation": ("running_artifacts", "ready_and_sync"),
     "real_upstream": ("stream_accounting", "forced_continuation", "ingress_withdrawal"),
-    "controlled": ("restart_ack_replay",),
+    "controlled": ("direct_ack_retry",),
 }
 # A relationship to the inventory case, never a verdict on the full case.
 CASE_EVIDENCE = {
     "T07": ("ready_and_sync",),
     "T10": ("ready_and_sync",),
-    "T12": ("stream_accounting", "restart_ack_replay"),
-    "T13": ("restart_ack_replay",),
-    "T14": ("restart_ack_replay",),
+    "T12": ("stream_accounting", "direct_ack_retry"),
+    "T13": ("direct_ack_retry",),
+    "T14": ("direct_ack_retry",),
     "T15": ("stream_accounting",),
     "T19": ("ready_and_sync",),
     "T25": ("forced_continuation",),
@@ -174,11 +174,9 @@ def observed_runtimes(row, pins, window):
     pods = exact_keys(need(row, "gateways"), REPLICAS)
     for pod in pods.values():
         runtime(pod, pins["gateway"], window)
-        field(pod, "claim")
         process(pod)
     require_distinct([field(manager, "pod"), *(pods[key]["pod"] for key in REPLICAS)])
-    for key in ("process", "claim"):
-        require_distinct([pods[label][key] for label in REPLICAS])
+    require_distinct([pods[label]["process"] for label in REPLICAS])
 
 
 def readiness(row, window):
@@ -226,19 +224,20 @@ def coordinates(row):
 def prefix(row, scope, pod, coord, window, *, allow_absence=False):
     at = sample(row, window)
     same_scope(row, scope)
-    check(process(row) == process(pod) and field(row, "claim") == field(pod, "claim"),
-          "checkpoint_owner_mismatch")
+    check(process(row) == process(pod),
+          "receipt_owner_mismatch")
     check((field(row, "producer_epoch"), number(row, "stream", 1)) == coord[2:4],
-          "checkpoint_stream_mismatch")
+          "receipt_stream_mismatch")
     through = number(row, "through_sequence")
-    if allow_absence and need(row, "state") == "verified_absent":
-        text_is(through, 0, "absent_checkpoint_nonzero")
+    field(row, "batch_id")
+    if allow_absence and need(row, "state") == "unacknowledged":
+        text_is(through, 0, "absent_receipt_nonzero")
         return at, through
-    text_is(need(row, "state"), "present", "checkpoint_state_invalid")
-    text_is(need(row, "schema_version"), "hiroute.gateway.tier1-confirmed-prefix/v1",
-            "checkpoint_schema_mismatch")
-    true_field(row, "checksum_valid", "checkpoint_checksum_invalid")
-    check(through > 0, "checkpoint_prefix_zero")
+    text_is(need(row, "state"), "committed", "receipt_state_invalid")
+    text_is(need(row, "schema_version"), "hiroute.direct-usage-receipt/v1",
+            "receipt_schema_mismatch")
+    true_field(row, "response_matched", "receipt_response_mismatch")
+    check(through > 0, "receipt_prefix_zero")
     return at, through
 
 
@@ -304,13 +303,13 @@ def request_accounting(row, pod, observed, real, quote, window, via):
     for key, expected in (("plan", real["plan"]), ("binding", real["binding"]),
                           ("session", field(row, "session")),
                           ("publication_digest", observed["publication_digest"]),
-                          ("producer_epoch", field(need(pod, "registration"), "producer_epoch"))):
+                          ("producer_epoch", field(need(pod, "producer"), "producer_epoch"))):
         text_is(field(pg, key), expected, "request_receipt_identity_mismatch")
     text_is(number(pg, "publication_revision", 1), observed["publication_revision"],
             "request_receipt_publication_mismatch")
     text_is(field(row, "request_id"), coord[0], "request_id_mismatch")
     check(start <= number(pg, "started_ms", 1) <= end, "persisted_request_outside_client_window")
-    ack_at, through = prefix(need(row, "checkpoint"), real, pod, coord, window)
+    ack_at, through = prefix(need(row, "receipt"), real, pod, coord, window)
     check(end <= ack_at <= pg_at, "request_ack_order_mismatch")
     check(coord[-1] <= through <= pg_through, "request_ack_does_not_cover_fact")
     usage = {key + "_tokens": number(pg, key + "_tokens") for key in BUCKETS}
@@ -361,21 +360,20 @@ def direct_requests(real, observed, window):
     field(real, "binding")
     by = exact_keys(need(real, "requests"), STEPS)
     pods = observed["gateways"]
-    registrations = [need(pods[key], "registration") for key in REPLICAS]
-    require_distinct([field(row, "producer_epoch") for row in registrations])
-    for label, registration in zip(REPLICAS, registrations):
+    producers = [need(pods[key], "producer") for key in REPLICAS]
+    require_distinct([field(row, "producer_epoch") for row in producers])
+    for label, producer in zip(REPLICAS, producers):
         pod = pods[label]
-        check(process(registration) == process(pod)
-              and field(registration, "claim") == field(pod, "claim"),
-              "registered_producer_owner_mismatch")
-        same_scope(registration, observed)
-        text_is(number(registration, "stream", 1), 1, "expected_execution_stream")
+        check(process(producer) == process(pod),
+              "producer_owner_mismatch")
+        same_scope(producer, observed)
+        text_is(number(producer, "stream", 1), 1, "expected_execution_stream")
     quote_times, quote = quote_pair(need(real, "price"), real, window)
     proofs = {}
-    for step, label, registration in zip(STEPS, REPLICAS, registrations):
+    for step, label, producer in zip(STEPS, REPLICAS, producers):
         pod = pods[label]
         proofs[step] = request_accounting(by[step], pod, observed, real, quote, window, "direct")
-        check(max(sample(registration, window), *(pod[key]["at_ms"] for key in ("ready", "redis", "sync")))
+        check(max(sample(producer, window), *(pod[key]["at_ms"] for key in ("ready", "redis", "sync")))
               <= proofs[step].started_ms, "request_precedes_replica_validation")
     first, second = (proofs[step] for step in STEPS)
     check(first.terminal_ms <= second.started_ms, "request_order_mismatch")
@@ -455,21 +453,21 @@ def replay(row, observed, pins, window):
     old_at, new_at = (runtime(pod, pins["gateway"], window) for pod in (old, new))
     process(old)
     process(new)
-    check(old["process"] != new["process"] and field(old, "claim") == field(new, "claim"),
-          "restart_process_or_volume_mismatch")
-    wal = need(row, "wal_record")
-    wal_at = sample(wal, window)
-    same_scope(wal, row)
-    check(process(wal) == process(old) and field(wal, "claim") == old["claim"],
-          "original_wal_owner_mismatch")
-    coord = coordinates(wal)
+    check(process(old) == process(new), "retry_process_changed")
+    queued = need(row, "queued_record")
+    queued_at = sample(queued, window)
+    same_scope(queued, row)
+    check(process(queued) == process(old), "original_queue_owner_mismatch")
+    coord = coordinates(queued)
+    batch = field(queued, "batch_id")
     loss = need(row, "fault")
     same_scope(loss, row)
     text_is(need(loss, "kind"), "committed_response_dropped", "ack_loss_unproven")
     check(process(loss) == process(old) and coordinates(loss) == coord, "fault_record_mismatch")
+    check(field(loss, "batch_id") == batch, "retry_batch_mismatch")
     lost_at = sample(loss, window)
     committed = number(loss, "committed_ms", 1)
-    check(max(wal_at, management_at) <= committed <= lost_at, "commit_before_ack_loss_unproven")
+    check(max(queued_at, management_at) <= committed <= lost_at, "commit_before_ack_loss_unproven")
 
     pg_rows = [pg_fact(need(row, key), row, window) for key in ("pg_before", "pg_after")]
     (pg_before, original, _, currency, amount), (pg_after, replayed, pg_through, currency_after, amount_after) = pg_rows
@@ -477,10 +475,12 @@ def replay(row, observed, pins, window):
     check(field(row["pg_before"], "attempt_id") == field(row["pg_after"], "attempt_id")
           and amount > 0 and (currency, amount) == (currency_after, amount_after),
           "replay_billing_mismatch")
-    before_at, before = prefix(need(row, "checkpoint_before"), row, old, coord, window, allow_absence=True)
-    after_at, after = prefix(need(row, "checkpoint_after"), row, new, coord, window)
-    check(old_at <= wal_at <= committed <= pg_before <= lost_at <= before_at < new_at <= after_at <= pg_after,
-          "restart_fault_order_mismatch")
+    before_at, before = prefix(need(row, "receipt_before"), row, old, coord, window, allow_absence=True)
+    after_at, after = prefix(need(row, "receipt_after"), row, new, coord, window)
+    check(old_at <= queued_at <= committed <= pg_before <= lost_at <= before_at < new_at <= after_at <= pg_after,
+          "retry_fault_order_mismatch")
+    check(all(field(row[key], "batch_id") == batch for key in ("receipt_before", "receipt_after")),
+          "retry_batch_mismatch")
     check(before < coord[-1] <= after <= pg_through, "replay_ack_not_advanced")
     upstream = need(row, "upstream")
     check(evidence(upstream) not in {evidence(loss), evidence(row["pg_before"]), evidence(row["pg_after"])},
@@ -546,7 +546,7 @@ def evaluate(bundle, candidate, run_id, now, input_hash):
     real = bundle.get("real_upstream")
     runtime_ok, _ = assess("observation", "running_artifacts",
                            lambda: observed_runtimes(need(bundle, "observation"), pins, window))
-    assess("controlled", "restart_ack_replay",
+    assess("controlled", "direct_ack_retry",
            lambda: replay(need(bundle, "controlled"), need(bundle, "observation"), pins, window))
     if runtime_ok:
         ready_ok, _ = assess("observation", "ready_and_sync", lambda: readiness(observed, window))

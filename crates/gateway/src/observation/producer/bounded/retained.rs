@@ -64,7 +64,7 @@ impl QueuedRecord {
         self.stamp.sequence
     }
 
-    pub(super) fn bundle_version(&self) -> Option<Arc<super::super::super::wal::WalBundleVersion>> {
+    pub(super) fn bundle_version(&self) -> Option<Arc<super::super::super::RequestBundleVersion>> {
         self.stamp.bundle_version.clone()
     }
 

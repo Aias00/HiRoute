@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-mod wal_metrics_http;
+mod usage_metrics_http;
 
 use std::net::SocketAddr;
 use std::num::{NonZeroU8, NonZeroUsize};
@@ -17,14 +17,11 @@ use hiroute_diagnostics::{
     runtime::{DiagnosticRuntime, RuntimeConfig},
 };
 use hiroute_domain::WorkspaceId;
-use hiroute_gateway::replay::ReplayConfig;
-use hiroute_gateway::server::core_runtime::observation::{
-    direct_usage::{DEFAULT_MAX_BATCHES, DEFAULT_MAX_BYTES, DirectUsageBuffer},
-    wal::Tier1Wal,
+use hiroute_gateway::server::core_runtime::observation::direct_usage::{
+    DEFAULT_MAX_BATCHES, DEFAULT_MAX_BYTES, DirectUsageBuffer,
 };
 use hiroute_gateway::server::remote::{
-    ControlPlaneOrigin, RemoteSyncOptions, Tier2SenderOptions, UsageDelivery,
-    channel::ManagementChannel,
+    ControlPlaneOrigin, RemoteSyncOptions, Tier2SenderOptions, channel::ManagementChannel,
 };
 #[cfg(feature = "e2e-test-control")]
 use hiroute_gateway::server::test_control::E2eControlOptions;
@@ -75,32 +72,14 @@ struct Cli {
     /// Delay between completed synchronization attempts in milliseconds (default 5000).
     #[arg(long, requires = "control_plane_ca_file", value_parser = clap::value_parser!(u64).range(1..))]
     sync_interval_ms: Option<u64>,
-    /// Exclusive retained Tier 1 WAL directory; never a configuration cache.
-    #[arg(long, requires = "control_plane")]
-    wal_directory: Option<PathBuf>,
-    /// Optional private Prometheus listener for durable WAL delivery statistics.
-    #[arg(long, requires_all = ["control_plane_ca_file", "wal_directory"])]
-    wal_metrics_listen: Option<SocketAddr>,
     /// Maximum in-memory direct usage buffer size in bytes.
-    #[arg(
-        long,
-        requires = "control_plane_ca_file",
-        conflicts_with = "wal_directory"
-    )]
+    #[arg(long, requires = "control_plane_ca_file")]
     usage_buffer_max_bytes: Option<NonZeroUsize>,
     /// Maximum number of sealed batches retained by direct usage delivery.
-    #[arg(
-        long,
-        requires = "control_plane_ca_file",
-        conflicts_with = "wal_directory"
-    )]
+    #[arg(long, requires = "control_plane_ca_file")]
     usage_buffer_max_batches: Option<NonZeroUsize>,
     /// Optional private Prometheus listener for direct usage delivery metrics.
-    #[arg(
-        long,
-        requires = "control_plane_ca_file",
-        conflicts_with = "wal_directory"
-    )]
+    #[arg(long, requires = "control_plane_ca_file")]
     usage_metrics_listen: Option<SocketAddr>,
     /// Enable optional telemetry with a separate exclusive Content emptyDir.
     #[arg(long, requires_all = ["control_plane_ca_file", "tier2_timeout_ms"])]
@@ -262,22 +241,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     let sync = cli.sync_options()?;
     let redis = cli.shared_redis()?;
-    let wal = match cli.wal_directory.as_deref() {
-        Some(root) => Some(Tier1Wal::open_isolated(
-            root,
-            &ReplayConfig::from_environment()?.root,
-        )?),
-        None => None,
-    };
-    let _wal_metrics = match (cli.wal_metrics_listen, wal.as_ref()) {
-        (Some(listen), Some(wal)) => Some(wal_metrics_http::MetricsListener::start(
-            listen,
-            wal.metrics()?,
-        )?),
-        (Some(_), None) => return Err("WAL metrics require an exclusive WAL".into()),
-        (None, _) => None,
-    };
-    let direct = if sync.is_some() && wal.is_none() {
+    let direct = if sync.is_some() {
         Some(Arc::new(DirectUsageBuffer::new(
             cli.usage_buffer_max_bytes
                 .map_or(DEFAULT_MAX_BYTES, NonZeroUsize::get),
@@ -292,7 +256,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .zip(direct.as_ref())
         .map(|(listen, buffer)| {
             let metrics = buffer.metrics();
-            wal_metrics_http::MetricsListener::start_renderer(listen, move || {
+            usage_metrics_http::MetricsListener::start_renderer(listen, move || {
                 metrics.render_prometheus()
             })
         })
@@ -332,17 +296,11 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                                 ),
                                 port: Arc::new(sync.channel.clone()),
                             });
-                    let delivery = match wal {
-                        Some(wal) => UsageDelivery::Wal(wal),
-                        None => {
-                            UsageDelivery::Direct(direct.expect("authenticated sync without WAL"))
-                        }
-                    };
                     GatewayLauncher::standalone_authenticated_control_plane(
                         cli.listen,
                         launch_identity,
                         sync,
-                        delivery,
+                        direct.expect("authenticated usage buffer"),
                         redis,
                         tier2,
                         #[cfg(feature = "e2e-test-control")]
@@ -353,7 +311,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     cli.listen,
                     launch_identity,
                     None,
-                    wal,
+                    None,
                     redis,
                     #[cfg(feature = "e2e-test-control")]
                     test_control,
@@ -431,59 +389,6 @@ mod tests {
     }
 
     #[test]
-    fn wal_metrics_listener_is_opt_in_and_requires_authenticated_wal_mode() {
-        assert!(
-            Cli::try_parse_from(["hirouted"])
-                .unwrap()
-                .wal_metrics_listen
-                .is_none()
-        );
-        assert!(
-            Cli::try_parse_from(["hirouted", "--wal-metrics-listen", "127.0.0.1:9090"]).is_err()
-        );
-        assert!(
-            Cli::try_parse_from([
-                "hirouted",
-                "--control-plane",
-                "https://control.example",
-                "--wal-directory",
-                "/gateway/wal",
-                "--wal-metrics-listen",
-                "127.0.0.1:9090",
-            ])
-            .is_err()
-        );
-        let remote = [
-            "hirouted",
-            "--control-plane",
-            "https://control.example",
-            "--control-plane-ca-file",
-            "ca.pem",
-            "--control-plane-token-file",
-            "token",
-            "--pod-name",
-            "gateway-0",
-            "--pod-uid",
-            "pod",
-            "--pod-namespace",
-            "ns",
-            "--service-account",
-            "gateway",
-            "--wal-directory",
-            "/gateway/wal",
-            "--wal-metrics-listen",
-            "127.0.0.1:9090",
-        ];
-        assert_eq!(
-            Cli::try_parse_from(remote).unwrap().wal_metrics_listen,
-            Some("127.0.0.1:9090".parse().unwrap())
-        );
-        assert!(
-            Cli::try_parse_from(remote.into_iter().chain(["--fixture", "fixture.json"])).is_err()
-        );
-    }
-
-    #[test]
     fn redis_configuration_is_complete_secure_and_opt_in() {
         assert!(
             Cli::try_parse_from(["hirouted", "--redis-content-key-file", "history-key"]).is_err()
@@ -542,7 +447,6 @@ mod tests {
             assert!(Cli::try_parse_from(args(index)).is_err(), "missing {flag}");
         }
         let cli = Cli::try_parse_from(args(inputs.len())).unwrap();
-        assert!(cli.wal_directory.is_none());
         for (flag, value) in [
             ("--usage-metrics-listen", "127.0.0.1:0"),
             ("--usage-buffer-max-bytes", "8192"),
@@ -550,15 +454,6 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(["hirouted", flag, value]).is_err());
             assert!(Cli::try_parse_from(args(inputs.len()).chain([flag, value])).is_ok());
-            assert!(
-                Cli::try_parse_from(args(inputs.len()).chain([
-                    "--wal-directory",
-                    "/gateway/wal",
-                    flag,
-                    value
-                ]))
-                .is_err()
-            );
         }
         for flag in ["--usage-buffer-max-bytes", "--usage-buffer-max-batches"] {
             assert!(Cli::try_parse_from(args(inputs.len()).chain([flag, "0"])).is_err());

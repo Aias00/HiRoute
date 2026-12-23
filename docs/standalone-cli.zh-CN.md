@@ -37,8 +37,8 @@ Local Control 和已配置的控制台监听。进程在前台运行，Unix 下�
 
 如需开启内部 SyncConfig 监听，先执行 `bootstrap-gateway-sync`，再添加
 `--management-sync-config /absolute/path/sync.json`。TLS、TokenReview、外部保护根及有效期策略
-均需显式配置，详见[管理端 Gateway 同步](management-gateway-sync.md)。Sync-only 启动在挂接
-真实持久上报接收器之前拒绝用量 ACK。
+均需显式配置，详见[管理端 Gateway 同步](management-gateway-sync.md)。该监听同时接收 Direct 用量批次，
+只在 PostgreSQL 提交对应事务后返回 ACK。
 PG 会话、费用和质量查询需先由迁移身份安装 T95 查询 schema，并在 SyncConfig 参数之外添加
 `--management-observation-key-file /absolute/path/observation-cursor.key`。该挂载是独立、非零的
 32 字节二进制部署密钥；查询副本和重启须使用同键。accounting epoch 只取受保护的 PG
@@ -840,10 +840,13 @@ hiroute sessions list --include-unlinked --limit 50 --output json
 hiroute sessions show SESSION_ID --output json
 hiroute sessions receipt RECEIPT_ID --output json
 hiroute sessions status --output json
-hiroute sessions status --tier1-loss --output json
 hiroute sessions status --tier2-coverage --output json
 hiroute value show --routing PLAN_ID --session SESSION_ID --output json
 ```
+
+企业 Gateway 使用有界、易失的 Direct 用量缓冲。通过上述命令读取已提交事实与收据，
+并查看私有投递指标中的积压、重试、拒绝和丢弃。崩溃尾部没有精确计数，缺失用量需用
+独立供应商证据对账。
 
 企业管理端的 `sessions status --tier2-coverage` 查询当前服务工作区及记账代次的
 Tier 2 `accounted_prefix` 覆盖元数据，直接返回
@@ -858,7 +861,7 @@ Tier 2 `accounted_prefix` 覆盖元数据，直接返回
 `--request-stdin` 接受相同的严格请求。不接受额外的 `--limit` 人工参数，也不接受
 工作区、代次、时间或 cursor 覆盖。`truncated` 与 `gaps_truncated` 表示结果受限，
 此报告没有续页游标。每条命令只选择一种状态视图或一种 JSON 输入来源。
-默认 `sessions status` 汇总及 Tier 1 原有续页方式保持不变。
+默认 `sessions status` 汇总仍可独立查询。
 
 位置参数 `sessions receipt RECEIPT_ID` 保留 v1 RoutingReceipt 查询。
 查询 v2 Facts 时，使用 v2 session timeline 返回的准确逻辑 `request_id`；

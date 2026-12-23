@@ -1,5 +1,5 @@
 use super::*;
-use crate::server::core_runtime::observation::wal::WalBundleVersion;
+use crate::server::core_runtime::observation::RequestBundleVersion;
 
 struct HeldSink {
     entered: SyncSender<()>,
@@ -17,8 +17,8 @@ impl ObservationRecordSink for HeldSink {
     }
 }
 
-fn source(revision: u64) -> Arc<WalBundleVersion> {
-    Arc::new(WalBundleVersion {
+fn source(revision: u64) -> Arc<RequestBundleVersion> {
+    Arc::new(RequestBundleVersion {
         workspace_id: "workspace".into(),
         control_epoch: "bound-epoch".into(),
         bundle_revision: revision,

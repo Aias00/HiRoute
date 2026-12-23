@@ -502,15 +502,6 @@ pub trait ObservationQueryPort: Send + Sync {
         query: &ValueQueryV1,
     ) -> Result<ValueViewV1, ObservationQueryError>;
 
-    /// Management-only evidence for the authenticated workspace and active accounting epoch.
-    fn tier1_loss_alerts(
-        &self,
-        _workspace: &WorkspaceId,
-        _query: &super::Tier1LossQueryV1,
-    ) -> Result<super::Tier1LossPageV1, ObservationQueryError> {
-        Err(ObservationQueryError::Unavailable)
-    }
-
     /// Management-only coverage; unsupported stores must not fabricate completeness.
     fn tier2_coverage(
         &self,

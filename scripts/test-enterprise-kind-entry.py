@@ -16,6 +16,8 @@ from unittest.mock import patch
 
 import enterprise_kind_entry as entry
 
+PODS = {'a': 'hiroute-gateway-7bc4598c7-mx62q', 'b': 'hiroute-gateway-7bc4598c7-pt9jv'}
+
 
 @contextmanager
 def running(server):
@@ -30,7 +32,7 @@ def running(server):
 
 
 def endpoint(label='a', uid='uid-a', **conditions):
-    return {'targetRef': {'kind': 'Pod', 'namespace': 'ns', 'name': entry.PODS[label], 'uid': uid},
+    return {'targetRef': {'kind': 'Pod', 'namespace': 'ns', 'name': PODS[label], 'uid': uid},
             'conditions': {'ready': True, 'serving': True, **conditions}}
 
 
@@ -45,12 +47,12 @@ class DiscoveryTests(unittest.TestCase):
         return entry.ready_endpoints(listing(*values), 'service', 'ns')
 
     def test_ready_requires_nonterminating_serving_endpoint(self):
-        self.assertEqual(self.endpoints(endpoint(), endpoint('b', 'uid-b')), {'a': 'uid-a', 'b': 'uid-b'})
+        self.assertEqual(self.endpoints(endpoint(), endpoint('b', 'uid-b')), {PODS['a']: 'uid-a', PODS['b']: 'uid-b'})
         for conditions in ({'ready': None}, {'ready': False}, {'serving': False}, {'terminating': True}):
             with self.subTest(conditions=conditions):
                 self.assertEqual(self.endpoints(endpoint(**conditions)), {})
         self.assertEqual(entry.ready_endpoints(listing(endpoint()), 'recreated-service', 'ns'), {})
-        self.assertEqual(self.endpoints(endpoint(), endpoint()), {'a': 'uid-a'})
+        self.assertEqual(self.endpoints(endpoint(), endpoint()), {PODS['a']: 'uid-a'})
 
     def test_ambiguous_pod_identity_is_rejected(self):
         with self.assertRaises(entry.EntryError):
@@ -78,6 +80,26 @@ class DiscoveryTests(unittest.TestCase):
             self.assertEqual(discovery.refresh(), {'b': other})
         self.assertEqual(discovery.refresh(), {'b': other})
         self.assertNotIn('a', discovery.tunnels)
+
+    def test_deployment_rollout_preserves_surviving_labels_and_discovers_new_names(self):
+        kube = object.__new__(entry.Kubernetes)
+        kube.prefix = ['kubectl']
+        kube.service = 'gateway'
+        kube.service_uid = 'service'
+        kube.namespace = 'ns'
+        kube.pods = {}
+        a, b = endpoint(), endpoint('b', 'uid-b')
+        replacement = endpoint(uid='uid-c')
+        replacement['targetRef']['name'] = 'hiroute-gateway-59d45f9c9-vn7jx'
+        def refresh(*values):
+            with patch.object(kube, 'read', return_value=json.dumps(listing(*values)).encode()):
+                return kube.endpoints()
+        self.assertEqual(refresh(a, b), {'a': 'uid-a', 'b': 'uid-b'})
+        self.assertEqual(refresh(replacement, b, a), {'a': 'uid-a', 'b': 'uid-b'})
+        self.assertEqual(refresh(replacement, b), {'b': 'uid-b', 'a': 'uid-c'})
+        self.assertEqual(kube.pods, {'b': PODS['b'], 'a': replacement['targetRef']['name']})
+        self.assertEqual(kube.forward('a', '127.0.0.1', 18317)[-2],
+                         'pod/' + replacement['targetRef']['name'])
 
     def test_stale_snapshot_closes_admission(self):
         routes = entry.Routes()
@@ -133,7 +155,7 @@ class DiscoveryTests(unittest.TestCase):
                 patch.object(entry.os, 'execvp') as execute, patch('sys.argv', ['entry', *cli, 'legacy']):
             self.assertEqual(entry.main(), 0)
             self.assertEqual(execute.call_args.args[1][-5:],
-                             ['port-forward', '--address', '127.0.0.1,::1', 'pod/hiroute-gateway-0', '18317:8317'])
+                             ['port-forward', '--address', '127.0.0.1,::1', 'pod/' + PODS['a'], '18317:8317'])
 
 
 class Origin(BaseHTTPRequestHandler):
@@ -190,7 +212,7 @@ class EntryTests(unittest.TestCase):
         self.addCleanup(stack.close)
         self.origins = {}
         self.tunnels = {}
-        for label in entry.PODS:
+        for label in entry.LABELS:
             origin = ThreadingHTTPServer(('127.0.0.1', 0), Origin)
             origin.label = label
             origin.calls = []
@@ -201,7 +223,7 @@ class EntryTests(unittest.TestCase):
             self.tunnels[label] = SimpleNamespace(uid=label, port=port, alive=lambda: True)
         self.routes = entry.Routes()
         self.drain = entry.Drain()
-        self.publish(*entry.PODS)
+        self.publish(*entry.LABELS)
         self.listeners = {}
         self.servers = {}
         for label in (None, 'a', 'b'):
@@ -222,7 +244,7 @@ class EntryTests(unittest.TestCase):
                 return (response.status, response.getheader(entry.BACKEND_HEADER), response.read())
 
     def test_forced_a_b_and_round_robin(self):
-        for label in entry.PODS:
+        for label in entry.LABELS:
             self.assertEqual(self.get(label), (200, label, label.encode()))
         self.assertEqual([self.get()[1] for _ in range(4)], ['a', 'b', 'a', 'b'])
 

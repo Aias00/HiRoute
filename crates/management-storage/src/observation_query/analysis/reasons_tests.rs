@@ -11,27 +11,12 @@ use hiroute_observation::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-#[derive(serde::Deserialize)]
-struct Captured {
-    version: CapturedVersion,
-    schema: String,
-    body: Vec<u8>,
-}
 
-#[derive(serde::Deserialize)]
-struct CapturedVersion {
-    bundle_revision: u64,
-    bundle_sha256: Vec<u8>,
-}
+#[path = "../../../tests/support/usage_records.rs"]
+mod usage_records;
 
-fn captured() -> Vec<Captured> {
-    serde_json::from_slice(
-        &std::fs::read(
-            std::env::var("HIROUTE_WAL_CAPTURE").expect("actual captured ordinary Gateway WAL"),
-        )
-        .unwrap(),
-    )
-    .unwrap()
+fn captured() -> Vec<UsageRecord> {
+    usage_records::captured()
 }
 
 fn config(role: &str) -> PgConfig {
@@ -71,13 +56,17 @@ async fn commit(
     epoch: &str,
     records: Vec<UsageRecord>,
 ) -> hiroute_control_protocol::v1::ReportUsageBatchResponse {
-    pool.commit_tier1_batch(
+    pool.commit_direct_tier1_batch(
         WorkspaceId::DEFAULT,
         epoch,
         &ReportUsageBatchRequest {
             instance: None,
             control_epoch: epoch.into(),
-            batch_id: "value-quality".into(),
+            batch_id: crate::tier1::content_addressed_batch_id(
+                WorkspaceId::DEFAULT,
+                epoch,
+                &records,
+            ),
             records,
         },
     )
@@ -110,14 +99,14 @@ fn accept(local: &LocalObservationStore, record: &UsageRecord) {
 }
 
 fn quality_record(
-    template: &Captured,
+    template: &UsageRecord,
     epoch: &str,
     sequence: u64,
     request: &str,
     fact: ExecutionFactV1,
     at: u64,
 ) -> UsageRecord {
-    let mut body: Value = serde_json::from_slice(&template.body).unwrap();
+    let mut body: Value = serde_json::from_slice(&template.envelope).unwrap();
     body["sequence"] = json!(sequence);
     body["event_id"] = json!(format!("quality-event-{sequence}"));
     body["producer"]["producer_epoch"] = json!(format!("producer-{epoch}"));
@@ -139,10 +128,15 @@ fn quality_record(
         bundle_version: Some(BundleVersion {
             workspace_id: WorkspaceId::DEFAULT.into(),
             control_epoch: epoch.into(),
-            bundle_revision: template.version.bundle_revision,
-            bundle_sha256: template.version.bundle_sha256.clone(),
+            bundle_revision: template.bundle_version.as_ref().unwrap().bundle_revision,
+            bundle_sha256: template
+                .bundle_version
+                .as_ref()
+                .unwrap()
+                .bundle_sha256
+                .clone(),
         }),
-        envelope_schema: template.schema.clone(),
+        envelope_schema: template.envelope_schema.clone(),
         envelope_sha256: Sha256::digest(&envelope).to_vec(),
         envelope,
     }
@@ -284,7 +278,7 @@ fn same_reasons(actual: &[AnalysisTransitionV1], expected: &[AnalysisTransitionV
     }
 }
 #[test]
-#[ignore = "requires owned PostgreSQL and original ordinary Gateway WAL capture"]
+#[ignore = "requires owned PostgreSQL and original direct Gateway usage capture"]
 fn real_pg_reasons_match_local_membership_assessment_replay_and_narrow_hydration() {
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
         let pool = setup().await;
@@ -292,8 +286,8 @@ fn real_pg_reasons_match_local_membership_assessment_replay_and_narrow_hydration
         let dir = tempfile::tempdir().unwrap();
         let local = LocalObservationStore::open(dir.path().join("oracle"), DigestAuthority::new([89;32])).unwrap();
         let capture = captured();
-        let template = capture.iter().find(|record| matches!(project_execution_payload(&record.body).unwrap().fact, ExecutionFactV1::RouteDecision(_))).unwrap();
-        let route = project_execution_payload(&template.body).unwrap().fact;
+        let template = capture.iter().find(|record| matches!(project_execution_payload(&record.envelope).unwrap().fact, ExecutionFactV1::RouteDecision(_))).unwrap();
+        let route = project_execution_payload(&template.envelope).unwrap().fact;
         let mut records = (0..3).map(|index| quality_record(template, &epoch, index + 1, &format!("quality-request-{index}"), route.clone(), 900 + index * 10)).collect::<Vec<_>>();
         let mut finished = stage(0, ExecutionGroupV1::Regular);
         if let ExecutionFactV1::AgentTurnFinished {history_membership, last_request_id, ..} = &mut finished {
@@ -380,7 +374,7 @@ fn failed_route(mut fact: ExecutionFactV1) -> ExecutionFactV1 {
     fact
 }
 #[test]
-#[ignore = "requires owned PostgreSQL and original ordinary Gateway WAL capture"]
+#[ignore = "requires owned PostgreSQL and original direct Gateway usage capture"]
 fn real_pg_reasons_legacy_order_failure_cardinality_and_retirement() {
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
         let pool = setup().await;
@@ -388,8 +382,8 @@ fn real_pg_reasons_legacy_order_failure_cardinality_and_retirement() {
         let dir = tempfile::tempdir().unwrap();
         let local = LocalObservationStore::open(dir.path().join("oracle"), DigestAuthority::new([90;32])).unwrap();
         let capture = captured();
-        let template = capture.iter().find(|record| matches!(project_execution_payload(&record.body).unwrap().fact, ExecutionFactV1::RouteDecision(_))).unwrap();
-        let route = failed_route(project_execution_payload(&template.body).unwrap().fact);
+        let template = capture.iter().find(|record| matches!(project_execution_payload(&record.envelope).unwrap().fact, ExecutionFactV1::RouteDecision(_))).unwrap();
+        let route = failed_route(project_execution_payload(&template.envelope).unwrap().fact);
         let records = vec![
             quality_record(template, &epoch, 1, "quality-request-0", route.clone(), 900),
             quality_record(template, &epoch, 2, "quality-request-1", route.clone(), 910),
@@ -487,14 +481,14 @@ fn real_pg_reasons_legacy_order_failure_cardinality_and_retirement() {
 }
 
 #[test]
-#[ignore = "requires owned PostgreSQL and original ordinary Gateway WAL capture"]
+#[ignore = "requires owned PostgreSQL and original direct Gateway usage capture"]
 fn real_pg_same_revision_clipping_uses_stream_sequence_not_request_row_order() {
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
         let pool = setup().await;
         let epoch = epoch("reasons-clipped-order");
         let capture = captured();
-        let template = capture.iter().find(|record| matches!(project_execution_payload(&record.body).unwrap().fact, ExecutionFactV1::RouteDecision(_))).unwrap();
-        let route = project_execution_payload(&template.body).unwrap().fact;
+        let template = capture.iter().find(|record| matches!(project_execution_payload(&record.envelope).unwrap().fact, ExecutionFactV1::RouteDecision(_))).unwrap();
+        let route = project_execution_payload(&template.envelope).unwrap().fact;
         let mut records = vec![quality_record(template, &epoch, 1, "quality-request-0", route, 900)];
         for (sequence, carrier, label) in [(2, "z-earlier-carrier", "earlier"), (3, "a-later-carrier", "later")] {
             let mut history = membership(&["quality-request-0"], 1);

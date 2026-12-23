@@ -140,32 +140,22 @@ impl GatewayWireCapture for UpstreamWireRpc {
         let source = value
             .source
             .ok_or_else(|| Status::invalid_argument("missing upstream capture source"))?;
-        let direct = self.receiver.usage.is_direct_active();
         let guard = tokio::time::timeout_at(deadline, self.receiver.usage.wire_capture_authority())
             .await
             .map_err(|_| Status::deadline_exceeded("upstream capture deadline elapsed"))?;
-        let authority_slot: &Option<crate::usage::UsageAuthority> = &guard;
-        let authority = authority_slot.as_ref();
-        if direct {
-            self.receiver
-                .usage
-                .direct_wire_admitted(&caller, &instance, &source)?;
-        } else if authority.is_none() {
+        if *guard {
             return Err(Status::failed_precondition(
                 "upstream capture generation quarantined",
             ));
         }
+        self.receiver
+            .usage
+            .direct_wire_admitted(&caller, &instance, &source)?;
         let authorize_origin = |record: &hiroute_control_protocol::v1::UsageRecord| {
-            if let Some(authority) = authority {
-                authority
-                    .authorize_wire_origin(&caller, &instance, record)
-                    .is_ok()
-            } else {
-                record.bundle_version.as_ref().is_some_and(|version| {
-                    version.workspace_id == source.workspace_id
-                        && version.control_epoch == source.control_epoch
-                })
-            }
+            record.bundle_version.as_ref().is_some_and(|version| {
+                version.workspace_id == source.workspace_id
+                    && version.control_epoch == source.control_epoch
+            })
         };
         let duplicate = tokio::time::timeout_at(
             deadline,

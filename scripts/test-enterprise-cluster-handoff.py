@@ -34,10 +34,10 @@ def demo(now):
         for role, index in (("management", 10), ("gateway", 20))
     }
 
-    def runtime(offset, ref, role, pod, process, claim=None):
+    def runtime(offset, ref, role, pod, process):
         pin = build[role]
         return sample(offset, ref, pod=token(pod), process=token(process),
-                      claim=token(claim) if claim else None, image_digest=pin["image_digest"],
+                      image_digest=pin["image_digest"],
                       executable_sha256=pin["executable_sha256"])
 
     scope = dict(workspace=token(61), control_epoch=token(62))
@@ -45,7 +45,7 @@ def demo(now):
                        bundle_revision=793, bundle_digest=token(65), management=runtime(10, 30, "management", 66, 67))
     pods = {}
     for label, idx in (("A", 100), ("B", 120)):
-        pod = runtime(10, idx, "gateway", idx + 1, idx + 2, idx + 3)
+        pod = runtime(10, idx, "gateway", idx + 1, idx + 2)
         target = dict(pod=pod["pod"], process=pod["process"])
         pod.update(
             ready=sample(20, idx + 4, **target, schema_version="hiroute.gateway.ready/v2", http_status=200,
@@ -55,7 +55,7 @@ def demo(now):
                          http_status=200, status="healthy"),
             sync=sample(22, idx + 6, **scope, **target, confirmed_revision=793, confirmed_digest=token(65),
                         no_rejection=True),
-            registration=sample(23, idx + 7, **scope, **target, claim=pod["claim"],
+            producer=sample(23, idx + 7, **scope, **target,
                                 producer_epoch=token(idx + 8), stream=1),
         )
         pods[label] = pod
@@ -72,10 +72,10 @@ def demo(now):
         return dict(request_id=token(index + 1), event_id=token(index + 2),
                     producer_epoch=producer, stream=1, sequence=5)
 
-    def checkpoint(offset, ref, pod, coord, accounting, through=5):
-        return sample(offset, ref, **accounting, pod=pod["pod"], process=pod["process"], claim=pod["claim"],
+    def receipt(offset, ref, pod, coord, accounting, through=5):
+        return sample(offset, ref, **accounting, pod=pod["pod"], process=pod["process"],
                       producer_epoch=coord["producer_epoch"], stream=coord["stream"], through_sequence=through,
-                      state="present", schema_version="hiroute.gateway.tier1-confirmed-prefix/v1", checksum_valid=True)
+                      state="committed", schema_version="hiroute.direct-usage-receipt/v1", batch_id=token(ref + 1000), response_matched=True)
 
     def pg(offset, index, coord, accounting, **fields):
         return sample(offset, index, **accounting, **coord, attempt_id=token(index + 3),
@@ -85,7 +85,7 @@ def demo(now):
 
     def streamed(start, index, label, session, via="direct"):
         pod = pods[label]
-        coord = identity(index, pod["registration"]["producer_epoch"])
+        coord = identity(index, pod["producer"]["producer_epoch"])
         persisted = pg(start + 40, index, coord, scope, started_ms=base + start + 1,
                        provider_request=token(index + 4), plan=real["plan"], binding=real["binding"],
                        session=session, publication_revision=11, publication_digest=token(64), input_tokens=10,
@@ -96,7 +96,7 @@ def demo(now):
                       started_ms=base + start, via=via, http_status=200, protocol="responses_sse",
                       terminal_event="response.completed", response_status="completed", terminal_count=1,
                       client_posts=1, input_tokens=10, output_tokens=3, request_id=coord["request_id"],
-                      session=session, pg=persisted, checkpoint=checkpoint(start + 30, index + 6, pod, coord, scope))
+                      session=session, pg=persisted, receipt=receipt(start + 30, index + 6, pod, coord, scope))
 
     def audit(offset, ref, source, start, end, posts, **fields):
         return sample(offset, ref, source=source, complete=True, from_ms=base + start, to_ms=base + end,
@@ -125,22 +125,21 @@ def demo(now):
                                               request_id=entry["request_id"])], route=route, frontend_posts=1))
 
     lab_scope = dict(workspace=token(171), control_epoch=token(172))
-    old = runtime(12, 173, "gateway", 174, 175, 176)
-    new = runtime(360, 177, "gateway", 178, 179, 176)
+    old = runtime(12, 173, "gateway", 174, 175)
+    new = runtime(360, 177, "gateway", 174, 175)
     original = identity(230, token(180))
     original_pg = pg(320, 231, original, lab_scope)
     replay_pg = {**original_pg, **sample(380, 232)}
-    old_checkpoint = checkpoint(340, 181, old, original, lab_scope, through=0)
-    old_checkpoint.update(state="verified_absent", schema_version=None, checksum_valid=None)
+    old_receipt = receipt(340, 181, old, original, lab_scope, through=0)
+    old_receipt.update(batch_id=token(190), state="unacknowledged", schema_version=None, response_matched=None)
     controlled = dict(
         lab_scope, kind="isolated_ack_loss", deployment=token(182), before=old, after=new,
         management=runtime(11, 183, "management", 184, 185),
-        wal_record=sample(300, 186, **lab_scope, **original, pod=old["pod"], process=old["process"],
-                          claim=old["claim"]),
+        queued_record=sample(300, 186, **lab_scope, **original, batch_id=token(190), pod=old["pod"], process=old["process"]),
         fault=sample(330, 187, **lab_scope, **original, pod=old["pod"], process=old["process"],
-                     kind="committed_response_dropped", committed_ms=base + 310),
-        pg_before=original_pg, pg_after=replay_pg, checkpoint_before=old_checkpoint,
-        checkpoint_after=checkpoint(370, 188, new, original, lab_scope),
+                     kind="committed_response_dropped", batch_id=token(190), committed_ms=base + 310),
+        pg_before=original_pg, pg_after=replay_pg, receipt_before=old_receipt,
+        receipt_after=dict(receipt(370, 188, new, original, lab_scope), batch_id=token(190)),
         upstream=audit(400, 189, "controlled_upstream_receiver", 330, 390, []),
     )
     return dict(schema=handoff.SCHEMA + "-input/v1", purpose="fixture", source_sha=CANDIDATE, run_id=RUN_ID,
@@ -176,7 +175,7 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(report["verdict"], "pending")
         self.assertEqual(report["checks"]["observation"]["ready_and_sync"]["status"], "matched")
         self.assertEqual(report["checks"]["real_upstream"]["stream_accounting"]["reason"], "missing_real_upstream")
-        self.assertEqual(report["checks"]["controlled"]["restart_ack_replay"]["reason"], "missing_controlled")
+        self.assertEqual(report["checks"]["controlled"]["direct_ack_retry"]["reason"], "missing_controlled")
 
     def test_demo_run_cannot_be_relabelled_as_deployment(self):
         self.bundle["purpose"] = "deployment"
@@ -208,14 +207,13 @@ class HandoffTests(unittest.TestCase):
         lab = ("controlled",)
         cases = [
             (obs + ("B", "pod"), token(101), "running_artifacts", "replica_identity_repeated"),
-            (obs + ("B", "claim"), token(103), "running_artifacts", "replica_identity_repeated"),
             (obs + ("B", "image_digest"), token(10), "running_artifacts", "running_artifact_mismatch"),
             (obs + ("B", "executable_sha256"), token(11), "running_artifacts", "running_artifact_mismatch"),
             (obs + ("A", "ready", "executable_sha256"), token(11), "ready_and_sync", "ready_executable_mismatch"),
             (obs + ("A", "sync", "process"), token(122), "ready_and_sync", "probe_process_mismatch"),
             (obs + ("A", "redis", "status"), "degraded", "ready_and_sync", "redis_not_healthy"),
             (obs + ("B", "sync", "confirmed_revision"), 11, "ready_and_sync", "sync_bundle_mismatch"),
-            (obs + ("B", "registration", "producer_epoch"), token(108), "stream_accounting", "replica_identity_repeated"),
+            (obs + ("B", "producer", "producer_epoch"), token(108), "stream_accounting", "replica_identity_repeated"),
             (other + ("deployment",), token(182), "stream_accounting", "deployment_mismatch"),
             (other + ("requests", "first"), None, "stream_accounting", "missing_first"),
             (first + ("started_ms",), NOW - 20_000, "stream_accounting", "request_outside_run_window"),
@@ -227,10 +225,10 @@ class HandoffTests(unittest.TestCase):
             (first + ("pg", "amount_micros"), 0, "stream_accounting", "pg_cost_mismatch"),
             (first + ("pg", "amount_micros"), True, "stream_accounting", "invalid_integer"),
             (first + ("pg", "price_generation"), token(199), "stream_accounting", "pinned_quote_mismatch"),
-            (first + ("checkpoint", "producer_epoch"), token(128), "stream_accounting", "checkpoint_stream_mismatch"),
-            (first + ("checkpoint", "through_sequence"), 4, "stream_accounting", "request_ack_does_not_cover_fact"),
-            (first + ("checkpoint", "at_ms"), NOW - 20_000, "stream_accounting", "sample_outside_run_window"),
-            (first + ("checkpoint", "state"), "verified_absent", "stream_accounting", "checkpoint_state_invalid"),
+            (first + ("receipt", "producer_epoch"), token(128), "stream_accounting", "receipt_stream_mismatch"),
+            (first + ("receipt", "through_sequence"), 4, "stream_accounting", "request_ack_does_not_cover_fact"),
+            (first + ("receipt", "at_ms"), NOW - 20_000, "stream_accounting", "sample_outside_run_window"),
+            (first + ("receipt", "state"), "unacknowledged", "stream_accounting", "receipt_state_invalid"),
             (other + ("upstream", "source"), "gateway_attempts", "stream_accounting", "independent_counter_source_required"),
             (other + ("continuation", "matched_prefix"), token(1), "forced_continuation", "continuation_prefix_mismatch"),
             (other + ("continuation", "proof"), "same_session", "forced_continuation", "continuation_unproven"),
@@ -242,14 +240,18 @@ class HandoffTests(unittest.TestCase):
             (other + ("ingress", "access", "frontend_posts"), 2, "ingress_withdrawal", "ingress_duplicate_or_missing_post"),
             (other + ("ingress", "access", "posts", 0, "pod"), token(101),
              "ingress_withdrawal", "post_did_not_reach_surviving_replica"),
-            (lab + ("fault",), None, "restart_ack_replay", "missing_fault"),
-            (lab + ("control_epoch",), token(62), "restart_ack_replay", "fault_deployment_not_isolated"),
-            (lab + ("fault", "kind"), "restart_only", "restart_ack_replay", "ack_loss_unproven"),
-            (lab + ("after", "process"), token(175), "restart_ack_replay", "restart_process_or_volume_mismatch"),
-            (lab + ("pg_after", "amount_micros"), 54, "restart_ack_replay", "replay_billing_mismatch"),
-            (lab + ("pg_after", "event_id"), token(1), "restart_ack_replay", "replay_pg_identity_mismatch"),
-            (lab + ("checkpoint_after", "through_sequence"), 4, "restart_ack_replay", "replay_ack_not_advanced"),
-            (lab + ("upstream", "posts"), [{}], "restart_ack_replay", "replay_generated_provider_post"),
+            (lab + ("fault",), None, "direct_ack_retry", "missing_fault"),
+            (lab + ("control_epoch",), token(62), "direct_ack_retry", "fault_deployment_not_isolated"),
+            (lab + ("fault", "kind"), "restart_only", "direct_ack_retry", "ack_loss_unproven"),
+            (lab + ("receipt_after", "batch_id"), token(191), "direct_ack_retry", "retry_batch_mismatch"),
+            (lab + ("fault", "batch_id"), token(191), "direct_ack_retry", "retry_batch_mismatch"),
+            (first + ("receipt", "response_matched"), False, "stream_accounting", "receipt_response_mismatch"),
+            (first + ("receipt", "schema_version"), "hiroute.gateway.tier1-confirmed-prefix/v1", "stream_accounting", "receipt_schema_mismatch"),
+            (lab + ("after", "process"), token(179), "direct_ack_retry", "retry_process_changed"),
+            (lab + ("pg_after", "amount_micros"), 54, "direct_ack_retry", "replay_billing_mismatch"),
+            (lab + ("pg_after", "event_id"), token(1), "direct_ack_retry", "replay_pg_identity_mismatch"),
+            (lab + ("receipt_after", "through_sequence"), 4, "direct_ack_retry", "replay_ack_not_advanced"),
+            (lab + ("upstream", "posts"), [{}], "direct_ack_retry", "replay_generated_provider_post"),
         ]
         for path, value, name, reason in cases:
             with self.subTest(reason=reason, path=path):

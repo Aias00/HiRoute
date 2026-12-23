@@ -1,4 +1,4 @@
-//! Replay synthetic request variants derived from the existing WAL fixture.
+//! Replay synthetic request variants derived from the direct usage fixture.
 use super::{batch, fixture, observation_replay, query, reader, records};
 use hiroute_domain::{ContentCompleteness, LogicalRequestId, ObservationQueryPort, WorkspaceId};
 use hiroute_integrations::gateway::project_execution_payload;
@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires isolated PG16.16 and the retained Gateway WAL input"]
+#[ignore = "requires isolated PG16.16 and the direct Gateway usage input"]
 async fn terminal_capture_policy_is_projected_and_survives_identical_replay() {
     // Frozen digest of the evidence-bearing Gateway RequestFinished format.
     const CAPTURE_DIGEST: &str =
@@ -76,17 +76,17 @@ async fn terminal_capture_policy_is_projected_and_survives_identical_replay() {
         + 1;
     let batch = batch(&epoch, reports);
     let first = pg
-        .commit_tier1_batch(WorkspaceId::DEFAULT, &epoch, &batch)
+        .commit_direct_tier1_batch(WorkspaceId::DEFAULT, &epoch, &batch)
         .await
         .unwrap();
     assert_eq!(first.committed.len(), cases.len());
     let replay = pg
-        .commit_tier1_batch(WorkspaceId::DEFAULT, &epoch, &batch)
+        .commit_direct_tier1_batch(WorkspaceId::DEFAULT, &epoch, &batch)
         .await
         .unwrap();
     assert!(
         replay.committed == first.committed,
-        "WAL replay changed the committed prefix"
+        "direct retry changed the receipt"
     );
 
     let store =

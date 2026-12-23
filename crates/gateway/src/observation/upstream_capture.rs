@@ -1,5 +1,5 @@
 //! Optional wire capture has its own volatile, byte-bounded delivery queue.
-//! Admission never waits for management and does not share Tier 1 WAL credit.
+//! Admission never waits for management and does not share Tier 1 delivery credit.
 #[path = "upstream_capture/scheduler.rs"]
 mod scheduler;
 

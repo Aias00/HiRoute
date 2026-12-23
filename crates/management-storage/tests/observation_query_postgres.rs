@@ -1,8 +1,6 @@
 //! Real PostgreSQL reads, erasure and replay fences. SQLite is an independent
 //! oracle only; the production adapter has no local database/body root.
-use hiroute_control_protocol::v1::{
-    BundleVersion, ReportUsageBatchRequest, UsageRecord, UsageStream,
-};
+use hiroute_control_protocol::v1::{ReportUsageBatchRequest, UsageRecord};
 use hiroute_domain::*;
 use hiroute_integrations::gateway::project_execution_payload;
 use hiroute_management_storage::{PgConfig, PgPool, observation_query::PgObservationStore};
@@ -23,49 +21,17 @@ mod observation_policy_replay;
 mod observation_replay;
 use std::{collections::BTreeSet, sync::Arc};
 
-#[derive(serde::Deserialize)]
-struct Captured {
-    epoch: String,
-    sequence: u64,
-    id: String,
-    request: String,
-    version: Version,
-    schema: String,
-    digest: Vec<u8>,
-    body: Vec<u8>,
-}
-#[derive(serde::Deserialize)]
-struct Version {
-    workspace_id: String,
-    control_epoch: String,
-    bundle_revision: u64,
-    bundle_sha256: Vec<u8>,
-}
+#[path = "support/usage_records.rs"]
+mod usage_records;
+
 fn records(epoch: &str) -> Vec<UsageRecord> {
-    let input: Vec<Captured> = serde_json::from_slice(
-        &std::fs::read(std::env::var("HIROUTE_WAL_CAPTURE").unwrap()).unwrap(),
-    )
-    .unwrap();
-    input
+    usage_records::captured()
         .into_iter()
-        .map(|r| {
-            assert!(!r.version.control_epoch.is_empty());
-            UsageRecord {
-                producer_epoch: r.epoch,
-                sequence: r.sequence,
-                event_id: r.id,
-                request_id: r.request,
-                stream: UsageStream::ExecutionFact as i32,
-                bundle_version: Some(BundleVersion {
-                    workspace_id: r.version.workspace_id,
-                    control_epoch: epoch.into(),
-                    bundle_revision: r.version.bundle_revision,
-                    bundle_sha256: r.version.bundle_sha256,
-                }),
-                envelope_schema: r.schema,
-                envelope_sha256: r.digest,
-                envelope: r.body,
-            }
+        .map(|mut record| {
+            let bundle = record.bundle_version.as_mut().unwrap();
+            assert!(!bundle.control_epoch.is_empty());
+            bundle.control_epoch = epoch.into();
+            record
         })
         .collect()
 }
@@ -91,7 +57,11 @@ fn batch(epoch: &str, records: Vec<UsageRecord>) -> ReportUsageBatchRequest {
     ReportUsageBatchRequest {
         instance: None,
         control_epoch: epoch.into(),
-        batch_id: "query-case".into(),
+        batch_id: hiroute_management_storage::tier1::content_addressed_batch_id(
+            WorkspaceId::DEFAULT,
+            epoch,
+            &records,
+        ),
         records,
     }
 }
@@ -123,7 +93,7 @@ fn query(now: i64) -> ObservationRequestQuery {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires isolated PG16.16 and the retained Gateway WAL input"]
+#[ignore = "requires isolated PG16.16 and the direct Gateway usage input"]
 async fn pg_read_scope_pagination_content_and_retired_replay() {
     let epoch = format!(
         "t95-read-retention-{}",
@@ -152,7 +122,7 @@ async fn pg_read_scope_pagination_content_and_retired_replay() {
     let local =
         LocalObservationStore::open(oracle_dir.path(), DigestAuthority::new([31; 32])).unwrap();
     let committed = pg
-        .commit_tier1_batch("personal/default", epoch, &batch(epoch, records.clone()))
+        .commit_direct_tier1_batch("personal/default", epoch, &batch(epoch, records.clone()))
         .await
         .unwrap();
     let visible = records
@@ -167,8 +137,8 @@ async fn pg_read_scope_pagination_content_and_retired_replay() {
         .collect::<Vec<_>>();
     assert_eq!(
         visible.len(),
-        48,
-        "do not fabricate the missing sequence 33"
+        records.len(),
+        "every received direct record must be visible"
     );
     for row in visible {
         let fact = project_execution_payload(&row.envelope).unwrap();
@@ -467,7 +437,7 @@ async fn pg_read_scope_pagination_content_and_retired_replay() {
         ObservationQueryError::NotFound
     );
     assert_eq!(store.observed_valuation(&r, &request, now).unwrap(), before);
-    pg.commit_tier1_batch("personal/default", epoch, &batch(epoch, records.clone()))
+    pg.commit_direct_tier1_batch("personal/default", epoch, &batch(epoch, records.clone()))
         .await
         .unwrap();
     assert_eq!(
@@ -493,7 +463,7 @@ async fn pg_read_scope_pagination_content_and_retired_replay() {
     let mut bad = original.clone();
     bad.bundle_version.as_mut().unwrap().bundle_revision += 1;
     assert!(matches!(
-        pg.commit_tier1_batch("personal/default", epoch, &batch(epoch, vec![bad]))
+        pg.commit_direct_tier1_batch("personal/default", epoch, &batch(epoch, vec![bad]))
             .await,
         Err(hiroute_management_storage::tier1::ReportError::DataLoss)
     ));
@@ -520,7 +490,7 @@ async fn pg_read_scope_pagination_content_and_retired_replay() {
     // fresh execution in the same physical session after the cutoff.
     let late_old =
         observation_replay::new_request(&records, request.as_str(), "late-before-delete", now - 1);
-    pg.commit_tier1_batch(WorkspaceId::DEFAULT, epoch, &batch(epoch, late_old))
+    pg.commit_direct_tier1_batch(WorkspaceId::DEFAULT, epoch, &batch(epoch, late_old))
         .await
         .unwrap();
     let fresh =
@@ -536,7 +506,7 @@ async fn pg_read_scope_pagination_content_and_retired_replay() {
         .max()
         .unwrap()
         + 1;
-    pg.commit_tier1_batch(WorkspaceId::DEFAULT, epoch, &batch(epoch, fresh))
+    pg.commit_direct_tier1_batch(WorkspaceId::DEFAULT, epoch, &batch(epoch, fresh))
         .await
         .unwrap();
     let current = reopened
@@ -572,7 +542,7 @@ async fn pg_read_scope_pagination_content_and_retired_replay() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires isolated PG16.16 and the retained Gateway WAL input"]
+#[ignore = "requires isolated PG16.16 and the direct Gateway usage input"]
 async fn pg_retention_archives_values_and_delete_rollups_removes_them() {
     let epoch = format!(
         "t95-expiry-{}",
@@ -594,7 +564,7 @@ async fn pg_retention_archives_values_and_delete_rollups_removes_them() {
         .max()
         .unwrap()
         + 1;
-    pg.commit_tier1_batch(
+    pg.commit_direct_tier1_batch(
         WorkspaceId::DEFAULT,
         &epoch,
         &batch(&epoch, records.clone()),
@@ -645,7 +615,7 @@ async fn pg_retention_archives_values_and_delete_rollups_removes_them() {
     assert_eq!(after.amounts, before.amounts);
     assert_eq!(after.usage, before.usage);
     assert_eq!(after.input_cache_hit, before.input_cache_hit);
-    pg.commit_tier1_batch(
+    pg.commit_direct_tier1_batch(
         WorkspaceId::DEFAULT,
         &epoch,
         &batch(&epoch, records.clone()),

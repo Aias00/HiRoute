@@ -159,7 +159,7 @@ fn sigterm_finishes_an_accepted_sse_before_gateway_exit() {
         "events": timeline,
         "directories": {"replay": ownership(&fixture.replay_root),
             "local_observation": ownership(fixture.observation_root.as_deref().unwrap()),
-            "wal": "disabled", "tier2_content": "disabled"},
+            "direct_usage": "disabled", "tier2_content": "disabled"},
         "exit_code": status.code(),
     }));
     eprintln!("Gateway drain process evidence {}", evidence.display());

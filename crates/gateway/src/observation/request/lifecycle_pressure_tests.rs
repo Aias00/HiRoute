@@ -11,9 +11,8 @@ use serde_json::Value;
 use super::super::super::{
     AcceptedResponseCapture, GatewayObservation, GatewayObservationSinks, ObservationAck,
     ObservationNack, ObservationRecord, ObservationRecordSink, OtelContentPolicy,
-    accounted_acknowledgement, pricing,
+    RequestBundleVersion, accounted_acknowledgement, pricing,
     request::{RequestObservation, RequestObservationCapture, RequestObservationMetadata},
-    wal::WalBundleVersion,
 };
 
 struct Records {
@@ -58,7 +57,7 @@ fn streaming_pressure_preserves_zero_byte_end_stream_and_request_completion() {
     let mut channels = gateway.channels.clone();
     channels.lifecycle = channels
         .lifecycle
-        .in_bundle(Some(Arc::new(WalBundleVersion {
+        .in_bundle(Some(Arc::new(RequestBundleVersion {
             workspace_id: "workspace".into(),
             control_epoch: "epoch".into(),
             bundle_revision: 1,

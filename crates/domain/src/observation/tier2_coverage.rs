@@ -106,7 +106,7 @@ mod tests {
         assert_eq!(query.limit, 100);
         for value in [
             json!({}),
-            json!({"view": "tier1_loss_alerts"}),
+            json!({"view": "future_status"}),
             json!({"view": "tier2_coverage", "after": {}}),
             json!({"view": "tier2_coverage", "limit": -1}),
             json!({"view": "tier2_coverage", "limit": 65536}),

@@ -347,49 +347,28 @@ fn deployment_config() -> Value {
 }
 
 #[test]
-fn direct_usage_is_opt_in() {
-    let config: GatewaySyncDeployment = serde_json::from_value(deployment_config()).unwrap();
-    assert!(!config.direct_usage);
-    validate_usage_mode(&config).unwrap();
+fn gateway_sync_rejects_removed_delivery_and_authority_configuration() {
+    serde_json::from_value::<GatewaySyncDeployment>(deployment_config()).unwrap();
+    for field in [
+        "direct_usage",
+        "usage_authority_file",
+        "usage_authority_reload",
+    ] {
+        let mut value = deployment_config();
+        value[field] = json!(true);
+        assert!(serde_json::from_value::<GatewaySyncDeployment>(value).is_err());
+    }
 }
 
 #[test]
-fn direct_usage_accepts_managed_tier2_configuration() {
-    let mut value = deployment_config();
-    value["direct_usage"] = json!(true);
-    value["tier2"] = json!({
-        "managed_capture": true,
-        "max_batch_records": 1,
-        "max_batch_bytes": 1024,
-        "max_in_flight": 1,
-        "timeout_ms": 1_000
-    });
-    let config: GatewaySyncDeployment = serde_json::from_value(value).unwrap();
-    validate_usage_mode(&config).unwrap();
-    assert!(config.direct_usage);
-    assert!(config.tier2.as_ref().unwrap().managed_capture);
-}
-
-#[test]
-fn direct_usage_rejects_wal_authority_inputs() {
-    let mut value = deployment_config();
-    value["direct_usage"] = json!(true);
-    value["usage_authority_file"] = json!("/run/wal-authority.json");
-    let config: GatewaySyncDeployment = serde_json::from_value(value.clone()).unwrap();
-    let error = validate_usage_mode(&config).unwrap_err();
-    assert!(error.contains("direct_usage"));
-
-    value
-        .as_object_mut()
-        .unwrap()
-        .remove("usage_authority_file");
-    value["usage_authority_reload"] = json!({
-        "interval_ms": 1_000,
-        "checkpoint_file": "/run/wal-authority.checkpoint"
-    });
-    let config: GatewaySyncDeployment = serde_json::from_value(value).unwrap();
-    let error = validate_usage_mode(&config).unwrap_err();
-    assert!(error.contains("direct_usage"));
+fn managed_tier2_rejects_static_authority_configuration() {
+    let value = json!({"managed_capture":true,"max_batch_records":1,"max_batch_bytes":1024,"max_in_flight":1,"timeout_ms":1000});
+    serde_json::from_value::<super::super::Tier2Deployment>(value.clone()).unwrap();
+    for field in ["authority_file", "capture_content"] {
+        let mut changed = value.clone();
+        changed[field] = json!(true);
+        assert!(serde_json::from_value::<super::super::Tier2Deployment>(changed).is_err());
+    }
 }
 
 #[test]

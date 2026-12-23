@@ -1,4 +1,4 @@
-//! Synthetic identity/time variations of retained WAL bytes isolate deletion
+//! Synthetic identity/time variations of direct usage records isolate deletion
 //! barrier behavior. These are not another captured production request.
 use hiroute_control_protocol::v1::UsageRecord;
 use serde_json::{Value, json};

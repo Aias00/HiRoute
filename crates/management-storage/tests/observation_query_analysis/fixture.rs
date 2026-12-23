@@ -1,8 +1,6 @@
-//! The oracle uses the original capture and independently computes its admitted
-//! prefixes before asking PostgreSQL which records it acknowledged.
-use hiroute_control_protocol::v1::{
-    BundleVersion, ReportUsageBatchRequest, UsageRecord, UsageStream,
-};
+//! The oracle selects a fixed three-request scenario from direct receipt messages
+//! and compares PostgreSQL with the independent Local semantic oracle.
+use hiroute_control_protocol::v1::{ReportUsageBatchRequest, UsageRecord};
 use hiroute_domain::*;
 use hiroute_integrations::gateway::project_execution_payload;
 use hiroute_management_storage::{PgConfig, PgPool, observation_query::PgObservationStore};
@@ -10,7 +8,6 @@ use hiroute_observation::{
     DigestAuthority, LocalObservationStore,
     writer::{IngestOutcome, ObservationCommitPort},
 };
-use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -22,27 +19,10 @@ use std::{
 mod observation_content;
 
 pub(super) const TEXT: &str = "T95 needle 甲İ乙 needle retained body";
-const CAPTURE_SHA256: &str = "9eca1f4fc1ca0120d969d65d3e682e6aaf0c8b4f075d294598522bc6ac73ceb7";
 const AUTHORITY_KEY: [u8; 32] = [95; 32];
 
-#[derive(Deserialize)]
-struct Captured {
-    epoch: String,
-    sequence: u64,
-    id: String,
-    request: String,
-    version: Version,
-    schema: String,
-    digest: Vec<u8>,
-    body: Vec<u8>,
-}
-#[derive(Deserialize)]
-struct Version {
-    workspace_id: String,
-    control_epoch: String,
-    bundle_revision: u64,
-    bundle_sha256: Vec<u8>,
-}
+#[path = "../support/usage_records.rs"]
+mod usage_records;
 
 pub(super) enum Backend {
     Closed,
@@ -57,7 +37,7 @@ pub(super) struct Fixture {
     pub now: i64,
     pub range: AnalysisTimeRangeV1,
     pub reader: ObservationReaderContext,
-    /// The independently admitted 48 records. The original 63 are submitted to PG.
+    /// The 48 direct records selected for the three-request oracle.
     pub records: Vec<UsageRecord>,
     pub requests: Vec<ObservedRequestSummary>,
     pub backend: Backend,
@@ -67,77 +47,53 @@ pub(super) struct Fixture {
 }
 
 fn original(epoch: &str) -> Vec<UsageRecord> {
-    let path = std::env::var("HIROUTE_WAL_CAPTURE")
-        .expect("HIROUTE_WAL_CAPTURE must name the retained T94/T95 captured.json");
-    let bytes = std::fs::read(path).unwrap();
-    assert_eq!(
-        format!("{:x}", Sha256::digest(&bytes)),
-        CAPTURE_SHA256,
-        "this oracle qualifies the retained 63-record capture"
-    );
-    let input: Vec<Captured> = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(input.len(), 63);
-    input
+    usage_records::captured()
         .into_iter()
-        .map(|r| {
-            assert_eq!(Sha256::digest(&r.body).as_slice(), r.digest.as_slice());
-            assert_eq!(r.version.workspace_id, WorkspaceId::DEFAULT);
-            assert!(!r.version.control_epoch.is_empty());
-            assert_eq!(r.version.bundle_sha256.len(), 32);
-            let fact = project_execution_payload(&r.body).unwrap();
-            assert_eq!(fact.sequence, r.sequence);
-            assert_eq!(fact.event_id.as_str(), r.id);
-            assert_eq!(fact.correlation.request_id.as_str(), r.request);
-            assert_eq!(fact.producer.stream.producer_epoch.as_str(), r.epoch);
-            UsageRecord {
-                producer_epoch: r.epoch,
-                sequence: r.sequence,
-                event_id: r.id,
-                request_id: r.request,
-                stream: UsageStream::ExecutionFact as i32,
-                bundle_version: Some(BundleVersion {
-                    workspace_id: r.version.workspace_id,
-                    control_epoch: epoch.into(),
-                    bundle_revision: r.version.bundle_revision,
-                    bundle_sha256: r.version.bundle_sha256,
-                }),
-                envelope_schema: r.schema,
-                envelope_sha256: r.digest,
-                envelope: r.body,
-            }
+        .map(|mut record| {
+            assert_eq!(
+                Sha256::digest(&record.envelope).as_slice(),
+                record.envelope_sha256.as_slice()
+            );
+            let bundle = record.bundle_version.as_mut().unwrap();
+            assert_eq!(bundle.workspace_id, WorkspaceId::DEFAULT);
+            assert!(!bundle.control_epoch.is_empty());
+            assert_eq!(bundle.bundle_sha256.len(), 32);
+            bundle.control_epoch = epoch.into();
+            let fact = project_execution_payload(&record.envelope).unwrap();
+            assert_eq!(fact.sequence, record.sequence);
+            assert_eq!(fact.event_id.as_str(), record.event_id);
+            assert_eq!(fact.correlation.request_id.as_str(), record.request_id);
+            assert_eq!(
+                fact.producer.stream.producer_epoch.as_str(),
+                record.producer_epoch
+            );
+            record
         })
         .collect()
 }
 
-fn prefixes(records: &[UsageRecord]) -> Vec<UsageRecord> {
-    let mut sequences = BTreeMap::<&str, BTreeSet<u64>>::new();
+fn selected_scenario(records: &[UsageRecord]) -> Vec<UsageRecord> {
+    // Preserve the three-request oracle scenario. The direct receiver is given
+    // only this selected input; it never quarantines a supplied record.
+    let mut producers = BTreeMap::<&str, u64>::new();
     for record in records {
-        assert!(
-            sequences
-                .entry(&record.producer_epoch)
-                .or_default()
-                .insert(record.sequence),
-            "capture repeats a stream sequence"
-        );
+        producers
+            .entry(&record.producer_epoch)
+            .and_modify(|max| *max = (*max).max(record.sequence))
+            .or_insert(record.sequence);
     }
-    let through = sequences
-        .iter()
-        .map(|(epoch, seen)| {
-            let mut n = 0;
-            while seen.contains(&(n + 1)) {
-                n += 1;
-            }
-            (*epoch, n)
-        })
-        .collect::<BTreeMap<_, _>>();
-    assert_eq!(
-        through.values().copied().collect::<BTreeSet<_>>(),
-        BTreeSet::from([16, 32])
-    );
-    assert_eq!(through.len(), 2);
+    assert_eq!(producers.len(), 2);
+    let short = producers.iter().min_by_key(|(_, last)| **last).unwrap().0;
     let admitted = records
         .iter()
-        .filter(|r| r.sequence <= through[r.producer_epoch.as_str()])
+        .filter(|record| {
+            record.sequence
+                <= if record.producer_epoch.as_str() == *short {
+                    16
+                } else {
+                    32
+                }
+        })
         .cloned()
         .collect::<Vec<_>>();
     assert_eq!(admitted.len(), 48);
@@ -271,7 +227,7 @@ impl Fixture {
     }
 
     pub fn local() -> Self {
-        let records = prefixes(&original("local-oracle"));
+        let records = selected_scenario(&original("local-oracle"));
         let directory = tempfile::tempdir().unwrap();
         let store =
             LocalObservationStore::open(directory.path(), DigestAuthority::new(AUTHORITY_KEY))
@@ -335,16 +291,20 @@ impl Fixture {
                 .as_nanos()
         );
         let all = original(&epoch);
-        let records = prefixes(&all);
+        let records = selected_scenario(&all);
         let committed = pool
-            .commit_tier1_batch(
+            .commit_direct_tier1_batch(
                 WorkspaceId::DEFAULT,
                 &epoch,
                 &ReportUsageBatchRequest {
                     instance: None,
                     control_epoch: epoch.clone(),
-                    batch_id: "six-views-original-capture".into(),
-                    records: all.clone(),
+                    batch_id: hiroute_management_storage::tier1::content_addressed_batch_id(
+                        WorkspaceId::DEFAULT,
+                        &epoch,
+                        &records,
+                    ),
+                    records: records.clone(),
                 },
             )
             .await
@@ -368,9 +328,9 @@ impl Fixture {
         );
         assert_eq!(
             actual_watermarks, expected_watermarks,
-            "acknowledged watermarks must stop at 32 and 16, including the missing-sequence boundary"
+            "receipts must acknowledge every selected record"
         );
-        let acknowledged = all
+        let acknowledged = records
             .iter()
             .filter(|r| {
                 committed.committed.iter().any(|w| {
@@ -384,7 +344,7 @@ impl Fixture {
         assert_eq!(
             acknowledged,
             records.iter().map(|r| &r.event_id).collect::<BTreeSet<_>>(),
-            "PG acknowledgement must match the independent 32+16 prefix"
+            "PG receipts must match the selected direct inputs"
         );
         let store = PgObservationStore::open(
             config.clone(),

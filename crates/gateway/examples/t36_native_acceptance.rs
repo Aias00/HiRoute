@@ -13,7 +13,7 @@
 //! It supplies loopback addresses/fixture CA while preserving authority/SNI.
 //! `test_control=None` does not disable this independent TargetResolver path;
 //! no test-control listener, fake publication or adjustable clock is enabled.
-//! Precreate private canonical WAL/Content/Replay/diagnostics directories, set
+//! Precreate private canonical Content/Replay/diagnostics directories, set
 //! only the owned `HIROUTE_REPLAY_ROOT` (other Replay settings stay default), and
 //! create control JSON `{"hold_content":false}`. Atomically replace that file to
 //! hold/resume Content only. Lifecycle/Sync/Tier1 keep their normal real channel.
@@ -56,8 +56,8 @@ use hiroute_gateway::{
         GatewayLaunchIdentity, GatewayLauncher,
         core_runtime::observation::{
             ObservationFeedbackIdentityV1,
+            direct_usage::{DirectUsageBuffer, ReportGeneration},
             tier2::{Tier2Feedback, Tier2ProducerRun, Tier2ReportPort, Tier2Unavailable},
-            wal::{Tier1Wal, reporter::ReportGeneration},
         },
         remote::{
             RemoteSyncOptions, Tier2SenderMonitor, Tier2SenderOptions, channel::ManagementChannel,
@@ -94,7 +94,6 @@ struct Config {
     service_account: String,
     pod_name: String,
     pod_uid: String,
-    wal_directory: PathBuf,
     content_directory: PathBuf,
     capture_content: bool,
     control_file: PathBuf,
@@ -528,11 +527,7 @@ fn main() -> Result<(), Failure> {
     {
         return Err("use separate canonical QA control/audit/diagnostics paths".into());
     }
-    for root in [
-        &config.wal_directory,
-        &config.content_directory,
-        &replay.root,
-    ] {
+    for root in [&config.content_directory, &replay.root] {
         if root.canonicalize()? != *root
             || audit_path.starts_with(root)
             || control_path.starts_with(root)
@@ -566,7 +561,7 @@ fn main() -> Result<(), Failure> {
         audit: audit.clone(),
         markers: config.forbidden_test_markers,
     });
-    let wal = Tier1Wal::open_isolated(&config.wal_directory, &replay.root)?;
+    let usage = Arc::new(DirectUsageBuffer::default());
     let (launcher, monitor) = GatewayLauncher::standalone_control_plane_with_tier2(
         config.listen,
         GatewayLaunchIdentity::from_environment()?,
@@ -582,7 +577,7 @@ fn main() -> Result<(), Failure> {
             },
             interval: Duration::from_secs(5),
         },
-        wal,
+        usage,
         None,
         Tier2SenderOptions {
             content_directory: config.content_directory,
@@ -608,7 +603,7 @@ fn main() -> Result<(), Failure> {
         "source_revision":option_env!("HIROUTE_BUILD_SOURCE_SHA"),
         "capture_content":config.capture_content, "normal_dial_map_present":dial_map_present,
         "replay_root":replay.root,
-        "wal_root":config.wal_directory, "audit_scope":"QA metadata only; never raw body/credentials/HMAC bytes"}));
+        "audit_scope":"QA metadata only; never raw body/credentials/HMAC bytes"}));
     let stopped = Arc::new(AtomicBool::new(false));
     let done = stopped.clone();
     let observer_audit = audit.clone();

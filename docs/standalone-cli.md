@@ -46,7 +46,7 @@ Use one management process per workspace and keep its ownership lock directory a
 To enable the optional internal SyncConfig listener, prepare `bootstrap-gateway-sync` and add
 `--management-sync-config /absolute/path/sync.json`. Its explicit TLS, TokenReview, protected
 root and lease-policy inputs are described in [management Gateway synchronization](management-gateway-sync.md).
-The Sync-only composition refuses usage ACKs until a durable receiver is attached.
+The listener also receives Direct usage batches and acknowledges them only after PostgreSQL commits.
 For PostgreSQL session, cost and quality reads, provision the T95 query schema and add
 `--management-observation-key-file /absolute/path/observation-cursor.key` alongside
 `--management-sync-config`. The cursor file contains a separate nonzero 32-byte binary
@@ -1073,24 +1073,16 @@ hiroute sessions list --include-unlinked --limit 50 --output json
 hiroute sessions show SESSION_ID --output json
 hiroute sessions receipt RECEIPT_ID --output json
 hiroute sessions status --output json
-hiroute sessions status --tier1-loss --output json
 hiroute sessions status --tier2-coverage --output json
 hiroute value show --routing PLAN_ID --session SESSION_ID --output json
 hiroute observation plan-quality samples --plan-id PLAN_ID --output json
 hiroute observation plan-quality samples --session-id SESSION_ID --limit 50 --output json
 ```
 
-Enterprise management's `sessions status --tier1-loss` returns the original producer
-identity and PVC, durable watermarks, declarations and current loss alerts. `exact`
-counts missing stream sequences. `possible_tail` has unknown count and upper bound.
-Recovered ordinary records can clear exact alerts while the declarations remain
-available for audit. Use independent upstream evidence to reconcile supplier usage
-and fees. When `data.next` is present, submit
-`{"view":"tier1_loss_alerts","after":<data.next>}` through
-`sessions status --request-file PATH` or `--request-stdin` until `next` is absent.
-An accounting epoch change requires a fresh initial query. A partial stream carries detail offsets and totals.
-Append its declarations and ranges at the supplied offsets and keep the full
-`exact.count` once per stream. Restart if a detail cursor reports a stale projection.
+Enterprise Gateway uses bounded volatile Direct usage delivery. Read committed
+request facts and receipts through the commands above, and inspect private
+Gateway delivery metrics for backlog, retries, rejection and drops. A crash tail
+has no exact count; reconcile missing usage with independent supplier evidence.
 
 Enterprise management's `sessions status --tier2-coverage` reads Tier 2
 `accounted_prefix` coverage metadata for the service's current workspace and

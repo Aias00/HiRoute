@@ -143,7 +143,7 @@ impl GatewayDrain {
             async {
                 match &self.usage {
                     Some(sender) => sender.finish(REPORT_WINDOW).await,
-                    None => "wal=reporter_disabled".into(),
+                    None => "usage=reporter_disabled".into(),
                 }
             },
             async {
@@ -222,7 +222,7 @@ mod tests {
     use super::*;
     use crate::server::core_runtime::observation::{
         GatewayObservationSinks, ObservationAck, ObservationNack, ObservationRecord,
-        ObservationRecordSink, accounted_acknowledgement, wal::reporter::ReporterDrain,
+        ObservationRecordSink, accounted_acknowledgement, direct_usage::ReporterDrain,
     };
     use crate::server::request_plan::IngressProtocol;
     use std::sync::{Mutex as StdMutex, mpsc};
@@ -271,7 +271,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stuck_request_still_flushes_observation_then_drains_wal() {
+    async fn stuck_request_still_flushes_observation_then_drains_usage() {
         let (release, receipt) = mpsc::channel();
         let mut sinks = GatewayObservationSinks::discard();
         sinks.native_continuation = Arc::new(HeldObservation {
@@ -306,13 +306,13 @@ mod tests {
             )),
         );
 
-        let wal = Arc::new(ReporterDrain::default());
+        let usage = Arc::new(ReporterDrain::default());
         let drain = GatewayDrain {
             admission: Arc::default(),
             observation,
             usage: Some(UsageDrain {
-                reporter: wal.clone(),
-                direct: None,
+                reporter: usage.clone(),
+                direct: Arc::default(),
             }),
             tier2: None,
             flush_failed: AtomicBool::new(false),
@@ -320,26 +320,26 @@ mod tests {
         drain.admission.open();
         let stuck = drain.admission.enter().unwrap();
 
-        // A new WAL drain drops the reply for the prior request. Observe that
+        // A new usage drain drops the reply for the prior request. Observe that
         // handoff directly, without starting a network reporter.
-        let wal_probe = wal.drain(Duration::from_secs(10));
-        tokio::pin!(wal_probe);
+        let usage_probe = usage.drain(Duration::from_secs(10));
+        tokio::pin!(usage_probe);
         tokio::select! {
             biased;
-            _ = &mut wal_probe => panic!("reporter probe returned before shutdown"),
+            _ = &mut usage_probe => panic!("reporter probe returned before shutdown"),
             _ = std::future::ready(()) => {}
         }
         let verify_order = async {
             assert!(
-                tokio::time::timeout(Duration::from_millis(50), &mut wal_probe)
+                tokio::time::timeout(Duration::from_millis(50), &mut usage_probe)
                     .await
                     .is_err()
             );
             release.send(()).unwrap();
             assert!(
-                !tokio::time::timeout(Duration::from_secs(2), wal_probe)
+                !tokio::time::timeout(Duration::from_secs(2), usage_probe)
                     .await
-                    .expect("shutdown must request the WAL drain")
+                    .expect("shutdown must request the usage drain")
             );
         };
         tokio::time::timeout(Duration::from_secs(8), async {

@@ -16,10 +16,7 @@ use hiroute_control_protocol::v1::{
     BundleVersion, ReportUsageBatchRequest, ReportUsageBatchResponse, SyncConfigRequest,
     SyncConfigResponse, UsageRecord, UsageStream,
 };
-use hiroute_management_rpc::{
-    ManagementHandlers, WorkloadIdentity,
-    usage::{UsageAuthority, UsageReceiver, WalClaim, WalProducer},
-};
+use hiroute_management_rpc::{ManagementHandlers, WorkloadIdentity, usage::UsageReceiver};
 use hiroute_management_storage::{PgConfig, PgPool};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -34,46 +31,8 @@ const WS: &str = "personal/default";
 const PRODUCER: &str = "usage-producer-a";
 const REQUEST: &str = "usage-request";
 
-fn caller() -> WorkloadIdentity {
-    WorkloadIdentity {
-        namespace: "gateway-system".into(),
-        service_account: "gateway".into(),
-        pod_name: "gateway-1".into(),
-        pod_uid: "pod-uid-1".into(),
-    }
-}
-
 fn receiver(pool: PgPool, epoch: &str) -> UsageReceiver {
-    let authority = UsageAuthority::new(
-        WS.into(),
-        epoch.into(),
-        vec![WalClaim {
-            claim_uid: "wal-volume-a".into(),
-            holder: caller(),
-            producers: vec![
-                WalProducer {
-                    producer_epoch: PRODUCER.into(),
-                    stream: UsageStream::ExecutionFact,
-                    producer_id: "usage-producer".into(),
-                    stream_id: "execution-stream".into(),
-                },
-                WalProducer {
-                    producer_epoch: PRODUCER.into(),
-                    stream: UsageStream::RunRelation,
-                    producer_id: "run-producer".into(),
-                    stream_id: "run-stream".into(),
-                },
-                WalProducer {
-                    producer_epoch: PRODUCER.into(),
-                    stream: UsageStream::NativeContinuation,
-                    producer_id: "gateway-native-continuation".into(),
-                    stream_id: "native-stream".into(),
-                },
-            ],
-        }],
-    )
-    .unwrap();
-    UsageReceiver::new(pool, authority)
+    UsageReceiver::new_direct(pool, WS.into(), epoch.into())
 }
 
 fn record(
@@ -152,12 +111,15 @@ fn batch(epoch: &str) -> ReportUsageBatchRequest {
             "stream_id":"native-stream","sequence":1,"event_id":"native-event"
         }),
     ));
-    ReportUsageBatchRequest {
+    let mut batch = ReportUsageBatchRequest {
         instance: Some(support::instance()),
         control_epoch: epoch.into(),
         batch_id: "usage-batch".into(),
         records,
-    }
+    };
+    batch.batch_id =
+        hiroute_management_storage::tier1::content_addressed_batch_id(WS, epoch, &batch.records);
+    batch
 }
 
 struct Endpoint<H> {

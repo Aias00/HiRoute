@@ -95,7 +95,3 @@ required-features = ["e2e-test-control"]
 [[example]]
 name = "enterprise_memory_fixture"
 required-features = ["e2e-test-control"]
-
-[[example]]
-name = "enterprise_wal_replay"
-required-features = ["e2e-test-control"]

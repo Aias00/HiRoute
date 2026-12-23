@@ -32,6 +32,8 @@ mod producer;
 #[path = "observation/provider.rs"]
 mod provider;
 pub(super) use provider::wire_diagnostic;
+#[path = "observation/bundle_version.rs"]
+mod bundle_version;
 #[path = "observation/native_continuation.rs"]
 pub(crate) mod native_continuation;
 #[path = "observation/request.rs"]
@@ -46,8 +48,7 @@ pub mod tier2;
 mod tier2_scope;
 #[path = "observation/upstream_capture.rs"]
 pub(crate) mod upstream_capture;
-#[path = "observation/wal.rs"]
-pub mod wal;
+pub use bundle_version::RequestBundleVersion;
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -357,7 +358,7 @@ impl GatewayObservation {
     }
 
     /// Register the streams sent to the optional enterprise receiver. Their
-    /// sequence and ACK authority remains independent from the Tier 1 WAL.
+    /// sequence and ACK authority remains independent from the Tier 1 usage delivery.
     pub fn tier2_producer_identities(&self) -> Vec<ObservationFeedbackIdentityV1> {
         if let Some(scopes) = &self.tier2_scopes {
             return scopes.identities();
@@ -623,7 +624,7 @@ impl GatewayObservation {
         let receipt = authorized.receipt();
         let key = snapshot.map_or(self.key, |snapshot| snapshot.correlation_key());
         let bundle =
-            snapshot.map(|snapshot| Arc::new(wal::WalBundleVersion::from(&snapshot.version)));
+            snapshot.map(|snapshot| Arc::new(RequestBundleVersion::from(&snapshot.version)));
         let report_content_capture =
             self.report_tier1_capture && (bundle.is_some() || self.require_managed_content_policy);
         let mut channels = self.channels.clone();

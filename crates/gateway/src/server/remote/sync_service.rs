@@ -1,6 +1,4 @@
 //! The sync loop follows the same startup and shutdown signal as the Gateway listener.
-#[path = "wal_registration.rs"]
-mod wal_registration;
 use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,10 +10,10 @@ use pingora_core::{server::ShutdownWatch, services::background::BackgroundServic
 use tokio::sync::Mutex;
 
 use super::{
-    GatewayLauncherError, ProductionGatewayRuntime, UsageDelivery, UsageService,
-    bundle::BundleInstaller, channel::ManagementChannel, sync::SyncConfigClient,
+    GatewayLauncherError, ProductionGatewayRuntime, UsageService, bundle::BundleInstaller,
+    channel::ManagementChannel, sync::SyncConfigClient,
 };
-use crate::server::core_runtime::observation::GatewayObservation;
+use crate::server::core_runtime::observation::direct_usage::DirectUsageBuffer;
 use crate::server::core_runtime::observation::upstream_capture::UpstreamCaptureWorker;
 
 pub struct RemoteSyncOptions {
@@ -29,7 +27,6 @@ pub(in crate::server) struct SyncService {
     client: Mutex<SyncConfigClient>,
     installer: Arc<BundleInstaller>,
     interval: Duration,
-    registration: Mutex<Option<wal_registration::Publication>>,
     upstream_capture: Mutex<
         Option<(
             UpstreamCaptureWorker,
@@ -41,11 +38,10 @@ pub(in crate::server) struct SyncService {
 
 pub(super) fn management_services(
     options: RemoteSyncOptions,
-    delivery: UsageDelivery,
+    buffer: Arc<DirectUsageBuffer>,
     installer: Arc<BundleInstaller>,
     runtime: &mut ProductionGatewayRuntime,
     upstream_capture: Option<UpstreamCaptureWorker>,
-    observation: Option<&GatewayObservation>,
 ) -> Result<(SyncService, UsageService), GatewayLauncherError> {
     if options.interval.is_zero() {
         return Err(GatewayLauncherError::Listener(
@@ -60,15 +56,12 @@ pub(super) fn management_services(
         runtime.local_mirror_invalidator(),
     )
     .map_err(|error| GatewayLauncherError::Listener(error.to_string()))?;
-    let usage = client.usage_service(delivery);
-    let registration = wal_registration::Publication::from_environment(&usage, observation)
-        .map_err(|error| GatewayLauncherError::Listener(error.to_owned()))?;
+    let usage = client.usage_service(buffer);
     Ok((
         SyncService {
             client: Mutex::new(client),
             installer,
             interval: options.interval,
-            registration: Mutex::new(registration),
             upstream_capture: Mutex::new(
                 upstream_capture
                     .map(|worker| (worker, usage.channel.clone(), usage.identity.clone())),
@@ -120,16 +113,12 @@ impl BackgroundService for SyncService {
             }
         };
         let mut client = self.client.lock().await;
-        let mut registration = self.registration.lock().await.take();
         let run = async {
             let mut last_error = None;
             loop {
                 match client.sync_once().await {
                     Ok(_) => {
                         last_error = None;
-                        if let Some(publication) = &mut registration {
-                            publication.refresh();
-                        }
                     }
                     Err(error) => {
                         let reason = error.to_string();

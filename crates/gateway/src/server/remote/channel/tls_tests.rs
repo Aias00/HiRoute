@@ -8,10 +8,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hiroute_control_protocol::loss::v1::{
-    ReportLossEvidenceRequest, ReportLossEvidenceResponse,
-    gateway_loss_report_server::{GatewayLossReport, GatewayLossReportServer},
-};
 use hiroute_control_protocol::v1::gateway_control_server::{GatewayControl, GatewayControlServer};
 use hiroute_control_protocol::v1::{
     BundleVersion, DurableWatermark, InstanceIdentity, ReportUsageBatchRequest,
@@ -28,7 +24,7 @@ use tonic::codegen::Service;
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 use tonic::{Response, Status};
 
-use crate::server::core_runtime::observation::wal::reporter::UsageReportPort;
+use crate::server::core_runtime::observation::direct_usage::DirectUsageReportPort;
 use crate::server::remote::bundle::{BundleInstaller, SystemBundleClock, fixture};
 
 struct CertificateAuthority {
@@ -70,30 +66,6 @@ struct Peer {
     rpcs: Arc<AtomicUsize>,
     reports: Arc<StdMutex<Vec<ReportUsageBatchRequest>>>,
     sync_requests: Arc<StdMutex<Vec<SyncConfigRequest>>>,
-    loss_reports: Arc<StdMutex<Vec<ReportLossEvidenceRequest>>>,
-    loss_response: Arc<StdMutex<Option<ReportLossEvidenceResponse>>>,
-}
-
-#[tonic::async_trait]
-impl GatewayLossReport for Peer {
-    async fn report_loss_evidence(
-        &self,
-        request: Request<ReportLossEvidenceRequest>,
-    ) -> Result<Response<ReportLossEvidenceResponse>, Status> {
-        self.authenticate(&request)?;
-        let request = request.into_inner();
-        let response = self
-            .loss_response
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or_else(|| ReportLossEvidenceResponse {
-                control_epoch: request.control_epoch.clone(),
-                batch_id: request.batch_id.clone(),
-            });
-        self.loss_reports.lock().unwrap().push(request);
-        Ok(Response::new(response))
-    }
 }
 
 impl Peer {
@@ -198,8 +170,6 @@ struct TestConnection {
     token_receipts: Arc<StdMutex<Vec<(String, bool)>>>,
     reports: Arc<StdMutex<Vec<ReportUsageBatchRequest>>>,
     sync_requests: Arc<StdMutex<Vec<SyncConfigRequest>>>,
-    loss_reports: Arc<StdMutex<Vec<ReportLossEvidenceRequest>>>,
-    loss_response: Arc<StdMutex<Option<ReportLossEvidenceResponse>>>,
     server: tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
     _incoming: mpsc::Sender<Result<DuplexStream, io::Error>>,
 }
@@ -233,8 +203,6 @@ async fn connect(
     let rpcs = Arc::new(AtomicUsize::new(0));
     let reports = Arc::new(StdMutex::new(Vec::new()));
     let sync_requests = Arc::new(StdMutex::new(Vec::new()));
-    let loss_reports = Arc::new(StdMutex::new(Vec::new()));
-    let loss_response = Arc::new(StdMutex::new(None));
     let peer = Peer {
         response,
         expected_token: expected_token.clone(),
@@ -242,15 +210,12 @@ async fn connect(
         rpcs: rpcs.clone(),
         reports: reports.clone(),
         sync_requests: sync_requests.clone(),
-        loss_reports: loss_reports.clone(),
-        loss_response: loss_response.clone(),
     };
     let server = tokio::spawn(
         Server::builder()
             .tls_config(ServerTlsConfig::new().identity(Identity::from_pem(&leaf.0, &leaf.1)))
             .unwrap()
-            .add_service(GatewayControlServer::new(peer.clone()))
-            .add_service(GatewayLossReportServer::new(peer))
+            .add_service(GatewayControlServer::new(peer))
             .serve_with_incoming(ReceiverStream::new(streams)),
     );
     let connections = Arc::new(AtomicUsize::new(0));
@@ -529,7 +494,7 @@ async fn shared_usage_adapter_preserves_wire_records_and_rotates_credentials() {
         .unwrap();
     client.sync_config(sync).await.unwrap();
 
-    let envelope = b"original WAL envelope\0\xff".to_vec();
+    let envelope = b"original usage envelope\0\xff".to_vec();
     let request = ReportUsageBatchRequest {
         instance: Some(InstanceIdentity {
             namespace: "default".into(),
@@ -566,10 +531,22 @@ async fn shared_usage_adapter_preserves_wire_records_and_rotates_credentials() {
             through_sequence: 7,
         }],
     };
-    assert!(reporting.report_usage_batch(request.clone()).await.unwrap() == expected);
+    assert!(
+        reporting
+            .report_direct_usage_batch(request.clone())
+            .await
+            .unwrap()
+            == expected
+    );
     directory.replace("token", b"projected-v2\n");
     *connection.expected_token.lock().unwrap() = Some("Bearer projected-v2".into());
-    assert!(reporting.report_usage_batch(request.clone()).await.unwrap() == expected);
+    assert!(
+        reporting
+            .report_direct_usage_batch(request.clone())
+            .await
+            .unwrap()
+            == expected
+    );
     assert!(*connection.reports.lock().unwrap() == vec![request.clone(), request.clone()]);
     assert_eq!(connection.connections.load(Ordering::SeqCst), 1);
     assert_eq!(connection.rpcs.load(Ordering::SeqCst), 3);
@@ -582,16 +559,26 @@ async fn shared_usage_adapter_preserves_wire_records_and_rotates_credentials() {
     }
 
     directory.replace("token", b"projected-v1");
-    assert!(reporting.report_usage_batch(request.clone()).await.is_err());
+    assert!(
+        reporting
+            .report_direct_usage_batch(request.clone())
+            .await
+            .is_err()
+    );
     assert_eq!(connection.rpcs.load(Ordering::SeqCst), 4);
     assert_eq!(connection.reports.lock().unwrap().len(), 2);
     assert!(!connection.token_receipts.lock().unwrap().last().unwrap().1);
     directory.replace("token", b"invalid token");
-    assert!(reporting.report_usage_batch(request.clone()).await.is_err());
+    assert!(
+        reporting
+            .report_direct_usage_batch(request.clone())
+            .await
+            .is_err()
+    );
     assert_eq!(connection.rpcs.load(Ordering::SeqCst), 4);
     directory.replace("token", b"projected-v2");
     directory.replace("ca.pem", b"invalid replacement CA");
-    assert!(reporting.report_usage_batch(request).await.is_err());
+    assert!(reporting.report_direct_usage_batch(request).await.is_err());
     assert!(management.inner.connection.lock().await.is_none());
     assert_eq!(connection.rpcs.load(Ordering::SeqCst), 4);
     assert_eq!(connection.connections.load(Ordering::SeqCst), 1);
@@ -611,11 +598,5 @@ async fn shared_usage_adapter_preserves_wire_records_and_rotates_credentials() {
     );
 }
 
-#[path = "tls_tests/lifecycle.rs"]
-mod lifecycle;
-
 #[path = "tls_tests/tier2_lifecycle.rs"]
 mod tier2_lifecycle;
-
-#[path = "loss_tests.rs"]
-mod loss_tests;

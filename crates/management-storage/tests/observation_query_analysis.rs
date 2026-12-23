@@ -1,4 +1,4 @@
-//! Compare the production analysis ports using the original Gateway WAL.
+//! Compare the production analysis ports using the original Gateway usage.
 //! Each adapter must spend its own signed cursors and scope tokens.
 use hiroute_domain::*;
 use serde_json::{Value, json};
@@ -231,49 +231,49 @@ async fn compare(scenario: Scenario) {
 }
 
 #[tokio::test]
-#[ignore = "requires the retained T95 WAL capture"]
+#[ignore = "requires the retained T95 direct usage capture"]
 async fn local_browse() {
     exercise(Fixture::local(), Scenario::Browse).await;
 }
 
 #[tokio::test]
-#[ignore = "requires the retained T95 WAL capture"]
+#[ignore = "requires the retained T95 direct usage capture"]
 async fn local_money() {
     exercise(Fixture::local(), Scenario::Money).await;
 }
 
 #[tokio::test]
-#[ignore = "requires the retained T95 WAL capture"]
+#[ignore = "requires the retained T95 direct usage capture"]
 async fn local_lifecycle() {
     exercise(Fixture::local(), Scenario::Lifecycle).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires isolated PostgreSQL and the retained T95 WAL capture"]
+#[ignore = "requires isolated PostgreSQL and the retained T95 direct usage capture"]
 async fn pg_browse() {
     compare(Scenario::Browse).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires isolated PostgreSQL and the retained T95 WAL capture"]
+#[ignore = "requires isolated PostgreSQL and the retained T95 direct usage capture"]
 async fn pg_money() {
     compare(Scenario::Money).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires isolated PostgreSQL and the retained T95 WAL capture"]
+#[ignore = "requires isolated PostgreSQL and the retained T95 direct usage capture"]
 async fn pg_lifecycle() {
     compare(Scenario::Lifecycle).await;
 }
 
 #[tokio::test]
-#[ignore = "requires the retained T95 WAL capture"]
+#[ignore = "requires the retained T95 direct usage capture"]
 async fn local_lease() {
     exercise(Fixture::local(), Scenario::Lease).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires isolated PostgreSQL and the retained T95 WAL capture"]
+#[ignore = "requires isolated PostgreSQL and the retained T95 direct usage capture"]
 async fn pg_lease() {
     compare(Scenario::Lease).await;
 }

@@ -2,8 +2,9 @@
 
 use std::sync::Arc;
 
-use super::{UsageDelivery, UsageService};
-use crate::server::core_runtime::observation::wal::reporter::ReportGeneration;
+use super::UsageService;
+use crate::server::core_runtime::observation::direct_usage::DirectUsageBuffer;
+use crate::server::core_runtime::observation::direct_usage::ReportGeneration;
 use async_trait::async_trait;
 use hiroute_control_protocol::v1::{
     DeletionBarrier, DeletionCursor, DeletionPage, InstanceIdentity, RejectionReason,
@@ -106,9 +107,9 @@ impl SyncConfigClient {
         })
     }
 
-    pub(super) fn usage_service(&self, delivery: UsageDelivery) -> UsageService {
+    pub(super) fn usage_service(&self, buffer: Arc<DirectUsageBuffer>) -> UsageService {
         UsageService {
-            delivery,
+            buffer,
             channel: self.channel.clone(),
             identity: self.identity.clone(),
             generations: self.report_generation.subscribe(),

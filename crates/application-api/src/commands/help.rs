@@ -236,9 +236,7 @@ pub(super) fn examples(command_id: &str, joined_path: &str) -> Vec<String> {
     if command_id == "sessions.status" {
         return vec![
             example(command_id, joined_path),
-            "hiroute sessions status --tier1-loss --non-interactive --output json".into(),
             "hiroute sessions status --tier2-coverage --non-interactive --output json".into(),
-            "hiroute sessions status --request-file tier1-loss-page.json --output json".into(),
             "hiroute sessions status --request-file tier2-coverage.json --output json".into(),
         ];
     }

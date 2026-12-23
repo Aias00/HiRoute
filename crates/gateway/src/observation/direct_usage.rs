@@ -6,8 +6,9 @@ mod record;
 #[path = "direct_usage/reporter.rs"]
 mod reporter;
 pub use metrics::DirectUsageMetrics;
+pub(crate) use reporter::ReporterDrain;
 pub(crate) use reporter::run_direct_reporter_with_drain;
-pub use reporter::{DirectUsageReportPort, ReportErrorKind};
+pub use reporter::{DirectUsageReportPort, ReportErrorKind, ReportGeneration, ReportUnavailable};
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

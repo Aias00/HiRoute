@@ -15,8 +15,7 @@ pub struct Tier2HolderGrant {
 
 impl PgTier2Store {
     /// Materialize a holder grant from a freshly TokenReview-verified workload.
-    /// Direct delivery has no WAL claim or volume identity to preload, so the
-    /// verified workload tuple is the complete durable authorization boundary.
+    /// The verified workload tuple is the complete durable authorization boundary.
     pub async fn ensure_direct_holder_grant(
         &self,
         instance: &InstanceIdentity,
@@ -52,16 +51,11 @@ impl PgTier2Store {
         &self,
         grants: Vec<Tier2HolderGrant>,
         revoked: Vec<String>,
-        replace_managed: bool,
     ) -> Result<(), Error> {
         let store = self.clone();
         self.snapshots
             .control_repository()
-            .run(move |_| async move {
-                Ok(store
-                    .install_grant_policy(&grants, &revoked, replace_managed)
-                    .await)
-            })
+            .run(move |_| async move { Ok(store.install_grant_policy(&grants, &revoked).await) })
             .map_err(storage)?
     }
     /// Operator-owned policy only. Omitting a grant does not revoke another
@@ -71,27 +65,14 @@ impl PgTier2Store {
         grants: &[Tier2HolderGrant],
         revoked: &[String],
     ) -> Result<(), Error> {
-        self.install_grant_policy(grants, revoked, false).await
-    }
-
-    /// The single live WAL authority owner supplies the complete active set.
-    /// Static policy uses explicit IDs and does not replace the managed set.
-    pub async fn replace_managed_holder_grants(
-        &self,
-        grants: &[Tier2HolderGrant],
-    ) -> Result<(), Error> {
-        self.install_grant_policy(grants, &[], true).await
+        self.install_grant_policy(grants, revoked).await
     }
 
     async fn install_grant_policy(
         &self,
         grants: &[Tier2HolderGrant],
         revoked: &[String],
-        replace_managed: bool,
     ) -> Result<(), Error> {
-        if replace_managed && !self.managed_capture {
-            return Err(Error::Unauthorized);
-        }
         let mut db = self.pool.get().await.map_err(storage)?;
         let tx = db.transaction().await.map_err(storage)?;
         tx.batch_execute("SET LOCAL synchronous_commit=on")
@@ -107,52 +88,7 @@ impl PgTier2Store {
             tx.execute("INSERT INTO observation_tier2_revoked(workspace,control_epoch,authorization_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING", &[&self.workspace.as_str(),&self.epoch,id]).await.map_err(storage)?;
             tx.execute("UPDATE observation_tier2_grant SET revoked=true WHERE workspace=$1 AND control_epoch=$2 AND authorization_id=$3", &[&self.workspace.as_str(),&self.epoch,id]).await.map_err(storage)?;
         }
-        if replace_managed {
-            let active_ids: Vec<_> = grants
-                .iter()
-                .map(|grant| grant.authorization_id.as_str())
-                .collect();
-            let retired = tx
-                .query(
-                    "SELECT DISTINCT authorization_id FROM observation_tier2_grant
-                     WHERE workspace=$1 AND control_epoch=$2 AND NOT revoked
-                       AND authorization_id LIKE 'managed-wal:%'
-                       AND NOT (authorization_id = ANY($3::text[]))",
-                    &[&self.workspace.as_str(), &self.epoch, &active_ids],
-                )
-                .await
-                .map_err(storage)?;
-            for row in retired {
-                self.retire_managed_grant(&tx, row.get(0)).await?;
-            }
-        }
         for grant in grants {
-            if self.managed_capture && !replace_managed {
-                // Keep old immutable bindings on holder replacement, but
-                // withdraw their write authority across management replicas.
-                let replaced = tx
-                    .query(
-                        "SELECT DISTINCT authorization_id FROM observation_tier2_grant
-                     WHERE workspace=$1 AND control_epoch=$2 AND NOT revoked
-                       AND authorization_id LIKE 'managed-wal:%'
-                       AND authorization_id<>$3 AND (claim_uid=$4 OR
-                           (namespace=$5 AND pod_name=$6 AND pod_uid=$7))",
-                        &[
-                            &self.workspace.as_str(),
-                            &self.epoch,
-                            &grant.authorization_id,
-                            &grant.claim_uid,
-                            &grant.namespace,
-                            &grant.pod_name,
-                            &grant.pod_uid,
-                        ],
-                    )
-                    .await
-                    .map_err(storage)?;
-                for old in replaced {
-                    self.retire_managed_grant(&tx, old.get(0)).await?;
-                }
-            }
             let mut channels = grant
                 .channels
                 .iter()
@@ -189,13 +125,6 @@ impl PgTier2Store {
         }
         tx.commit().await.map_err(storage)
     }
-
-    async fn retire_managed_grant(&self, tx: &Transaction<'_>, id: &str) -> Result<(), Error> {
-        mark_replaced(tx, self.workspace.as_str(), &self.epoch, id, None).await?;
-        tx.execute("UPDATE observation_tier2_grant SET revoked=true WHERE workspace=$1 AND control_epoch=$2 AND authorization_id=$3",
-            &[&self.workspace.as_str(), &self.epoch, &id]).await.map_err(storage)?;
-        Ok(())
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -225,10 +154,10 @@ pub(super) async fn bind(
             if process != instance.process_epoch {
                 mark_replaced(tx, workspace, epoch, &grant.authorization_id, Some(channel)).await?;
                 // Keep the old tuple reserved and readable as a retired stream.
-                // Only the new process can claim the mount's active slot.
+                // Only the new process can claim the workload's active slot.
                 let retired =
                     CanonicalDigest::of(&(&grant.authorization_id, process)).map_err(storage)?;
-                let retired = format!("retired-wal:{retired}");
+                let retired = format!("retired-direct:{retired}");
                 let args: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[
                     &workspace,
                     &epoch,

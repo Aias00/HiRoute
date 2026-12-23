@@ -7,8 +7,7 @@ use std::io::Read;
 use hiroute_application_api::{
     AgentPlanId, ClientEmptyRequestV1, ErrorCode, ModelSwitchFilter, ObservationReadIntentV2,
     ObservationReadRequestV2, ObservationValueReportOptionsV2, SessionContentModeV1,
-    SessionListRequestV1, SessionLookupV1, Tier1LossQueryV1, Tier2CoverageQueryV1, ValueGroupByV1,
-    ValuePeriodV1,
+    SessionListRequestV1, SessionLookupV1, Tier2CoverageQueryV1, ValueGroupByV1, ValuePeriodV1,
 };
 use serde_json::Value;
 
@@ -20,9 +19,6 @@ use crate::request_input::{MAX_REQUEST_BYTES, RequestInput, valid_positional};
 pub(super) fn session_status(options: &[String]) -> Result<Value, ErrorCode> {
     if options.is_empty() {
         return Ok(serde_json::json!({}));
-    }
-    if options == ["--tier1-loss"] {
-        return serde_json::to_value(Tier1LossQueryV1::default()).map_err(|_| ErrorCode::Internal);
     }
     if options == ["--tier2-coverage"] {
         return session_status_payload(serde_json::json!({"view":"tier2_coverage"}));
@@ -38,8 +34,7 @@ fn session_status_payload(value: Value) -> Result<Value, ErrorCode> {
         }
         serde_json::to_value(request).map_err(|_| ErrorCode::Internal)
     } else if value.get("view").is_some() {
-        let request = crate::request_input::deserialize::<Tier1LossQueryV1>(value)?;
-        serde_json::to_value(request).map_err(|_| ErrorCode::Internal)
+        Err(ErrorCode::InvalidArguments)
     } else {
         let request = crate::request_input::deserialize::<ClientEmptyRequestV1>(value)?;
         serde_json::to_value(request).map_err(|_| ErrorCode::Internal)
@@ -447,58 +442,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tier1_loss_status_is_explicit_and_keeps_legacy_empty_input() {
-        assert_eq!(session_status(&[]).unwrap(), json!({}));
-        assert_eq!(session_status_payload(json!({})).unwrap(), json!({}));
-        let initial = session_status(&["--tier1-loss".into()]).unwrap();
-        assert_eq!(initial["view"], "tier1_loss_alerts");
-        let continuation = json!({
-            "view": "tier1_loss_alerts",
-            "after": {"control_epoch":"control-a", "registration_id":17}
-        });
-        assert_eq!(
-            session_status_payload(continuation.clone()).unwrap(),
-            continuation
-        );
-        for invalid in [
-            json!({"after":{"control_epoch":"control-a","registration_id":17}}),
-            json!({"view":"tier1_loss_alerts","extra":true}),
-            json!({"view":"tier1_loss_alerts","after":{"control_epoch":"control-a","registration_id":17,"extra":true}}),
-            json!({"view":"future_status"}),
-        ] {
-            assert_eq!(
-                session_status_payload(invalid),
-                Err(ErrorCode::InvalidArguments)
-            );
-        }
-        for options in [
-            vec!["--tier1-loss".into(), "--tier1-loss".into()],
-            vec!["--tier1-loss".into(), "--request-stdin".into()],
-        ] {
-            assert_eq!(session_status(&options), Err(ErrorCode::InvalidArguments));
-        }
-    }
-
-    #[test]
-    fn tier1_loss_status_reads_strict_continuations_from_request_files() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("tier1-loss.json");
-        let request = json!({
-            "view":"tier1_loss_alerts",
-            "after":{"control_epoch":"control-a","registration_id":17}
-        });
-        std::fs::write(&path, serde_json::to_vec(&request).unwrap()).unwrap();
-        let options = ["--request-file".into(), path.to_string_lossy().into_owned()];
-        assert_eq!(session_status(&options).unwrap(), request);
-        std::fs::write(
-            &path,
-            br#"{"view":"tier1_loss_alerts","view":"tier1_loss_alerts"}"#,
-        )
-        .unwrap();
-        assert_eq!(session_status(&options), Err(ErrorCode::InvalidArguments));
-    }
-
-    #[test]
     fn tier2_coverage_status_is_explicit_bounded_and_does_not_change_legacy_status() {
         assert_eq!(session_status(&[]).unwrap(), json!({}));
         assert_eq!(
@@ -534,7 +477,6 @@ mod tests {
         }
         for options in [
             vec!["--tier2-coverage".into(), "--tier2-coverage".into()],
-            vec!["--tier2-coverage".into(), "--tier1-loss".into()],
             vec!["--tier2-coverage".into(), "--request-stdin".into()],
             vec!["--tier2-coverage".into(), "--limit".into(), "200".into()],
         ] {

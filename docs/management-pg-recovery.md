@@ -393,12 +393,12 @@ retry with the same receipts replays the committed result without comparing Redi
 with its pre-service balances, because valid requests may have changed them.
 
 After `sync_ready`, the deployment owner opens admission on the target alone,
-binds management to it with matching protection keys and new-epoch WAL
-registrations, and redirects Gateway traffic. A warm Gateway receives a full
+binds management to it with matching protection keys and authenticated new-epoch process
+confirmation, and redirects Gateway traffic. A warm Gateway receives a full
 bundle, predecessor transition and mirror reset. Reporting resumes per
 authenticated process after confirmed sync. The receiver holds the PG admission
 lock through the existing durable commit. Retain both generation receipts and
-watermarks with the actual Gateway/WAL and supplier evidence.
+watermarks with the actual Gateway and supplier evidence.
 
 中文操作要点：使用实际业务库的完整 T17 包、独立清单摘要、现役代次和空的隔离目标库。
 先排尽旧连接及发送中的 ACK，再执行 `prepare` 并保管计划。Redis、补偿和观察查询
@@ -426,7 +426,7 @@ listeners and holds T16's existing shared session lock. All shared serving-pool
 backends also hold that lock until closure. The lifetime lease uses one dedicated
 TLS session per process, leaving the configured request-pool capacity usable even
 at pool size one. A persistent freeze closes subsequent
-PG checkouts, including direct usage, loss and body metadata paths. The foreground
+PG checkouts, including direct usage and body metadata paths. The foreground
 then pauses Console/LocalControl admission, stops maintenance, gracefully joins
 the real TLS RPC server and its already admitted responses, closes the console,
 waits for admitted in-process and socket calls, drains repository queued/active

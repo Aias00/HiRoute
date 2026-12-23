@@ -335,13 +335,6 @@ impl ObservationQueryPort for PgObservationStore {
     fn get_value(&self, _: &WorkspaceId, _: &ValueQueryV1) -> Result<ValueViewV1, Error> {
         Err(Error::Unavailable)
     }
-    fn tier1_loss_alerts(
-        &self,
-        workspace: &WorkspaceId,
-        query: &Tier1LossQueryV1,
-    ) -> Result<Tier1LossPageV1, Error> {
-        self.loss_page(workspace, query)
-    }
     fn tier2_coverage(
         &self,
         reader: &ObservationReaderContext,

@@ -287,15 +287,6 @@ impl ObservationQueryService {
         self.port.get_value(&principal.workspace_id, query)
     }
 
-    pub fn tier1_loss_alerts(
-        &self,
-        principal: &ObservationPrincipalV1,
-        query: &hiroute_domain::Tier1LossQueryV1,
-    ) -> Result<hiroute_domain::Tier1LossPageV1, ObservationQueryError> {
-        require(principal, ObservationCapabilityV1::ReadFacts)?;
-        self.port.tier1_loss_alerts(&principal.workspace_id, query)
-    }
-
     pub fn tier2_coverage(
         &self,
         principal: &ObservationPrincipalV1,

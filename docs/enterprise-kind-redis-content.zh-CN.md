@@ -1,12 +1,12 @@
 # 本地 kind 启用 Gateway Redis 内容加密
 
 本手册的示例目标为 `kind-hiroute-example` 的 `hiroute-system` namespace、`enterprise/main`
-工作区及现有两副本 `OnDelete` Gateway。新集群按[企业 Kubernetes 启动手册](enterprise-kubernetes.zh-CN.md)
+工作区及现有两副本 Direct Gateway Deployment。新集群按[企业 Kubernetes 启动手册](enterprise-kubernetes.zh-CN.md)
 部署。切换复用 Gateway 的 `--redis-content-key-file`，为共享 AgentHistory 主记录和 prepared
 记录启用 AES-256-GCM。Redis 密码、CA、管理端根密钥、会话 HMAC、账本及额度沿用原配置。
 
-使用前按受信部署清单修改[示例配置](../deploy/kubernetes/local-kind/wal-registration.json)中的
-context、namespace、workspace 和最少生产者数量，并让下面的环境变量与配置一致。
+使用前按受信部署清单核对实际 context、namespace、workspace 和 Gateway Deployment。
+工具按 Deployment／ReplicaSet 所有权发现动态 Pod，不要求卷或生产者登记配置。
 
 ## 先判断是否可以接续
 
@@ -22,7 +22,7 @@ AgentHistory 主记录及 prepared 记录，包含旧控制代。工具保留原
 有效期，单位毫秒。评估期间正在写入的缓存可能变化，最终以围栏内的重新评估为准。
 
 - `main` 或 `prepared` 大于零时，继续沿用当前模式，保持原客户端的接续能力。
-  若当前是明文且历史仍需接续，暂停本次切换，保留原密钥配置及原卷。由历史所有者决定
+  若当前是明文且历史仍需接续，暂停本次切换，保留原密钥配置。由历史所有者决定
   是否需要另行交付并验证能保留原地址、历史、交付证据和 TTL 的原位转换。
 - 只有历史所有者确认现存历史已无接续需求，才可选择等待其按原 TTL 自然过期。
   等待可能造成旧客户端丧失原有的上下文或接续证据，由历史所有者确定能否接受。
@@ -32,16 +32,12 @@ AgentHistory 主记录及 prepared 记录，包含旧控制代。工具保留原
 
 ## 固定目标、保管密钥并预览
 
-把本次切换排在[非 root 迁移](enterprise-kind-permissions.zh-CN.md#3-gateway-逐-ordinal-迁移)
-完成之后。先核对 Management 和两个 Gateway 的目标运行身份、原卷、WAL 授权与持久 ACK，
-以及适用的 managed Tier 2 holder 重载证据。执行该窗口的 `perm finish` 后，确认模板和
-实际 Pod 均无临时调度门，再保存本次 Redis 预检的基线。在 Redis 窗口内冻结权限迁移和
-镜像替换。权限变更需另开窗口。
+先核对 Management 和两个 Gateway 的非 root 身份、完整配置确认及正常用量投递。
+在本次窗口冻结镜像、权限与其他模板变更，保存 Deployment 和实际 Pod 的启动基线。
 
 从可信执行主机运行，复用已授权的 kubeconfig、Redis 运维账户和私有 CA/密码文件。
 账户需能读取实际 TLS 主库的 `ROLE`、目标 DB 的 `SCAN` 和 `PTTL`。根据旧 Gateway
-仍在服务时的受信部署记录核对原 Redis URL、DB、前缀和工作区，保存原目标摘要。权限迁移后
-两台必须仍连接该目标。若指向新主库、DB、前缀，或旧目标的连续性证据缺失，暂停切换。
+仍在服务时的受信部署记录核对原 Redis URL、DB、前缀和工作区，保存原目标摘要。两台必须仍连接该目标。若指向新主库、DB、前缀，或旧目标的连续性证据缺失，暂停切换。
 工具使用 URL 中的 TLS 主机名验证证书。需要端口转发时，由运维所有者核对实际转发路径
 仍通往原主库及 DB，在预览、应用及回退间保持该绑定，并在每次重连后重新核对。
 
@@ -67,14 +63,15 @@ export KUBE_CONTEXT=kind-hiroute-example NS=hiroute-system WORKSPACE=enterprise/
 : "${LAUNCH_REVIEW:?填写已审阅的私有启动基线 JSON 路径}"
 k() { kubectl --context "$KUBE_CONTEXT" -n "$NS" "$@"; }
 rc() {
-  python3 scripts/enterprise_kind_redis_content.py --redis-access "$REDIS_ACCESS" \
-    --launch-review "$LAUNCH_REVIEW" "$@"
+  python3 scripts/enterprise_kind_redis_content.py \
+    --context "$KUBE_CONTEXT" --namespace "$NS" --workspace "$WORKSPACE" \
+    --redis-access "$REDIS_ACCESS" --launch-review "$LAUNCH_REVIEW" "$@"
 }
 ```
 
 启动基线由部署所有者审阅并保存在私有文件中，在整个切换期间使用同一份内容。
 
-- 从 `perm finish` 后的原 StatefulSet 记录 `controller_uid` 和 `template_sha256`。
+- 从当前 Deployment 记录 `controller_uid` 和 `template_sha256`。
   摘要输入为 `.spec.template`，若 `.spec.template.spec.volumes` 为空则移除该字段。
   `target_sha256` 的输入是旧部署的 `[Redis URL, 前缀, 工作区]`。两个摘要都用
   `hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()`。
@@ -91,7 +88,7 @@ rc() {
 ```json
 {
   "controller_uid": "REVIEWED_CONTROLLER_UID",
-  "template_sha256": "REVIEWED_POST_PERMISSIONS_TEMPLATE_SHA256",
+  "template_sha256": "REVIEWED_DEPLOYMENT_TEMPLATE_SHA256",
   "target_sha256": "REVIEWED_ORIGINAL_REDIS_TARGET_SHA256",
   "launch": {
     "image": "REVIEWED_GATEWAY_IMAGE_REFERENCE",
@@ -108,7 +105,7 @@ rc() {
 按实际部署填写以上值，文件权限使用 `0600`。脚本用 Pod 内的 `sh`、`readlink`、`awk`、
 `id` 和 `sha256sum` 核对容器 PID 1 的可执行路径、运行 UID 和 NUL 分隔参数的摘要。
 密钥和原始进程参数留在容器内。核对覆盖 Redis 参数、Pod 名称、UID、namespace、
-ServiceAccount、WAL 和 managed Tier 2 参数。包装器须以 `exec` 启动 `hirouted` 并保留模板参数。
+ServiceAccount 和 managed Tier 2 参数。包装器须以 `exec` 启动 `hirouted` 并保留模板参数。
 脚本支持参数中的字面值、所需 ConfigMap 值和 Pod 身份字段的 Downward API 引用。
 遇到未预期的镜像入口、额外的参数变换、Pod 模板差异或缺少审阅证据时保留原模式。
 
@@ -116,10 +113,9 @@ ServiceAccount、WAL 和 managed Tier 2 参数。包装器须以 `exec` 启动 `
 rc preview
 ```
 
-把预览中的两份 `wal_claim_uids` 与现有 WAL 登记证据核对。脚本采用仓库的本地
-kind profile，核对两份独占 Bound PVC 和 `OnDelete` 策略。独立记录目标控制器和
-原 holder。由已有的 Secret 管理渠道准备同 namespace 的不可变 Secret
-`hiroute-redis-content-key`，其中唯一供 Gateway 挂载的条目是 `content.key`。
+核对预览中的当前 Deployment、两个实际 Pod 与原 Redis 目标。由既有 Secret 管理渠道
+准备同 namespace 的不可变 Secret `hiroute-redis-content-key`，唯一供 Gateway
+挂载的条目是 `content.key`。
 材料为独立随机的 32 字节密钥，用 64 个十六进制字符编码，可带一个末尾 LF 或 CRLF。
 保管同一份密钥以供恢复。通过密钥文件导入，避免将其传入命令参数、环境变量、
 配置图、日志或证据。若采用 kubectl，可由 Secret 所有者在目标名称尚不存在时执行：
@@ -136,73 +132,46 @@ Secret 已存在时，核对其来源、用途和不可变属性。保留原对�
 
 ## 在维护围栏内切换
 
-由运维所有者同时暂停两台的业务入口，排空已接收请求、长流、prepared 写入及 WAL
-在途操作。持续阻止直连 Pod、既有 port-forward、其他进程或副本向同一 Redis
-范围写入历史。冻结会替换 Pod、改写 StatefulSet、切换密钥或执行 Redis 恢复的部署自动化。
-`--writers-fenced` 表示运维所有者已实际完成这些步骤，脚本无法从 Kubernetes Ready 或
-Redis 空扫描证明外部围栏。两个窗口中的任意一个失去围栏时，保留当前配置并重新核实。
-
-先准备[原 WAL 卷接管流程](enterprise-wal-local-kind.zh-CN.md#2-保持静态接收逐台接管原卷)。
-使用静态授权时，按该手册在旧 holder 尚在时保存预检基线并暂存登记指针。已启用 v2 时，
-按同一手册的 v2 接管流程暂停 watcher 并准备受信接管证明。保留原控制器、PVC、
-生产者、注册指针和回执。预览旧缓存后再进入正式围栏，避免仅为等待缓存过期而停掉业务。
+由运维所有者暂停所有业务入口及直连写入，排尽请求、长流和 prepared 写入，并核对
+Direct 用量队列已提交。持续阻止其他进程向同一 Redis 范围写历史，冻结部署自动化。
+`--writers-fenced` 表示这些步骤已实际完成；Ready 或空扫描不能证明外部围栏。
+Direct 用量只在内存保留，替换不能恢复未确认数据。
 
 ```sh
 rc enable
 : "${ENABLE_CONFIRM:?填写本次 enable 预览返回的 confirmation}"
 rc enable --apply --writers-fenced --confirm "$ENABLE_CONFIRM"
-```
-
-预览无变更。应用前重新评估 Redis，并绑定 StatefulSet UID、部署代、模板、两个进程身份、
-原 PVC UID 和 Secret UID。JSON Patch 使用对象 UID 与 resourceVersion 作 CAS。
-`enable` 只暂存密钥参数、独立 Secret 投影和本次记录，原有两个 Pod 仍使用旧模板。
-在业务围栏内逐个替换 Pod，维持原 PVC 和正常终止宽限期。每个 ordinal 在旧 holder
-离场前运行 WAL 接管预检并保存 before-file。在替换和登记时使用同一份 before-file
-及独立可信的 takeover 摘要，依 WAL 手册
-完成受信接管、授权加载和适用 Tier 2 holder 重新加载，再更换另一个 ordinal。
-第一次替换至两个 Pod 模式一致之间保留全局业务围栏，允许原 WAL 上报和管理操作。
-把仍需真实业务请求证明的持久 ACK、历史接续和 Tier 2 核对留到两个 Pod 均验证通过之后。
-原轮次中的 WAL 积压可先使用既有的只读回执及持久前缀证据核查。
-
-```sh
+k rollout status deployment/hiroute-gateway --timeout=5m
 rc verify
 rc complete
 : "${COMPLETE_CONFIRM:?填写本次 complete 预览返回的 confirmation}"
 rc complete --apply --writers-fenced --confirm "$COMPLETE_CONFIRM"
 ```
 
-`verify` 从两台 Ready Pod 核对原镜像摘要、实际 PID 1、同一 Redis 绑定、固定的不可变
-Secret UID、非 root 读权限与 Redis 健康，并复核两份原 WAL PVC。检查期间 Pod 或容器
-发生变化时重新预览。执行 `complete` 前，复核两台的 WAL 证据，决定是否结束
-可自动回退的窗口。`complete` 只标记切换已确认，仍要求围栏和零存量正文；此后才允许
-受控的测试请求。保持普通流量围栏，先向一台发起专用会话并由另一台以同一会话接续，
-然后换方向。核验完整主历史、可用的 prepared 或 delivered 证据、未新增 gap 和原卷的
-同 ID 持久 ACK，并核对适用的 Tier 2。只保存聚合结果，不保存正文、原始 Redis 回复
-或秘密。完成后，把同样的参数及挂载合入实际本地部署源，再恢复业务流量和部署自动化。
-任何自动化覆盖模板都可能使未来 Pod 使用错误模式。
+预览不变更部署。应用前重新扫描 Redis，绑定 Deployment UID、部署代、模板、当前 Pod／
+进程和 Secret UID，并以对象 UID／resourceVersion 执行 CAS。`enable` 添加密钥参数、
+Secret 投影和 pending 标记，Deployment 按自己的更新策略替换 Pod。整个滚动窗口
+保持业务围栏，避免明文与加密写入混用。新 Pod 通过身份验证重新同步，无需额外登记。
+
+`verify` 要求两个当前 Pod Ready、模式与模板一致，核对镜像、实际 PID 1、Redis 绑定、
+不可变 Secret、非 root 读权限及 Redis 健康。变化或超时后重读预览，不重复使用旧 confirmation。
+`complete` 要求零存量正文与围栏，仅把切换标为已确认。随后保持普通业务围栏，先做
+受控 A→B 与反向接续，核对完整历史、prepared／delivered 证据、gap、PG 用量和可选
+Tier 2。只保存脱敏计数和结论。将相同参数和挂载合入实际部署源后再恢复业务与自动化。
 
 ## 启用前回滚
 
-若仍处于 `pending` 且尚未产生加密正文，保留全局业务围栏。预览和应用回滚都要通过
-同样的 Redis 评估。Pod 因已知投影故障启动失败时，若原基线、模板、可确认的 Pod 身份、
-WAL 和历史条件仍成立，可以在围栏内回退 pending 模板。回滚只撤下本次专属参数、
-投影和标记，保留 Secret、原配置和 WAL。
+仅 pending 且未写入加密正文时可回滚，预览与应用仍要求相同的 Redis 空扫描和全局围栏。
 
 ```sh
 rc rollback
 : "${ROLLBACK_CONFIRM:?填写本次 rollback 预览返回的 confirmation}"
 rc rollback --apply --writers-fenced --confirm "$ROLLBACK_CONFIRM"
+k rollout status deployment/hiroute-gateway --timeout=5m
+rc verify
 ```
 
-按 WAL 指南逐个替换仍带加密挂载的 Pod，核对原 PVC UID、授权、历史生产者和持久
-回执。确认两台均为明文模式且 `rc verify` 通过，再恢复流量。若模板更新超时或状态
-不明，先运行 `rc preview` 查看当前模板和 Pod 模式。已变更的 Pod 仍按原卷接管处理。
-
-已确认启用或发现活跃正文时，自动降级关闭。保持现有加密模板和原密钥，留在围栏内排查
-投影、权限、Redis 连接或 WAL 接管。业务验证若已经写入了加密历史，保留这些记录，
-由历史所有者决定恢复路径。禁止通过重新生成 Secret、移除密钥、改前缀或清理 Redis
-来恢复可用性。这次切换仅影响现有 Gateway 后续共享正文的写入格式。Redis 的历史
-持久化文件和备份沿用各自的保留策略。
-
-旧工具签发的切换标记缺少模板和启动基线绑定。若实际环境已有这类标记，保留标记、
-模板和原密钥，交由部署及历史所有者在围栏内核实当前运行模式与恢复路径。
+回滚撤下本次参数、投影和标记，保留 Secret 与原配置。等待两个动态 Pod 均以原模式
+Ready 并验证通过后才恢复流量。结果不明时先运行 `rc preview`；不通过重新生成 Secret、
+移除密钥、改前缀或清空 Redis 修复。已确认启用或发现活跃正文后自动降级关闭，保留
+当前模板、原密钥和历史，由部署及历史所有者处理。Redis 自身持久化与备份沿用原策略。

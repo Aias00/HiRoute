@@ -626,7 +626,7 @@ async fn matches_committed_source(
 ) -> Result<bool, Error> {
     // A production request pins one source bundle. Its committed origin is the
     // narrow locator; later history/assessment growth is not a source lookup.
-    let row=tx.query_opt("SELECT e.record FROM tier1_event e JOIN tier1_stream s ON s.id=e.stream_id WHERE s.workspace=$1 AND s.control_epoch=$2 AND s.stream=1 AND e.request_id=$3 AND (s.loss_tolerant OR e.sequence<=s.through_sequence) AND octet_length(e.record)>0 ORDER BY e.stream_id,e.sequence LIMIT 1",&[&workspace,&epoch,&request]).await.map_err(storage)?;
+    let row=tx.query_opt("SELECT e.record FROM tier1_event e JOIN tier1_stream s ON s.id=e.stream_id WHERE s.workspace=$1 AND s.control_epoch=$2 AND s.stream=1 AND e.request_id=$3 AND e.sequence<=s.through_sequence AND octet_length(e.record)>0 ORDER BY e.stream_id,e.sequence LIMIT 1",&[&workspace,&epoch,&request]).await.map_err(storage)?;
     let Some(row) = row else { return Ok(false) };
     let bytes: Vec<u8> = row.get(0);
     let record = hiroute_control_protocol::v1::UsageRecord::decode(bytes.as_slice())

@@ -5,9 +5,9 @@ use hiroute_control_protocol::v1::BundleVersion;
 use hiroute_diagnostics::event::ObservationChannel;
 use hiroute_diagnostics::runtime::DiagnosticsPort;
 
+use super::direct_usage::ReportGeneration;
 use super::producer::{ChannelProducer, ObservationProducerIdentity};
 use super::tier2::LifecycleQueueSnapshot;
-use super::wal::reporter::ReportGeneration;
 use super::{
     ContentResourceSnapshot, GatewayObservation, ObservationFeedbackIdentityV1,
     ObservationRecordSink, PRODUCER_REVISION, stable_id,

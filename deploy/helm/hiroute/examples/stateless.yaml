@@ -1,12 +1,10 @@
 # Stateless Gateway overlay. Combine with a PostgreSQL example and the
 # workload credentials before promoting the release to serving.
 management:
-  walAuthority: direct
   tlsSecret: hiroute-management-tls
   caConfigMap: hiroute-management-ca
   rootsSecret: hiroute-management-roots
 gateway:
-  usageDelivery: direct
   replicas: 2
   directUsage:
     metricsPort: 0

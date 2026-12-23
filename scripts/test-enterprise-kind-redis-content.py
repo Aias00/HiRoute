@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import enterprise_kind_redis_content as cut
 
 
+PODS = ("hiroute-gateway-7bc4598c7-mx62q", "hiroute-gateway-7bc4598c7-pt9jv")
 PROFILE = {"workspace": "enterprise/main", "context": "example-kind", "namespace": "example"}
 ENDPOINT = "rediss://redis.example.invalid:6380/2"
 PREFIX = "example:"
@@ -32,19 +33,16 @@ def pod_spec():
             "name": "gateway", "command": ["/usr/local/bin/hirouted"], "image": "fixture-gateway",
             "args": ["--role", "gateway", "--redis-url", "$(REDIS_URL)",
                      "--redis-prefix=" + PREFIX, "--sync-workspace", PROFILE["workspace"],
-                     "--wal-directory", "/var/lib/hiroute/wal/records",
                      "--pod-name", "$(POD_NAME)", "--pod-uid=$(POD_UID)",
                      "--pod-namespace", "$(POD_NAMESPACE)", "--service-account", "$(SERVICE_ACCOUNT)"],
             "env": [
                 {"name": "REDIS_URL", "valueFrom": {"configMapKeyRef": {"name": "gateway-settings", "key": "url"}}},
-                {"name": "HIROUTE_WAL_REGISTRATION_FILE", "value": "/var/lib/hiroute/wal/current-producer.json"},
                 *({"name": name, "valueFrom": {"fieldRef": {"fieldPath": field}}}
                   for name, field in (("POD_NAME", "metadata.name"), ("POD_UID", "metadata.uid"),
                                       ("POD_NAMESPACE", "metadata.namespace"),
                                       ("SERVICE_ACCOUNT", "spec.serviceAccountName"))),
             ],
-            "volumeMounts": [{"name": "wal", "mountPath": "/var/lib/hiroute/wal"},
-                             {"name": "redis", "mountPath": "/run/redis", "readOnly": True}],
+            "volumeMounts": [{"name": "redis", "mountPath": "/run/redis", "readOnly": True}],
         }],
         "volumes": [{"name": "redis", "secret": {"secretName": "existing-redis"}}, {
             "name": "control", "projected": {"sources": [{"configMap": {"name": "existing-ca"}}]},
@@ -58,21 +56,18 @@ class FakeKube:
             "metadata": {"uid": "sts-uid", "resourceVersion": "1", "generation": 1,
                          "annotations": {"existing": "preserve"}},
             "spec": {
-                "replicas": 2, "updateStrategy": {"type": "OnDelete"},
-                "persistentVolumeClaimRetentionPolicy": {"whenDeleted": "Retain", "whenScaled": "Retain"},
-                "volumeClaimTemplates": [{"metadata": {"name": "wal"}}],
+                "replicas": 2, "strategy": {"type": "RollingUpdate"},
+                "selector": {"matchLabels": {"app": "gateway"}},
                 "template": {"metadata": {"labels": {"app": "gateway"}}, "spec": pod_spec()},
             },
         }
-        self.claims = {name: {"metadata": {"uid": "claim-" + name}, "status": {"phase": "Bound"}}
-                       for name in cut.PODS}
         self.secret = "immutable-secret"
         self.endpoint = ENDPOINT
         self.live_endpoint = ENDPOINT
         self.live_changes = {}
         self.wrapper_args = []
         self.review = self.reviewed_baseline()
-        self.pods = {name: self.new_pod(name, "original") for name in cut.PODS}
+        self.pods = {name: self.new_pod(name, "original") for name in PODS}
         self.patches = []
         self.execs = []
 
@@ -97,17 +92,17 @@ class FakeKube:
         if not injected:
             container["args"] += TIER2_ARGS
         self.review = self.reviewed_baseline()
-        self.pods = {name: self.new_pod(name, "original") for name in cut.PODS}
+        self.pods = {name: self.new_pod(name, "original") for name in PODS}
 
     def new_pod(self, name, generation):
         spec = copy.deepcopy(self.sts["spec"]["template"]["spec"])
         spec["nodeName"] = "worker-" + name[-1]
-        spec["volumes"].append({"name": "wal", "persistentVolumeClaim": {"claimName": "wal-" + name}})
         return {
             "metadata": {
                 "name": name, "uid": generation + "-" + name, "namespace": PROFILE["namespace"],
-                "ownerReferences": [{"controller": True, "kind": "StatefulSet",
-                                     "uid": "sts-uid", "name": cut.STATEFULSET}],
+                "labels": {"app": "gateway"},
+                "ownerReferences": [{"controller": True, "kind": "ReplicaSet",
+                                     "uid": "rs-uid", "name": cut.DEPLOYMENT + "-7bc4598c7"}],
             },
             "spec": spec,
             "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}],
@@ -117,12 +112,13 @@ class FakeKube:
         }
 
     def get(self, *resource):
-        if resource == ("statefulset", cut.STATEFULSET):
+        if resource == ("deployment", cut.DEPLOYMENT):
             return copy.deepcopy(self.sts)
         if resource == ("pods",):
             return {"items": copy.deepcopy(list(self.pods.values()))}
-        if resource[0] == "pvc":
-            return copy.deepcopy(self.claims[resource[1].removeprefix("wal-")])
+        if resource == ("replicasets",):
+            return {"items": [{"metadata": {"uid": "rs-uid", "ownerReferences": [
+                {"controller": True, "kind": "Deployment", "name": cut.DEPLOYMENT, "uid": "sts-uid"}]}}]}
         if resource == ("configmap", "gateway-settings"):
             return {"data": {"url": self.endpoint}}
         raise AssertionError(resource)
@@ -242,7 +238,7 @@ class CutoverTests(unittest.TestCase):
             self.stage("enable")
         self.assertFalse(self.kube.patches)
 
-    def test_enable_changes_only_candidate_fields_and_keeps_ondelete_pods(self):
+    def test_enable_changes_only_candidate_fields_until_deployment_rolls(self):
         before = copy.deepcopy(self.kube.sts["spec"])
         pods = copy.deepcopy(self.kube.pods)
         self.assertEqual(self.stage("enable")["decision"], "preview_only")
@@ -260,20 +256,20 @@ class CutoverTests(unittest.TestCase):
         self.assertEqual(self.kube.pods, pods)
         with self.assertRaises(cut.Refused):
             self.stage("verify")
-        self.restart(cut.PODS[0])
+        self.restart(PODS[0])
         with self.assertRaises(cut.Refused):
             self.stage("complete")
-        self.restart(cut.PODS[1])
+        self.restart(PODS[1])
         self.assertEqual(self.stage("verify")["decision"], "both_pods_match_template")
         self.assertTrue(all((pod, cut.KEY_FILE) in
                             {(name, args[-1]) for name, args in self.kube.execs if args[0] == "sh"}
-                            for pod in cut.PODS))
+                            for pod in PODS))
 
     def test_wrapper_keeps_image_entrypoint_and_managed_tier2_across_cutover(self):
         self.kube.use_wrapper()
         self.assertEqual(self.stage("preview")["decision"], "no_payload_cells_seen_requires_fenced_recheck")
         self.apply("enable")
-        for name in cut.PODS:
+        for name in PODS:
             self.restart(name)
         self.assertEqual(self.stage("verify")["decision"], "both_pods_match_template")
         self.apply("complete")
@@ -281,6 +277,17 @@ class CutoverTests(unittest.TestCase):
         self.assertNotIn("command", container)
         self.assertEqual(container["image"], "fixture-gateway")
         self.assertFalse(any(op["path"].endswith(("/command", "/image")) for op in self.kube.patches[0]))
+
+    def test_deployment_surge_and_generated_replacement_names_are_observed(self):
+        self.apply("enable")
+        new_names = ("hiroute-gateway-59d45f9c9-vn7jx", "hiroute-gateway-59d45f9c9-tpx8q")
+        self.kube.pods[new_names[0]] = self.kube.new_pod(new_names[0], "new")
+        self.assertEqual(len(self.stage("preview")["pods"]), 3)
+        with self.assertRaisesRegex(cut.Refused, "both Pods"):
+            self.stage("verify")
+        self.kube.pods = {name: self.kube.new_pod(name, "new") for name in new_names}
+        self.assertEqual(self.stage("verify")["pods"], {name: "encrypted" for name in new_names})
+        self.apply("complete")
 
     def test_direct_launch_still_allows_read_only_inspection_without_a_review(self):
         self.kube.review = None
@@ -297,7 +304,7 @@ class CutoverTests(unittest.TestCase):
         self.kube.use_wrapper()
         review = self.kube.review
         self.kube.review = None
-        with self.assertRaisesRegex(cut.Refused, "reviewed permissions"):
+        with self.assertRaisesRegex(cut.Refused, "reviewed launch"):
             self.stage("preview")
         self.kube.review = review
         launch = review["launch"]
@@ -305,7 +312,7 @@ class CutoverTests(unittest.TestCase):
         with self.assertRaisesRegex(cut.Refused, "entrypoint"):
             self.stage("enable")
         launch["entrypoint"] = [cut.WRAPPER]
-        statuses = self.kube.pods[cut.PODS[1]]["status"]["containerStatuses"]
+        statuses = self.kube.pods[PODS[1]]["status"]["containerStatuses"]
         statuses[0]["imageID"] = "sha256:" + "2" * 64
         with self.assertRaisesRegex(cut.Refused, "runtime image"):
             self.stage("enable")
@@ -314,7 +321,7 @@ class CutoverTests(unittest.TestCase):
 
     def test_wrapper_pid1_must_keep_identity_uid_and_tier2_arguments(self):
         self.kube.use_wrapper()
-        name = cut.PODS[0]
+        name = PODS[0]
         for change, reason in [
             ({"exe": cut.WRAPPER}, "PID 1 executable"),
             ({"uid": 0}, "non-root UID"),
@@ -334,10 +341,10 @@ class CutoverTests(unittest.TestCase):
         with self.assertRaisesRegex(cut.Refused, "permissions transition"):
             self.stage("enable")
         del spec["schedulingGates"]
-        self.kube.pods[cut.PODS[0]]["spec"]["securityContext"]["runAsUser"] = 0
+        self.kube.pods[PODS[0]]["spec"]["securityContext"]["runAsUser"] = 0
         with self.assertRaisesRegex(cut.Refused, "Pod launch differs"):
             self.stage("enable")
-        self.restart(cut.PODS[0])
+        self.restart(PODS[0])
         spec["containers"][0]["env"].append({"name": "NEW_SETTING", "value": "fixture"})
         with self.assertRaisesRegex(cut.Refused, "reviewed baseline"):
             self.stage("enable")
@@ -359,7 +366,7 @@ class CutoverTests(unittest.TestCase):
 
         def racing_exec(name, *args):
             reply = original(name, *args)
-            if name == cut.PODS[0] and args[:3] == ("sh", "-ec", cut.PID1_PROBE):
+            if name == PODS[0] and args[:3] == ("sh", "-ec", cut.PID1_PROBE):
                 self.kube.pods[name]["status"]["containerStatuses"][0]["restartCount"] += 1
             return reply
 
@@ -374,7 +381,7 @@ class CutoverTests(unittest.TestCase):
         self.assertEqual(self.stage("enable")["decision"], "stop_live_history_preserve_current_mode")
         self.redis.cells.clear()
         self.apply("enable")
-        name = cut.PODS[0]
+        name = PODS[0]
         self.restart(name)
         self.kube.live_changes[name] = {"drops_key": True}
         with self.assertRaisesRegex(cut.Refused, "PID 1 arguments"):
@@ -396,7 +403,7 @@ class CutoverTests(unittest.TestCase):
         token = self.stage("enable")["confirmation"]
         with self.assertRaisesRegex(cut.Refused, "fenced"):
             self.stage("enable", True, token)
-        self.restart(cut.PODS[0])
+        self.restart(PODS[0])
         with self.assertRaisesRegex(cut.Refused, "preview"):
             self.stage("enable", True, token, True)
         self.assertFalse(self.kube.patches)
@@ -430,38 +437,35 @@ class CutoverTests(unittest.TestCase):
             self.stage("enable")
         self.assertFalse(self.kube.patches)
 
-    def test_reversible_pending_rollback_preserves_template_and_claims(self):
+    def test_reversible_pending_rollback_preserves_template(self):
         original = copy.deepcopy(self.kube.sts["spec"])
-        claims = copy.deepcopy(self.kube.claims)
         self.apply("enable")
-        first = cut.PODS[0]
+        first = PODS[0]
         self.restart(first)
         self.kube.secret = None
         self.kube.pods[first]["status"]["conditions"][0]["status"] = "False"
         report = self.stage("rollback")
-        self.assertEqual(report["pods"], {first: "encrypted", cut.PODS[1]: "plain"})
+        self.assertEqual(report["pods"], {first: "encrypted", PODS[1]: "plain"})
         self.assertEqual(len(self.kube.patches), 1)
         self.stage("rollback", True, report["confirmation"], True)
         self.assertEqual(self.kube.sts["spec"], original)
-        self.assertEqual(self.kube.claims, claims)
         self.assertEqual(self.kube.sts["metadata"]["annotations"], {"existing": "preserve"})
         self.restart(first, "rollback")
         self.assertEqual(self.stage("verify")["decision"], "both_pods_match_template")
 
-    def test_secret_replacement_claim_change_and_new_ciphertext_block_handoff(self):
+    def test_secret_replacement_controller_change_and_new_ciphertext_block_handoff(self):
         self.apply("enable")
-        for name in cut.PODS:
+        for name in PODS:
             self.restart(name)
         self.kube.secret = "different-secret"
         with self.assertRaisesRegex(cut.Refused, "Secret changed"):
             self.stage("complete")
         self.kube.secret = "immutable-secret"
-        claim = self.kube.claims[cut.PODS[1]]
-        original = claim["metadata"]["uid"]
-        claim["metadata"]["uid"] = "new-claim"
-        with self.assertRaisesRegex(cut.Refused, "claim identities"):
+        original = self.kube.sts["metadata"]["uid"]
+        self.kube.sts["metadata"]["uid"] = "new-deployment"
+        with self.assertRaises(cut.Refused):
             self.stage("rollback")
-        claim["metadata"]["uid"] = original
+        self.kube.sts["metadata"]["uid"] = original
         self.redis.cells[KEY + ":prepared"] = 300
         for stage in ("rollback", "complete"):
             self.assertEqual(self.stage(stage)["decision"], "stop_live_history_preserve_current_mode")
@@ -473,7 +477,6 @@ class CutoverTests(unittest.TestCase):
         raw = annotations[cut.MARKER]
         self.assertIn('"review":', raw)
         marker = {"phase": "pending", "secret_uid": self.kube.secret,
-                  "claims": {name: self.kube.claims[name]["metadata"]["uid"] for name in cut.PODS},
                   "target": self.kube.review["target_sha256"]}
         annotations[cut.MARKER] = cut.canonical(marker)
         with self.assertRaisesRegex(cut.Refused, "cutover marker"):
@@ -482,7 +485,7 @@ class CutoverTests(unittest.TestCase):
 
     def test_active_marker_disables_automated_downgrade_even_when_cache_empty(self):
         self.apply("enable")
-        for name in cut.PODS:
+        for name in PODS:
             self.restart(name)
         spec = copy.deepcopy(self.kube.sts["spec"])
         self.apply("complete")
@@ -503,18 +506,18 @@ class CutoverTests(unittest.TestCase):
                         connect=lambda *_: self.fail("changed Redis binding must stop before connecting"))
         self.assertEqual(len(self.kube.patches), 1)
 
-    def test_another_pod_cannot_hold_either_original_claim(self):
-        other = copy.deepcopy(self.kube.pods[cut.PODS[0]])
-        other["metadata"] = {"name": "unexpected", "uid": "foreign-pod"}
+    def test_selected_pod_requires_deployment_ownership(self):
+        other = copy.deepcopy(self.kube.pods[PODS[0]])
+        other["metadata"] = {"name": "unexpected", "uid": "foreign-pod", "labels": {"app": "gateway"}}
         self.kube.pods["unexpected"] = other
-        with self.assertRaisesRegex(cut.Refused, "unexpected WAL attachment"):
+        with self.assertRaisesRegex(cut.Refused, "unexpected Deployment ownership"):
             self.stage("enable")
         self.assertFalse(self.kube.patches)
 
     def test_subprocess_errors_never_enter_cli_output(self):
         with patch.object(cut, "private_bytes", return_value=b"{}"), patch.object(
             cut, "inspect", side_effect=RuntimeError("PRIVATE_BODY_SAMPLE"),
-        ), patch.object(sys, "argv", ["cutover", "--redis-access", "fixture.json", "preview"]), patch(
+        ), patch.object(sys, "argv", ["cutover", "--context", "example-kind", "--namespace", "example", "--workspace", PROFILE["workspace"], "--redis-access", "fixture.json", "preview"]), patch(
             "sys.stdout",
         ) as stdout, patch("sys.stderr") as stderr:
             self.assertEqual(cut.main(), 2)

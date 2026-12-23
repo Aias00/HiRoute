@@ -8,8 +8,6 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use hiroute_gateway::server::core_runtime::observation::wal::WalMetrics;
-
 const REQUEST_LIMIT: usize = 8192;
 const RESPONSE_LIMIT: usize = 64 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
@@ -23,10 +21,6 @@ pub(crate) struct MetricsListener {
 }
 
 impl MetricsListener {
-    pub(crate) fn start(address: SocketAddr, metrics: Arc<WalMetrics>) -> io::Result<Self> {
-        Self::start_renderer(address, move || metrics.render_prometheus())
-    }
-
     pub(crate) fn start_renderer(
         address: SocketAddr,
         render: impl Fn() -> String + Send + 'static,
@@ -162,7 +156,7 @@ mod tests {
         let count = Arc::clone(&renders);
         let listener = MetricsListener::start_renderer("127.0.0.1:0".parse().unwrap(), move || {
             count.fetch_add(1, Ordering::Relaxed);
-            "hiroute_wal_pending_records 2\n".into()
+            "hiroute_usage_queue_batches 2\n".into()
         })
         .unwrap();
         let result = scrape(
@@ -172,7 +166,7 @@ mod tests {
         assert!(result.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(result.contains("Content-Type: text/plain; version=0.0.4"));
         assert!(result.contains("Connection: close\r\n"));
-        assert!(result.ends_with("hiroute_wal_pending_records 2\n"));
+        assert!(result.ends_with("hiroute_usage_queue_batches 2\n"));
         assert!(
             scrape(listener.address, b"GET /v1/models HTTP/1.1\r\n\r\n")
                 .starts_with("HTTP/1.1 404")

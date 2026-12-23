@@ -3,28 +3,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use hiroute_control_protocol::loss::v1::{ReportLossEvidenceRequest, ReportLossEvidenceResponse};
 use hiroute_control_protocol::v1::{
     InstanceIdentity, ReportUsageBatchRequest, ReportUsageBatchResponse,
 };
 use pingora_core::{server::ShutdownWatch, services::background::BackgroundService};
 use tokio::sync::watch;
 
-use super::{UsageDelivery, channel::ManagementChannel};
+use super::channel::ManagementChannel;
 use crate::server::core_runtime::observation::direct_usage::{
-    DirectUsageBuffer, DirectUsageReportPort, ReportErrorKind, run_direct_reporter_with_drain,
+    DirectUsageBuffer, DirectUsageReportPort, ReportErrorKind, ReportGeneration, ReporterDrain,
+    run_direct_reporter_with_drain,
 };
-use crate::server::core_runtime::observation::wal::{
-    loss::{LossReportPort, run_loss_reporter},
-    reporter::{
-        ReportGeneration, ReportUnavailable, ReporterDrain, UsageReportPort,
-        run_reporter_with_drain,
-    },
-};
-
-#[cfg(all(unix, debug_assertions, feature = "e2e-test-control"))]
-#[path = "loss_metadata.rs"]
-mod loss_metadata;
 #[cfg(all(unix, debug_assertions, feature = "e2e-test-control"))]
 #[path = "usage_metadata.rs"]
 pub(super) mod metadata;
@@ -78,18 +67,6 @@ fn report_error_kind(code: tonic::Code) -> ReportErrorKind {
 }
 
 #[async_trait]
-impl UsageReportPort for ManagementChannel {
-    async fn report_usage_batch(
-        &self,
-        batch: ReportUsageBatchRequest,
-    ) -> Result<ReportUsageBatchResponse, ReportUnavailable> {
-        self.submit_usage_batch(batch)
-            .await
-            .map_err(|_| ReportUnavailable)
-    }
-}
-
-#[async_trait]
 impl DirectUsageReportPort for ManagementChannel {
     async fn report_direct_usage_batch(
         &self,
@@ -99,50 +76,8 @@ impl DirectUsageReportPort for ManagementChannel {
     }
 }
 
-#[async_trait]
-impl LossReportPort for ManagementChannel {
-    async fn report_loss_evidence(
-        &self,
-        evidence: ReportLossEvidenceRequest,
-    ) -> Result<ReportLossEvidenceResponse, ReportUnavailable> {
-        #[cfg(all(unix, debug_assertions, feature = "e2e-test-control"))]
-        let observation = loss_metadata::Observation::start(&evidence);
-        let (channel, request) = match self.prepare_rpc(evidence).await {
-            Ok(value) => value,
-            Err(_) => {
-                #[cfg(all(unix, debug_assertions, feature = "e2e-test-control"))]
-                if let Some(observation) = observation {
-                    observation.finish("prepare_error", None, None);
-                }
-                return Err(ReportUnavailable);
-            }
-        };
-        #[cfg(all(unix, debug_assertions, feature = "e2e-test-control"))]
-        if let Some(observation) = observation.as_ref() {
-            observation.dispatched();
-        }
-        let result = hiroute_control_protocol::loss::v1::gateway_loss_report_client::GatewayLossReportClient::new(channel)
-            .report_loss_evidence(request)
-            .await;
-        #[cfg(all(unix, debug_assertions, feature = "e2e-test-control"))]
-        if let Some(observation) = observation {
-            match &result {
-                Ok(response) => {
-                    observation.finish("response_received", Some(response.get_ref()), None)
-                }
-                Err(error) => {
-                    observation.finish("rpc_error", None, Some(&format!("{:?}", error.code())))
-                }
-            }
-        }
-        result
-            .map(tonic::Response::into_inner)
-            .map_err(|_| ReportUnavailable)
-    }
-}
-
 pub(in crate::server) struct UsageService {
-    pub(super) delivery: UsageDelivery,
+    pub(super) buffer: Arc<DirectUsageBuffer>,
     pub(super) channel: ManagementChannel,
     pub(super) identity: InstanceIdentity,
     pub(super) generations: watch::Receiver<Option<ReportGeneration>>,
@@ -151,85 +86,42 @@ pub(in crate::server) struct UsageService {
 
 pub(in crate::server) struct UsageDrain {
     pub(in crate::server) reporter: Arc<ReporterDrain>,
-    pub(in crate::server) direct: Option<Arc<DirectUsageBuffer>>,
+    pub(in crate::server) direct: Arc<DirectUsageBuffer>,
 }
 
 impl UsageService {
     pub(in crate::server) fn drain_handle(&self) -> UsageDrain {
         UsageDrain {
             reporter: self.drain.clone(),
-            direct: match &self.delivery {
-                UsageDelivery::Wal(_) => None,
-                UsageDelivery::Direct(buffer) => Some(buffer.clone()),
-            },
+            direct: self.buffer.clone(),
         }
     }
 
     pub(in crate::server) fn service_name(&self) -> &'static str {
-        match &self.delivery {
-            UsageDelivery::Wal(_) => "management WAL reporting",
-            UsageDelivery::Direct(_) => "management direct usage reporting",
-        }
+        "management direct usage reporting"
     }
 
     async fn run(&self) {
-        match &self.delivery {
-            UsageDelivery::Wal(wal) => {
-                let delivery = async {
-                    if let Err(error) = run_reporter_with_drain(
-                        wal.clone(),
-                        self.identity.clone(),
-                        self.generations.clone(),
-                        Arc::new(self.channel.clone()),
-                        self.drain.clone(),
-                    )
-                    .await
-                    {
-                        eprintln!("gateway WAL reporting stopped: {error}");
-                    }
-                };
-                let losses = async {
-                    if let Err(error) = run_loss_reporter(
-                        wal.clone(),
-                        self.identity.clone(),
-                        self.generations.clone(),
-                        Arc::new(self.channel.clone()),
-                    )
-                    .await
-                    {
-                        eprintln!("gateway loss reporting stopped: {error}");
-                    }
-                };
-                // Keep loss reporting alive independently of the WAL reporter.
-                tokio::join!(delivery, losses);
-            }
-            UsageDelivery::Direct(buffer) => {
-                if let Err(error) = run_direct_reporter_with_drain(
-                    buffer.clone(),
-                    self.identity.clone(),
-                    self.generations.clone(),
-                    Arc::new(self.channel.clone()),
-                    self.drain.clone(),
-                )
-                .await
-                {
-                    eprintln!("gateway direct usage reporting stopped: {error}");
-                }
-            }
+        if let Err(error) = run_direct_reporter_with_drain(
+            self.buffer.clone(),
+            self.identity.clone(),
+            self.generations.clone(),
+            Arc::new(self.channel.clone()),
+            self.drain.clone(),
+        )
+        .await
+        {
+            eprintln!("gateway direct usage reporting stopped: {error}");
         }
     }
 }
 
 impl UsageDrain {
     pub(in crate::server) async fn finish(&self, window: Duration) -> String {
-        let empty = self.reporter.drain(window).await;
-        match &self.direct {
-            Some(buffer) => match buffer.discard_pending() {
-                0 => "direct_usage=flushed".into(),
-                count => format!("direct_usage=dropped:{count}"),
-            },
-            None if empty => "wal=empty".into(),
-            None => "wal=retained".into(),
+        let _ = self.reporter.drain(window).await;
+        match self.direct.discard_pending() {
+            0 => "direct_usage=flushed".into(),
+            count => format!("direct_usage=dropped:{count}"),
         }
     }
 }

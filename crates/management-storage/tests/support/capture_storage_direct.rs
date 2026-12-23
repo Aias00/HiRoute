@@ -1,4 +1,4 @@
-//! Reuse the production Gateway usage fixture with a late terminal on its WAL.
+//! Reuse the production Gateway usage fixture with a late direct terminal receipt.
 use super::*;
 use hiroute_control_protocol::v1::{
     BundleVersion, ReportUsageBatchRequest, UsageRecord, UsageStream,
@@ -27,15 +27,19 @@ fn record(epoch: &str, body: &Value) -> UsageRecord {
     }
 }
 
-async fn commit(pool: &PgPool, epoch: &str, id: &str, records: &[UsageRecord], through: u64) {
+async fn commit(pool: &PgPool, epoch: &str, _id: &str, records: &[UsageRecord], through: u64) {
     let ack = pool
-        .commit_tier1_batch(
+        .commit_direct_tier1_batch(
             WorkspaceId::DEFAULT,
             epoch,
             &ReportUsageBatchRequest {
                 instance: None,
                 control_epoch: epoch.into(),
-                batch_id: id.into(),
+                batch_id: hiroute_management_storage::tier1::content_addressed_batch_id(
+                    WorkspaceId::DEFAULT,
+                    epoch,
+                    records,
+                ),
                 records: records.to_vec(),
             },
         )
@@ -47,8 +51,9 @@ async fn commit(pool: &PgPool, epoch: &str, id: &str, records: &[UsageRecord], t
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires an exclusive owned native PostgreSQL fixture"]
-async fn capture_storage_automatic_expiry_preserves_late_wal_billing_terminal_and_exact_replay() {
-    let (pool, store, _, epoch) = setup("late-wal").await;
+async fn capture_storage_automatic_expiry_preserves_late_direct_billing_terminal_and_exact_replay()
+{
+    let (pool, store, _, epoch) = setup("late-direct").await;
     let workspace = WorkspaceId::default();
     let facts: Vec<Value> = serde_json::from_str(include_str!(
         "../../../management-rpc/tests/fixtures/usage_execution.json"
@@ -91,8 +96,8 @@ async fn capture_storage_automatic_expiry_preserves_late_wal_billing_terminal_an
         &workspace,
         &epoch,
         &request,
-        "wal-expired",
-        "wal-message",
+        "direct-expired",
+        "direct-message",
         ConversationContentDirectionV2::RequestInput,
         "expired capture",
         now,
@@ -116,7 +121,7 @@ async fn capture_storage_automatic_expiry_preserves_late_wal_billing_terminal_an
 
     let query = ObservationContentQueryV2 {
         request_id: request.clone(),
-        content_id: "wal-expired".into(),
+        content_id: "direct-expired".into(),
         cursor: None,
         anchor_offset: None,
     };
@@ -129,7 +134,7 @@ async fn capture_storage_automatic_expiry_preserves_late_wal_billing_terminal_an
         &epoch,
         "late-terminal",
         std::slice::from_ref(&terminal),
-        1,
+        3,
     )
     .await;
     commit(&pool, &epoch, "late-usage", std::slice::from_ref(&usage), 3).await;
@@ -170,7 +175,7 @@ async fn capture_storage_automatic_expiry_preserves_late_wal_billing_terminal_an
         .unwrap();
     assert!(
         retained == records,
-        "replay changed the retained WAL records"
+        "replay changed the retained direct usage records"
     );
     let replayed = projection().await;
     assert_eq!(replayed.get::<_, i64>(0), finish);
@@ -182,8 +187,8 @@ async fn capture_storage_automatic_expiry_preserves_late_wal_billing_terminal_an
             &workspace,
             &epoch,
             &request,
-            "wal-expired",
-            "wal-message",
+            "direct-expired",
+            "direct-message",
             ConversationContentDirectionV2::RequestInput,
             "expired capture",
             now + DAY,

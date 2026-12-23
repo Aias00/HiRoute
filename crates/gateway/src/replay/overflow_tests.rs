@@ -151,8 +151,7 @@ fn dedicated_content_does_not_reuse_a_slot_after_uncertain_cleanup() {
     use crate::server::core_runtime::observation::tier2::spill::Tier2ContentSpill;
 
     let root = TestRoot::new();
-    let spill =
-        Tier2ContentSpill::open(&root.path().join("content"), &root.path().join("wal")).unwrap();
+    let spill = Tier2ContentSpill::open(&root.path().join("content")).unwrap();
     let quota = spill.factory().quota().unwrap();
     let writer = spill.factory().writer(Arc::clone(&quota), 128);
     let range = writer.append(1, b"retained").unwrap();
@@ -182,8 +181,7 @@ fn dedicated_content_generations_share_bytes_until_old_ranges_are_released() {
     use crate::server::core_runtime::observation::tier2::spill::Tier2ContentSpill;
 
     let root = TestRoot::new();
-    let spill =
-        Tier2ContentSpill::open(&root.path().join("content"), &root.path().join("wal")).unwrap();
+    let spill = Tier2ContentSpill::open(&root.path().join("content")).unwrap();
     let mut factory = spill.factory();
     // The byte admission algorithm is independent of the production 512 MiB
     // setting. A small quota makes overlapping generation ownership observable.
@@ -249,7 +247,7 @@ fn replacing_the_path_after_open_cannot_redirect_held_content_cleanup() {
 
     let root = TestRoot::new();
     let content = root.path().join("content");
-    let spill = Tier2ContentSpill::open(&content, &root.path().join("wal")).unwrap();
+    let spill = Tier2ContentSpill::open(&content).unwrap();
     let factory = spill.factory();
     let name = "req-0123456789abcdef0123456789abcdef";
     let original = PrivateDir::open_existing(&content)

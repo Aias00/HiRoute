@@ -17,32 +17,11 @@ use std::{collections::BTreeSet, sync::Arc};
 #[path = "observation_query_value_quality/api.rs"]
 mod api;
 
-#[derive(serde::Deserialize)]
-struct Captured {
-    epoch: String,
-    sequence: u64,
-    id: String,
-    request: String,
-    version: CapturedVersion,
-    schema: String,
-    digest: Vec<u8>,
-    body: Vec<u8>,
-}
-#[derive(serde::Deserialize)]
-struct CapturedVersion {
-    workspace_id: String,
-    control_epoch: String,
-    bundle_revision: u64,
-    bundle_sha256: Vec<u8>,
-}
-fn captured() -> Vec<Captured> {
-    serde_json::from_slice(
-        &std::fs::read(
-            std::env::var("HIROUTE_WAL_CAPTURE").expect("actual captured ordinary Gateway WAL"),
-        )
-        .unwrap(),
-    )
-    .unwrap()
+#[path = "support/usage_records.rs"]
+mod usage_records;
+
+fn captured() -> Vec<UsageRecord> {
+    usage_records::captured()
 }
 fn config(role: &str) -> PgConfig {
     let manifest: Value = serde_json::from_slice(
@@ -78,13 +57,17 @@ async fn commit(
     epoch: &str,
     records: Vec<UsageRecord>,
 ) -> hiroute_control_protocol::v1::ReportUsageBatchResponse {
-    pool.commit_tier1_batch(
+    pool.commit_direct_tier1_batch(
         WorkspaceId::DEFAULT,
         epoch,
         &ReportUsageBatchRequest {
             instance: None,
             control_epoch: epoch.into(),
-            batch_id: "value-quality".into(),
+            batch_id: hiroute_management_storage::tier1::content_addressed_batch_id(
+                WorkspaceId::DEFAULT,
+                epoch,
+                &records,
+            ),
             records,
         },
     )
@@ -113,29 +96,16 @@ fn accept(local: &LocalObservationStore, record: &UsageRecord) {
         outcome
     );
 }
-fn replay_record(c: Captured, epoch: &str) -> UsageRecord {
-    assert_eq!(c.version.workspace_id, WorkspaceId::DEFAULT);
-    assert!(!c.version.control_epoch.is_empty());
-    UsageRecord {
-        producer_epoch: c.epoch,
-        sequence: c.sequence,
-        event_id: c.id,
-        request_id: c.request,
-        stream: UsageStream::ExecutionFact as i32,
-        bundle_version: Some(BundleVersion {
-            workspace_id: c.version.workspace_id,
-            control_epoch: epoch.into(),
-            bundle_revision: c.version.bundle_revision,
-            bundle_sha256: c.version.bundle_sha256,
-        }),
-        envelope_schema: c.schema,
-        envelope_sha256: c.digest,
-        envelope: c.body,
-    }
+fn replay_record(mut record: UsageRecord, epoch: &str) -> UsageRecord {
+    let bundle = record.bundle_version.as_mut().unwrap();
+    assert_eq!(bundle.workspace_id, WorkspaceId::DEFAULT);
+    assert!(!bundle.control_epoch.is_empty());
+    bundle.control_epoch = epoch.into();
+    record
 }
 
 #[test]
-#[ignore = "requires owned PostgreSQL and original ordinary Gateway WAL capture"]
+#[ignore = "requires owned PostgreSQL and original direct Gateway usage capture"]
 fn real_pg_value_report_matches_local_recorded_amount_usage_cache_semantics() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -188,8 +158,8 @@ fn real_pg_value_report_matches_local_recorded_amount_usage_cache_semantics() {
             .collect::<Vec<_>>();
         assert_eq!(
             visible.len(),
-            48,
-            "the retained capture has one unresolved hole; records beyond it stay quarantined"
+            records.len(),
+            "direct receipts include records after missing sequences"
         );
         for record in visible {
             accept(&local, record);
@@ -304,14 +274,14 @@ fn real_pg_value_report_matches_local_recorded_amount_usage_cache_semantics() {
     });
 }
 fn quality_record(
-    template: &Captured,
+    template: &UsageRecord,
     epoch: &str,
     sequence: u64,
     request: &str,
     fact: ExecutionFactV1,
     at: u64,
 ) -> UsageRecord {
-    let mut body: Value = serde_json::from_slice(&template.body).unwrap();
+    let mut body: Value = serde_json::from_slice(&template.envelope).unwrap();
     body["sequence"] = json!(sequence);
     body["event_id"] = json!(format!("quality-event-{sequence}"));
     body["producer"]["producer_epoch"] = json!(format!("producer-{epoch}"));
@@ -333,10 +303,15 @@ fn quality_record(
         bundle_version: Some(BundleVersion {
             workspace_id: WorkspaceId::DEFAULT.into(),
             control_epoch: epoch.into(),
-            bundle_revision: template.version.bundle_revision,
-            bundle_sha256: template.version.bundle_sha256.clone(),
+            bundle_revision: template.bundle_version.as_ref().unwrap().bundle_revision,
+            bundle_sha256: template
+                .bundle_version
+                .as_ref()
+                .unwrap()
+                .bundle_sha256
+                .clone(),
         }),
-        envelope_schema: template.schema.clone(),
+        envelope_schema: template.envelope_schema.clone(),
         envelope_sha256: Sha256::digest(&envelope).to_vec(),
         envelope,
     }
@@ -399,7 +374,7 @@ fn assessment(index: u64, score: f64, partial: bool) -> ExecutionFactV1 {
     }
 }
 #[test]
-#[ignore = "requires owned PostgreSQL and original ordinary Gateway WAL capture"]
+#[ignore = "requires owned PostgreSQL and original direct Gateway usage capture"]
 fn real_pg_quality_matches_local_full_summary_filters_cursor_and_epoch_fences() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -483,7 +458,7 @@ fn relation_record(
     )
 }
 #[test]
-#[ignore = "requires owned PostgreSQL and original ordinary Gateway WAL capture"]
+#[ignore = "requires owned PostgreSQL and original direct Gateway usage capture"]
 fn real_pg_quality_owner_authorizes_later_run_stage_and_assessment_without_root_payload() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -501,12 +476,12 @@ fn real_pg_quality_owner_authorizes_later_run_stage_and_assessment_without_root_
             .iter()
             .find(|r| {
                 matches!(
-                    project_execution_payload(&r.body).unwrap().fact,
+                    project_execution_payload(&r.envelope).unwrap().fact,
                     ExecutionFactV1::RouteDecision(_)
                 )
             })
             .unwrap();
-        let root = project_execution_payload(&template.body).unwrap().fact;
+        let root = project_execution_payload(&template.envelope).unwrap().fact;
         let initial = quality_record(template, &epoch, 1, "quality-root", root, 900);
         let mut finished = stage(0, ExecutionGroupV1::Regular);
         if let ExecutionFactV1::AgentTurnFinished {
@@ -597,7 +572,7 @@ fn real_pg_quality_owner_authorizes_later_run_stage_and_assessment_without_root_
     });
 }
 #[test]
-#[ignore = "requires owned PostgreSQL and original ordinary Gateway WAL capture"]
+#[ignore = "requires owned PostgreSQL and original direct Gateway usage capture"]
 fn real_pg_value_projection_numeric_boundary_fixture_preserves_u64_without_wrapping() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -610,7 +585,7 @@ fn real_pg_value_projection_numeric_boundary_fixture_preserves_u64_without_wrapp
         db.execute("DELETE FROM observation_query_request WHERE workspace=$1 AND control_epoch=$2 AND NOT request_id=ANY($3::text[])",&[&WorkspaceId::DEFAULT,&epoch,&ids]).await.unwrap();drop(db);
         let pg=PgObservationStore::open(config("runtime"),epoch.clone(),Arc::new(DigestAuthority::new([48;32]))).unwrap();let query=ObservationValueQueryV2{from_ms:0,to_ms:i64::MAX,session_id:None,plan_id:None,currency:Some("USD".into())};let reader=local_reader(5000);
         // This controlled projection fixture isolates aggregate numeric storage bounds;
-        // normal raw-WAL pricing equivalence is exercised by the separate production case.
+        // normal direct-usage pricing equivalence is exercised by the separate production case.
         for (values,expected) in [([i64::MAX as u64,1,0],Some(9_223_372_036_854_775_808)),([i64::MAX as u64,i64::MAX as u64,0],Some(u64::MAX-1)),([i64::MAX as u64,i64::MAX as u64,1],Some(u64::MAX)),([i64::MAX as u64,i64::MAX as u64,2],None)]{
             let db=pool.get().await.unwrap();for ((id,original),amount)in ids.iter().zip(&originals).zip(values){let mut value=original.clone();value.pending=false;value.terminal_observed=true;value.facts_partial=false;value.unknown_attempt_count=Some(0);value.amounts=vec![ObservationValuationAmountV2{currency:"USD".into(),valuation_kind:PriceValuationKindV1::UsageEstimate,known_sum_micros:Some(amount),coverage:ObservationMetricCoverageV2::Complete,missing_attempt_count:0}];db.execute("UPDATE observation_query_request SET valuation=$4,traffic_kind='normal' WHERE workspace=$1 AND control_epoch=$2 AND request_id=$3",&[&WorkspaceId::DEFAULT,&epoch,id,&serde_json::to_string(&value).unwrap()]).await.unwrap();}drop(db);
             let summary=pg.observed_value_totals(&reader,&query,5000).unwrap();assert_eq!(summary.amounts.len(),1);assert_eq!(summary.amounts[0].known_sum_micros,expected);if expected.is_none(){assert_eq!(summary.amounts[0].coverage,ObservationMetricCoverageV2::Unknown);}

@@ -1,5 +1,5 @@
-//! Monetary checks use the public port and a late usage frame on the retained
-//! short stream. The original 32-record stream's missing sequence stays absent.
+//! Monetary checks use the public port and a late usage fact on the selected
+//! scenario's shorter producer stream.
 use super::{
     Trace,
     fixture::{Backend, Fixture},
@@ -192,8 +192,7 @@ fn changed_prices(prices: &AnalysisPricesV1) -> AnalysisPricesV1 {
     changed
 }
 
-/// The 16-record producer is contiguous. Its next frame is 17, leaving the
-/// other producer's retained hole at 33 and its unacknowledged tail untouched.
+/// Add a new usage fact to the selected scenario's shorter producer.
 fn late_usage(f: &Fixture) -> (UsageRecord, ExecutionFactEnvelopeV1) {
     let mut maxima = BTreeMap::<&str, u64>::new();
     for record in &f.records {
@@ -343,13 +342,17 @@ pub(super) async fn run(f: &mut Fixture, trace: &mut Trace) {
         )),
         Backend::Pg { pool, epoch, .. } => {
             let committed = pool
-                .commit_tier1_batch(
+                .commit_direct_tier1_batch(
                     WorkspaceId::DEFAULT,
                     epoch,
                     &ReportUsageBatchRequest {
                         instance: None,
                         control_epoch: epoch.clone(),
-                        batch_id: "t95-oracle-late-usage".into(),
+                        batch_id: hiroute_management_storage::tier1::content_addressed_batch_id(
+                            WorkspaceId::DEFAULT,
+                            epoch,
+                            std::slice::from_ref(&record),
+                        ),
                         records: vec![record.clone()],
                     },
                 )

@@ -1,4 +1,4 @@
-use super::super::wal::reporter::{ReportGeneration, ReporterDrain};
+use super::super::direct_usage::{ReportGeneration, ReporterDrain};
 use super::*;
 use async_trait::async_trait;
 use hiroute_control_protocol::v1::{BundleVersion, ReportUsageBatchResponse, UsageStream};
@@ -345,7 +345,7 @@ impl DirectUsageReportPort for ControlledPort {
 type Session = (
     watch::Sender<Option<ReportGeneration>>,
     mpsc::UnboundedReceiver<Call>,
-    tokio::task::JoinHandle<Result<(), super::super::wal::reporter::ReportUnavailable>>,
+    tokio::task::JoinHandle<Result<(), super::super::direct_usage::ReportUnavailable>>,
 );
 fn start(buffer: Arc<DirectUsageBuffer>, drain: Arc<ReporterDrain>, active: bool) -> Session {
     let (generation, watch) = watch::channel(active.then(|| ReportGeneration {
@@ -503,8 +503,8 @@ fn default_32_mib_limit_absorbs_then_evicts_under_outage() {
 
 #[test]
 fn production_sink_preserves_request_frozen_bundle_and_event_id() {
+    use super::super::RequestBundleVersion;
     use super::super::producer::{ChannelProducer, ObservationProducerIdentity};
-    use super::super::wal::WalBundleVersion;
     use hiroute_diagnostics::{event::ObservationChannel, runtime::DiagnosticsPort};
     let buffer = Arc::new(DirectUsageBuffer::default());
     let identity = ObservationProducerIdentity {
@@ -522,7 +522,7 @@ fn production_sink_preserves_request_frozen_bundle_and_event_id() {
         Arc::new(Mutex::new(DiagnosticsPort::default())),
         ObservationChannel::Facts,
     )
-    .in_bundle(Some(Arc::new(WalBundleVersion {
+    .in_bundle(Some(Arc::new(RequestBundleVersion {
         workspace_id: "w".into(),
         control_epoch: "c".into(),
         bundle_revision: 8,

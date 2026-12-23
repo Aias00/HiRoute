@@ -3,7 +3,6 @@
 {{- $phase := .Values.phase -}}
 {{- $management := ne $phase "database" -}}
 {{- $gateway := has $phase (list "gateway" "serving") -}}
-{{- $direct := eq (.Values.gateway.usageDelivery | default "wal") "direct" -}}
 {{- if eq $pg.mode "bundled" -}}
   {{- if or $pg.external (not $pg.bundled) -}}
     {{- fail "bundled PostgreSQL requires postgresql.bundled and an empty postgresql.external" -}}
@@ -50,34 +49,14 @@
     {{- $secrets = append $secrets . -}}
   {{- end -}}
 {{- end -}}
-{{- if $gateway -}}
-  {{- if and $direct (ne .Values.management.walAuthority "direct") -}}
-    {{- fail "gateway.usageDelivery=direct requires management.walAuthority=direct" -}}
-  {{- end -}}
-  {{- if and (not $direct) (eq .Values.management.walAuthority "direct") -}}
-    {{- fail "management.walAuthority=direct requires gateway.usageDelivery=direct" -}}
-  {{- end -}}
-{{- end -}}
 {{- if ne (len $secrets) (len (uniq $secrets)) -}}
   {{- fail "use separate Secret objects for each credential mount" -}}
 {{- end -}}
-{{- $registrar := .Values.walRegistrar | default dict -}}
-{{- if $registrar.enabled -}}
-  {{- if $direct -}}
-    {{- fail "walRegistrar is incompatible with direct usage delivery" -}}
-  {{- end -}}
-  {{- if or (not $gateway) .Values.management.paused (ne .Values.management.walAuthority "reload") -}}
-    {{- fail "walRegistrar requires gateway or serving phase, active Management and reload WAL authority" -}}
-  {{- end -}}
-  {{- range $field := list "image" "managementPod" "authorityUID" "gatewayStatefulSetUID" "managementDeploymentUID" -}}
-    {{- $_ := required (printf "set walRegistrar.%s before enabling the registrar" $field) (get $registrar $field) -}}
-  {{- end -}}
-{{- end -}}
-{{- if and (eq $phase "serving") (or .Values.management.paused (eq .Values.management.walAuthority "sync-only")) -}}
-  {{- fail "serving requires active Management and installed WAL authority" -}}
+{{- if and (eq $phase "serving") .Values.management.paused -}}
+  {{- fail "serving requires active Management" -}}
 {{- end -}}
 {{- if and (eq $phase "serving") .Release.IsInstall -}}
-  {{- fail "serving requires an upgrade after staged WAL acceptance" -}}
+  {{- fail "serving requires an upgrade after staged acceptance" -}}
 {{- end -}}
 {{- end -}}
 

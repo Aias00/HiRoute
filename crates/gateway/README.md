@@ -75,8 +75,8 @@ externalizing native content cannot change Claude/Codex identity enrichment.
 
 ## Enterprise Tier 2 conversation capture
 
-The Tier 2 sender requires authenticated control-plane sync, an exclusive Tier 1
-WAL, `--tier2-content-directory`, and `--tier2-timeout-ms`. With those settings
+The Tier 2 sender requires authenticated control-plane sync,
+`--tier2-content-directory`, and `--tier2-timeout-ms`. With those settings
 alone, the sender announces lifecycle. The existing `--tier2-capture-content`
 option explicitly selects legacy capture. Use `--tier2-managed-content` instead
 to provision and announce both streams from startup, including while capture
@@ -749,8 +749,7 @@ listener and prints `gateway configuration source: files`, `fixture` or
 | `--planner PATH` with file-mode arguments | Files. Retain the retired sidecar's startup rejection through `FilePlannerInputAuthority::open`, including when the file exists. Executable Planner facts come from the sealed publication. |
 | `--fixture PATH`, optionally with `--lkg PATH` | Fixture. The existing Oracle fixture selects its own inputs and ignores the LKG argument. `--publication`, `--credentials` and `--planner` conflict with `--fixture`. |
 | Complete `--redis-url` / ACL / password-file / CA / prefix group with `--control-plane` | Attach the bounded asynchronous Redis transport. Local remains the default. See the [transport contract](../../docs/gateway-redis.md). |
-| `--wal-directory ABSOLUTE_PATH` with `--control-plane` | Persist only Tier 1 execution/timeline records in a private exclusive directory. This does not cache configuration; file/fixture modes reject this argument. |
-| Authenticated control plane without `--wal-directory` | Report Tier 1 batches directly from a bounded in-memory buffer. Management must be configured for direct ingestion. |
+| Authenticated control plane | Report Tier 1 batches directly from a bounded in-memory buffer. Management must be configured for direct ingestion. |
 | `--control-plane https://HOST[:PORT]` | Control plane. Use the remote assembly boundary. The implicit default LKG does not select or load a file source. |
 | `--control-plane` combined with `--fixture`, `--publication`, `--credentials`, `--planner` or explicit `--lkg` | Reject the conflicting arguments before assembly or listener startup. An explicit `--lkg hiroute-gateway-lkg.json` also conflicts. |
 
@@ -765,25 +764,14 @@ hirouted --role gateway --listen 127.0.0.1:18317 \
 
 hirouted --role gateway --listen 127.0.0.1:18317 \
   --control-plane https://hiroute-control.hiroute.svc:8443 \
-  --wal-directory /var/lib/hiroute/wal \
   --control-plane-ca-file /var/run/hiroute/control/ca.pem \
   --control-plane-token-file /var/run/hiroute/control/token \
   --pod-namespace "$POD_NAMESPACE" --service-account "$SERVICE_ACCOUNT" \
   --pod-name "$POD_NAME" --pod-uid "$POD_UID"
 ```
 
-For WAL delivery, mount the exclusive retained WAL at the canonical path passed to
-`--wal-directory`. For direct delivery, omit this argument and the WAL mount.
-Mount the projected **directory** at `/var/run/hiroute/control` (omit `subPath`).
-Project the public CA bundle as `ca.pem` and a short-lived ServiceAccount token with
-audience `hiroute-control-v1` as `token`. Populate the four identity arguments
-from the Pod fields `metadata.namespace`, `spec.serviceAccountName`,
-`metadata.name` and `metadata.uid`. Use the management Service DNS name in its
-certificate SAN. The client syncs at startup, then every 5 seconds by default.
-Use `--sync-interval-ms` to change the delay and `--sync-workspace` to select a
-workspace (default `personal/default`). Supplying only the origin preserves the
-cold, unconfigured remote listener. For example, the following Pod spec fragment
-projects both credentials at the paths used above.
+Tier 1 usage stays in the bounded process buffer until management accepts the
+batch or the configured memory/shutdown limit requires dropping it.
 
 ```yaml
 volumes:
@@ -832,7 +820,7 @@ is unaligned, new model requests use request-local history. This Gateway clears
 the three session caches conservatively and waits for requests using them to
 drain before ACK. Configuration polling continues during that wait.
 
-The WAL reporter and configuration client share the same [`ManagementChannel`](src/server/remote/channel.rs).
+The usage reporter and configuration client share the same [`ManagementChannel`](src/server/remote/channel.rs).
 Each RPC calls `prepare` to read the projected CA and token. A token rotation
 reuses the live connection. A CA change retires it before the next RPC.
 
@@ -882,14 +870,13 @@ Gateway 包与产品 daemon 都生成名为 `hirouted` 的二进制，部署时�
 | `--planner PATH` 与文件源参数组合 | 文件源。保留 `FilePlannerInputAuthority::open` 对已退役 sidecar 的启动拒绝，包括文件存在时。可执行 Planner 事实来自密封发布。 |
 | `--fixture PATH`，可带 `--lkg PATH` | Fixture 源，沿用 Oracle fixture 输入并忽略 LKG 参数。`--publication`、`--credentials`、`--planner` 与 `--fixture` 冲突。 |
 | 完整 `--redis-url` / ACL 用户 / 密码文件 / CA / 前缀参数组与 `--control-plane` | 装配有界异步 Redis 连接，默认仍使用 Local。详见[连接约定](../../docs/gateway-redis.md)。 |
-| `--wal-directory ABSOLUTE_PATH` 与 `--control-plane` | 在私有独占目录持久化 Tier 1 执行和时间线事实，不缓存配置；文件和 fixture 模式拒绝该参数。 |
-| 启用认证控制面并省略 `--wal-directory` | 从有界内存缓冲区直接上报 Tier 1 批次，管理服务须启用直报接收。 |
+| 启用认证控制面 | 从有界内存缓冲区直接上报 Tier 1 批次，管理服务须启用直报接收。 |
 | `--control-plane https://HOST[:PORT]` | 控制面源，走远程装配边界。隐式默认 LKG 不参与来源选择或文件加载。 |
 | `--control-plane` 与 `--fixture`、`--publication`、`--credentials`、`--planner` 或显式 `--lkg` 组合 | 在装配和监听前报参数冲突。显式传入 `--lkg hiroute-gateway-lkg.json` 同样冲突。 |
 
 `--control-plane` 接受 HTTPS gRPC origin，允许末尾根路径 `/` 和显式端口，
 包括 `443`。用户信息、非根路径、query 和 fragment 在监听前被拒绝。
-WAL 模式使用 `--wal-directory` 指定独占持久卷的规范绝对路径。直报模式省略该参数和 WAL 挂载。
+Tier 1 用量由进程内有界缓冲区异步发送，管理端不可用或退出时可能发生明确计数的丢弃。
 管理 Service 的 DNS 名须包含在证书 SAN 内。将公开 CA 信任束（`ca.pem`）
 和 audience 为 `hiroute-control-v1` 的短期 ServiceAccount Token（`token`）投射到
 `/var/run/hiroute/control`，挂载整个目录，省略 `subPath`。通过 Downward API
@@ -911,7 +898,7 @@ WAL 模式使用 `--wal-directory` 指定独占持久卷的规范绝对路径。
 和 HMAC 材料。Worker Delegation 关闭。损坏 V2 保留仍有效的 V1，
 `confirmed_version()` 只在原子切换完成后更新。认证传输负责删除/重置回调，并在实际清理后
 确认删除游标。后续请求回报已安装版本和有界拒绝原因。游标过旧时，先清除本地镜像再确认重置水位。对齐期间，新模型请求使用请求本地历史。此实现会等待使用既有镜像的
-请求结束，清空三类会话缓存后再 ACK，等待期间继续同步配置。WAL 上报与配置同步共享
+请求结束，清空三类会话缓存后再 ACK，等待期间继续同步配置。用量上报与配置同步共享
 `ManagementChannel`，每个 RPC 通过 `prepare` 重读投射的 CA 和 Token。
 Token 轮换复用连接，CA 变化会先淘汰旧连接。
 
@@ -1211,7 +1198,7 @@ its existing identity defaults.
 
 ### Enterprise direct usage delivery
 
-Without `--wal-directory`, authenticated Gateways send Tier 1 execution facts,
+Authenticated Gateways send Tier 1 execution facts,
 run relations, and native continuation evidence to Management over the same gRPC
 channel as SyncConfig. Set `--usage-buffer-max-bytes` (default 33,554,432) and
 `--usage-buffer-max-batches` (default 4,096) to tune the volatile backlog.
@@ -1226,58 +1213,6 @@ Ctrl-C the Gateway finishes admitted requests, then gives direct reports five
 seconds to drain. Stderr records `direct_usage=flushed` or
 `direct_usage=dropped:<record count>`.
 
-### Enterprise Tier 1 WAL
-
-The explicit `--wal-directory /absolute/private/wal` option connects only the
-existing execution_fact, run_relation and native_continuation queues to the
-[durable adapter](src/observation/wal.rs). Its request-version sidecar is captured
-before enqueueing and does not change existing business envelopes. Foreground
-requests keep nonblocking admission even if disk writes fail; existing gap records
-identify discarded producer sequences. Local fsync ACKs release queue memory. WAL reclamation requires a matching durable PostgreSQL ACK.
-
-Recovery readers verify checksums and preserve original identities. Startup
-registers new producer epochs and possible volatile-tail gaps without decoding
-historical payloads. It remains configuration-empty
-and NotReady until a full valid sync. A single kernel-held writer lock protects
-the WAL directory. When active sync is configured, the [background reporter](src/observation/wal/reporter.rs)
-uses the same authenticated management channel, process identity and installed
-workspace/control epoch as configuration sync. Each report reopens the projected
-credentials. Send SIGTERM on Unix or Ctrl-C on Windows to drain a standalone
-production Gateway. Readiness and new model requests return 503 while admitted
-streams finish. Stderr records the local Tier 1 flush and the final reporting
-outcome. With management offline, reopen the retained WAL on the next start.
-Use disjoint private roots for `--wal-directory`, `HIROUTE_REPLAY_ROOT` and the
-optional Tier 2 Content mount. See [termination and volume ownership](../../docs/gateway-enterprise-state.md#graceful-gateway-termination).
-The [sender probe](examples/t14_wal_sender_probe.rs) and [PG receiver probe](../management-storage/examples/t14_wal_receiver_probe.rs)
-exercise the storage algorithm with a test-only framed loopback codec, independently of the production authenticated channel.
-Recovered records beyond an unresolved sequence hole remain in WAL even when PG stores them.
-See [contract 2](../../docs/gateway-enterprise-state.md)
-for PVC, shared-state, ACK, tail uncertainty and deletion rules.
-
-#### Optional WAL delivery metrics
-
-In authenticated control-plane mode with a retained WAL, add
-`--wal-metrics-listen 127.0.0.1:9090` to serve Prometheus text at `GET /metrics`
-on a dedicated listener. It is disabled by default. The listener has no TLS or
-authentication. Restrict access before binding a Pod address. The model port
-and its readiness response are independent of delivery health.
-
-| Metric | Meaning |
-| --- | --- |
-| `hiroute_wal_metrics_ready` | 1 when the inventory is available. Pending gauges are omitted during recovery, after an inventory error or when a snapshot cannot be taken. |
-| `hiroute_wal_pending_records` | Usage records without a validated, durably recorded remote ACK. Retained gap evidence uses a separate protocol and is excluded. |
-| `hiroute_wal_pending_segments` | Segments containing at least one such record. |
-| `hiroute_wal_pending_bytes` | Full encoded size of those segments. A partial ACK does not shrink the file. This excludes sidecars and filesystem overhead. |
-| `hiroute_wal_oldest_pending_seconds` | Age of the oldest pending segment, using its modification time during recovery. Zero when caught up. |
-| `hiroute_wal_report_failures_total` | Failed usage RPC attempts, including retries. The fixed reasons are `timeout` for the reporter deadline and `unavailable` for other RPC failures. |
-| `hiroute_wal_last_ack_timestamp_seconds` | Unix time of the last advancing durable ACK in this process. Zero until the first advance. |
-
-The Gateway rebuilds pending gauges from verified segments and their per-record
-ACKs in the background, then updates them on durable writes and acknowledgements.
-Scrapes read only cached metadata. Failure counters and the last ACK time reset
-on restart. Evaluate pending age alongside backlog and collector readiness.
-An idle Gateway can have an old ACK without any pending work.
-
 ### 企业共享身份
 
 企业模式复用既有可靠头/正文标识解析，以请求固定的共享 HMAC 生成上下文、推理及历史
@@ -1287,7 +1222,7 @@ An idle Gateway can have an old ACK without any pending work.
 
 ### 企业 Tier 1 用量直报
 
-认证控制面省略 `--wal-directory` 时，通过 SyncConfig 共用的 gRPC 通道发送
+认证控制面通过 SyncConfig 共用的 gRPC 通道发送
 执行事实、运行关系和原生续接证据。可用 `--usage-buffer-max-bytes`（默认
 33,554,432 字节）与 `--usage-buffer-max-batches`（默认 4,096 批）调节内存上限。
 持续故障可能导致排队批次被逐出，进程终止可能丢失尚未确认的批次。可选的 Tier 2
@@ -1297,31 +1232,3 @@ Content 仍须使用与 Replay 隔离的私有挂载。
 包含积压大小、最早批次年龄、重试、拒绝、丢弃及最后确认时间。绑定 Pod 地址前须限制访问。
 收到 SIGTERM 或 Ctrl-C 时，先等待已接收请求结束，再为直报留出五秒排空窗口。
 stderr 记录 `direct_usage=flushed` 或 `direct_usage=dropped:<记录数>`。
-
-### 企业 Tier 1 WAL
-
-显式传入 `--wal-directory /absolute/private/wal`，将现有 execution_fact、
-run_relation、native_continuation 三条队列接入[持久化适配器](src/observation/wal.rs)。
-请求固定版本在入队前附为独立元数据，既有业务 envelope 不变。磁盘写入失败时，
-前台请求仍以非阻塞方式入队；既有 gap 记录声明被丢弃的生产者序号。
-本地 fsync ACK 释放队列内存。WAL 清理需要与发送批次匹配的 PG 持久 ACK。
-
-恢复读取时校验段摘要并保留原标识。启动时不解码历史载荷，注册新的 producer epoch，
-声明旧生产者可能存在未知的内存尾部缺口。配置仍为空，取得完整有效同步前保持 NotReady。
-WAL 目录通过内核锁只允许一个写入者，与 Replay/Content 临时盘隔离。
-启用主动同步后，[后台上报器](src/observation/wal/reporter.rs)复用配置同步的认证通道和进程身份，
-按已安装的工作区与控制代次发送。每次上报重新读取投射凭据。独立生产 Gateway 在 Unix 收到 SIGTERM、在 Windows 收到 Ctrl-C 后开始排空。
-就绪探针和新模型请求返回 503，已接收的流继续到终态。stderr 依次记录 Tier 1 本地刷新和最终上报结果。
-管理服务离线时，后继进程可重开保留的 WAL。为 `--wal-directory`、`HIROUTE_REPLAY_ROOT`
-与可选 Tier 2 Content 分别配置独立私有目录。见[排空时序及挂载归属](../../docs/gateway-enterprise-state.md#graceful-gateway-termination)。
-[发送探针](examples/t14_wal_sender_probe.rs)与[PG 接收探针](../management-storage/examples/t14_wal_receiver_probe.rs)
-使用独立的测试分帧端口验证存储算法，不代替生产认证通道。未获连续确认的空洞后记录即使已存 PG，也继续保留。
-PVC、共享状态、ACK、未知尾部和删除规则由
-[契约 2](../../docs/gateway-enterprise-state.md)统一定义。
-
-启用认证控制面与持久 WAL 后，可通过 `--wal-metrics-listen 127.0.0.1:9090` 开启独立的
-`GET /metrics`，默认关闭。端口没有认证或 TLS，绑定 Pod 地址前须限制访问来源。
-[指标说明](#optional-wal-delivery-metrics)列出统计口径。只统计需要用量确认的记录，
-排除独立保留的缺口证据。部分确认后仍按整段字节数计算。后台从磁盘重建，抓取只读内存。
-恢复中或快照不可用时，`hiroute_wal_metrics_ready` 为 0，积压指标暂不输出。
-上报失败次数和最后确认时间随进程重启清零。空闲时仅凭上次确认时间不能判定积压。

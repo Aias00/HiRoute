@@ -23,7 +23,7 @@ impl TestRoot {
     }
 
     fn open(&self) -> Tier2ContentSpill {
-        Tier2ContentSpill::open(&self.0.join("content"), &self.0.join("wal")).unwrap()
+        Tier2ContentSpill::open(&self.0.join("content")).unwrap()
     }
 }
 
@@ -39,25 +39,10 @@ fn content_root_is_exclusive_until_the_final_factory_clone_closes() {
     let spill = root.open();
     let factory = spill.factory();
     drop(spill);
-    assert!(Tier2ContentSpill::open(&root.0.join("content"), &root.0.join("wal")).is_err());
+    assert!(Tier2ContentSpill::open(&root.0.join("content")).is_err());
     drop(factory);
     let reopened = root.open();
     assert!(reopened.recovery().possible_tail_gap);
-}
-
-#[test]
-fn content_rejects_the_wal_root_and_both_nested_arrangements() {
-    let root = TestRoot::new();
-    let wal = root.0.join("wal");
-    for content in [&wal, &wal.join("content"), &root.0] {
-        assert!(matches!(
-            Tier2ContentSpill::open(content, &wal),
-            Err(ContentSpillError::InvalidRoot)
-        ));
-    }
-    let spill = root.open();
-    assert!(spill.check_tier1_root(&root.0.join("content")).is_err());
-    assert!(spill.check_tier1_root(&wal).is_ok());
 }
 
 #[test]
@@ -92,7 +77,7 @@ fn foreign_entries_are_preserved_and_prevent_unaccounted_new_writes() {
     let foreign = root.0.join("content/foreign.txt");
     fs::write(&foreign, b"keep").unwrap();
     assert!(matches!(
-        Tier2ContentSpill::open(&root.0.join("content"), &root.0.join("wal")),
+        Tier2ContentSpill::open(&root.0.join("content")),
         Err(ContentSpillError::RecoveryPending)
     ));
     assert_eq!(fs::read(foreign).unwrap(), b"keep");
@@ -147,27 +132,10 @@ fn replay_overlap_is_rejected_before_any_scratch_is_removed() {
     let marker = content.join("keep.raw");
     fs::write(&marker, b"Replay bytes").unwrap();
     assert!(matches!(
-        Tier2ContentSpill::open_isolated(&content, &root.0.join("wal"), &content),
+        Tier2ContentSpill::open_isolated(&content, &content),
         Err(ContentSpillError::InvalidRoot)
     ));
     assert_eq!(fs::read(&marker).unwrap(), b"Replay bytes");
-    assert!(!content.join(WRITER_LOCK_FILE).exists());
-}
-
-#[test]
-fn wal_replay_overlap_is_rejected_before_content_orphan_cleanup() {
-    let root = TestRoot::new();
-    let content = root.0.join("content");
-    let orphan = content.join("req-0123456789abcdef0123456789abcdef");
-    private_fs::prepare_storage_directory(&orphan).unwrap();
-    let marker = orphan.join("stream-0123456789abcdef01234567.content");
-    private_fs::write_material(&marker, b"retained content", private_fs::FileMode::Data).unwrap();
-    let wal = root.0.join("wal");
-    assert!(matches!(
-        Tier2ContentSpill::open_isolated(&content, &wal, &wal),
-        Err(ContentSpillError::InvalidRoot)
-    ));
-    assert_eq!(fs::read(&marker).unwrap(), b"retained content");
     assert!(!content.join(WRITER_LOCK_FILE).exists());
 }
 
@@ -180,7 +148,7 @@ fn a_replay_alias_cannot_share_the_content_root() {
     let alias = root.0.join("alias");
     std::os::unix::fs::symlink(&content, &alias).unwrap();
     assert!(matches!(
-        Tier2ContentSpill::open_isolated(&content, &root.0.join("wal"), &alias),
+        Tier2ContentSpill::open_isolated(&content, &alias),
         Err(ContentSpillError::InvalidRoot)
     ));
     assert!(!content.join(WRITER_LOCK_FILE).exists());
@@ -196,7 +164,7 @@ fn a_borrowed_public_directory_is_rejected_without_permission_repair() {
     private_fs::prepare_storage_directory(&content).unwrap();
     fs::set_permissions(&content, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(matches!(
-        Tier2ContentSpill::open(&content, &root.0.join("wal")),
+        Tier2ContentSpill::open(&content),
         Err(ContentSpillError::InvalidRoot)
     ));
     assert_eq!(

@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires isolated PG16.16 and the retained Gateway WAL input"]
+#[ignore = "requires isolated PG16.16 and the direct Gateway usage input"]
 async fn pg_safe_facts_opt_in_reads_failure_evidence_without_content_authority() {
     // Gateway descriptors at 1bee49d07. Both terminal fact shapes are admitted.
     const CURRENT_DIGEST: &str =
@@ -87,7 +87,7 @@ async fn pg_safe_facts_opt_in_reads_failure_evidence_without_content_authority()
         reports.extend(request);
     }
     let committed = pg
-        .commit_tier1_batch(WorkspaceId::DEFAULT, &epoch, &batch(&epoch, reports))
+        .commit_direct_tier1_batch(WorkspaceId::DEFAULT, &epoch, &batch(&epoch, reports))
         .await
         .unwrap();
     assert_eq!(committed.committed.len(), cases.len());

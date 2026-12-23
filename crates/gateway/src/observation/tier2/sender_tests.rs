@@ -7,7 +7,7 @@ use crate::server::core_runtime::observation::{
     CONVERSATION_CONTENT_PORT_DIGEST, CONVERSATION_CONTENT_SCHEMA, LIFECYCLE_FACT_SCHEMA,
     OBSERVATION_ACK_SCHEMA, OBSERVATION_GAP_HEARTBEAT_SCHEMA, OBSERVATION_NACK_SCHEMA,
     ObservationEnvelopeViolationV1, ObservationNackDetailV1, ObservationNackV1,
-    wal::WalBundleVersion,
+    RequestBundleVersion,
 };
 use hiroute_diagnostics::{event::ObservationChannel, runtime::DiagnosticsPort};
 use serde_json::{Value, json};
@@ -118,8 +118,8 @@ impl Tier2ReportPort for TestPort {
     }
 }
 
-fn source() -> Arc<WalBundleVersion> {
-    Arc::new(WalBundleVersion {
+fn source() -> Arc<RequestBundleVersion> {
+    Arc::new(RequestBundleVersion {
         workspace_id: "workspace".into(),
         control_epoch: "control-epoch".into(),
         bundle_revision: 7,
@@ -192,7 +192,7 @@ fn instance(process_epoch: &str) -> InstanceIdentity {
 
 fn producer_run(
     streams: Vec<ObservationFeedbackIdentityV1>,
-    source: &WalBundleVersion,
+    source: &RequestBundleVersion,
 ) -> Tier2ProducerRun {
     Tier2ProducerRun {
         streams,
@@ -437,7 +437,7 @@ async fn epoch_replacement_cancels_unconfirmed_data_without_retagging() {
     let old_lifecycle = producer_for_process("lifecycle", sink.clone(), "old-producer-epoch");
     let old_content =
         producer_for_process("conversation_content", sink.clone(), "old-producer-epoch");
-    let replacement = Arc::new(WalBundleVersion {
+    let replacement = Arc::new(RequestBundleVersion {
         workspace_id: "workspace".into(),
         control_epoch: "replacement-epoch".into(),
         bundle_revision: 8,
@@ -638,7 +638,7 @@ impl Burst {
         }
         let identity = producer.identity().unwrap();
         let old_run = producer_run(vec![identity.clone()], &source());
-        let replacement = WalBundleVersion {
+        let replacement = RequestBundleVersion {
             control_epoch: "replacement".into(),
             ..(*source()).clone()
         };

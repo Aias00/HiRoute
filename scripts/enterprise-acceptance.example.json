@@ -24,7 +24,7 @@
     {
       "origin": "http://127.0.0.1:18417",
       "execution_producer": {
-        "producer_id": "REPLACE_FROM_TRUSTED_REGISTRATION_A",
+        "producer_id": "REPLACE_FROM_GATEWAY_PROCESS_A",
         "producer_epoch": "REPLACE_WITH_A_ORIGINAL_EPOCH",
         "stream_id": "REPLACE_WITH_A_ORIGINAL_STREAM"
       }
@@ -32,7 +32,7 @@
     {
       "origin": "http://127.0.0.1:18418",
       "execution_producer": {
-        "producer_id": "REPLACE_FROM_TRUSTED_REGISTRATION_B",
+        "producer_id": "REPLACE_FROM_GATEWAY_PROCESS_B",
         "producer_epoch": "REPLACE_WITH_B_ORIGINAL_EPOCH",
         "stream_id": "REPLACE_WITH_B_ORIGINAL_STREAM"
       }

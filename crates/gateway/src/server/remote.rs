@@ -20,9 +20,7 @@ use std::sync::Arc;
 use http::Uri;
 
 use super::composition::ProductionPorts;
-use super::core_runtime::observation::{
-    GatewayObservation, direct_usage::DirectUsageBuffer, wal::Tier1Wal,
-};
+use super::core_runtime::observation::{GatewayObservation, direct_usage::DirectUsageBuffer};
 use super::{
     GatewayLaunchIdentity, GatewayLauncher, GatewayLauncherError, ProductionGatewayRuntime,
 };
@@ -123,12 +121,6 @@ fn capture_proxy_environment()
     )
 }
 
-/// Tier 1 delivery for an authenticated control-plane connection.
-pub enum UsageDelivery {
-    Wal(Arc<Tier1Wal>),
-    Direct(Arc<DirectUsageBuffer>),
-}
-
 impl GatewayLauncher {
     #[cfg(feature = "e2e-test-control")]
     pub fn from_control_plane_with_test_control_and_observation(
@@ -173,40 +165,29 @@ impl GatewayLauncher {
         listen: std::net::SocketAddr,
         launch_identity: GatewayLaunchIdentity,
         sync: Option<RemoteSyncOptions>,
-        wal: Option<Arc<Tier1Wal>>,
+        buffer: Option<Arc<DirectUsageBuffer>>,
         redis: Option<Arc<crate::shared_redis::SharedRedis>>,
         #[cfg(feature = "e2e-test-control")] test_control: Option<
             super::test_control::E2eControlOptions,
         >,
     ) -> Result<Self, GatewayLauncherError> {
         if let Some(sync) = sync {
-            let delivery =
-                wal.map_or_else(|| UsageDelivery::Direct(Arc::default()), UsageDelivery::Wal);
             return Self::standalone_authenticated_control_plane(
                 listen,
                 launch_identity,
                 sync,
-                delivery,
+                buffer.unwrap_or_default(),
                 redis,
                 None,
                 #[cfg(feature = "e2e-test-control")]
                 test_control,
             );
         }
-        let observation = wal
-            .as_ref()
-            .map(|wal| {
-                check_replay_root(wal)?;
-                wal.observation(512 * 1024)
-                    .map(Arc::new)
-                    .map_err(|error| GatewayLauncherError::Listener(error.to_string()))
-            })
-            .transpose()?;
         Self::compose_remote(
             listen,
             launch_identity,
             None,
-            observation,
+            None,
             redis,
             None,
             #[cfg(feature = "e2e-test-control")]
@@ -214,12 +195,12 @@ impl GatewayLauncher {
         )
     }
 
-    /// Assemble authenticated sync with either Tier 1 delivery mode and optional Tier 2.
+    /// Assemble authenticated sync with direct Tier 1 delivery and optional Tier 2.
     pub fn standalone_authenticated_control_plane(
         listen: std::net::SocketAddr,
         launch_identity: GatewayLaunchIdentity,
         sync: RemoteSyncOptions,
-        delivery: UsageDelivery,
+        buffer: Arc<DirectUsageBuffer>,
         redis: Option<Arc<crate::shared_redis::SharedRedis>>,
         tier2: Option<Tier2SenderOptions>,
         #[cfg(feature = "e2e-test-control")] test_control: Option<
@@ -231,7 +212,7 @@ impl GatewayLauncher {
                 listen,
                 launch_identity,
                 sync,
-                delivery,
+                buffer,
                 redis,
                 options,
                 #[cfg(feature = "e2e-test-control")]
@@ -239,18 +220,11 @@ impl GatewayLauncher {
             )
             .map(|(launcher, _)| launcher);
         }
-        let observation = match &delivery {
-            UsageDelivery::Wal(wal) => {
-                check_replay_root(wal)?;
-                wal.observation(512 * 1024)
-                    .map_err(|error| GatewayLauncherError::Listener(error.to_string()))?
-            }
-            UsageDelivery::Direct(buffer) => GatewayObservation::with_direct_usage(buffer.clone()),
-        };
+        let observation = GatewayObservation::with_direct_usage(buffer.clone());
         Self::compose_remote(
             listen,
             launch_identity,
-            Some((sync, delivery)),
+            Some((sync, buffer)),
             Some(Arc::new(observation)),
             redis,
             None,
@@ -262,7 +236,7 @@ impl GatewayLauncher {
     fn compose_remote(
         listen: std::net::SocketAddr,
         launch_identity: GatewayLaunchIdentity,
-        sync: Option<(RemoteSyncOptions, UsageDelivery)>,
+        sync: Option<(RemoteSyncOptions, Arc<DirectUsageBuffer>)>,
         observation: Option<Arc<GatewayObservation>>,
         redis: Option<Arc<crate::shared_redis::SharedRedis>>,
         tier2: Option<(bool, tier2_service::Tier2ScopePublisher)>,
@@ -335,14 +309,13 @@ impl GatewayLauncher {
             runtime.set_content_capture(enabled);
         }
         let control_sync = sync
-            .map(|(options, delivery)| {
+            .map(|(options, buffer)| {
                 sync_service::management_services(
                     options,
-                    delivery,
+                    buffer,
                     installer,
                     &mut runtime,
                     upstream_worker,
-                    observation.as_deref(),
                 )
             })
             .transpose()?;
@@ -390,19 +363,12 @@ impl GatewayLauncher {
     }
 }
 
-fn check_replay_root(wal: &Tier1Wal) -> Result<(), GatewayLauncherError> {
-    let replay = crate::replay::ReplayConfig::from_environment()
-        .map_err(|error| GatewayLauncherError::Listener(error.to_string()))?;
-    wal.check_replay_root(&replay.root)
-        .map_err(|error| GatewayLauncherError::Listener(error.to_string()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn authenticated_launcher_composes_direct_usage_without_wal() {
+    fn authenticated_launcher_composes_direct_usage() {
         use hiroute_control_protocol::v1::InstanceIdentity;
         use std::time::Duration;
 
@@ -434,7 +400,7 @@ mod tests {
         )
         .unwrap();
         let (_, usage) = launcher.control_sync.as_ref().unwrap();
-        assert!(matches!(usage.delivery, UsageDelivery::Direct(_)));
+        assert_eq!(usage.buffer.metrics().queue_batches(), 0);
         assert!(!usage.identity.process_epoch.is_empty());
         assert!(usage.generations.borrow().is_none());
         let super::super::GatewayMode::Production { runtime, .. } = launcher.mode else {

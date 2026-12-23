@@ -17,10 +17,7 @@ mod rpc;
 pub use deletion::ManagementDeletionRedisDeployment;
 mod sync;
 mod tier2;
-pub use sync::{
-    GatewaySyncDeployment, GatewaySyncPolicy, ManagementSync, WalAuthorityReloadDeployment,
-    read_deployment,
-};
+pub use sync::{GatewaySyncDeployment, GatewaySyncPolicy, ManagementSync, read_deployment};
 pub use tier2::Tier2Deployment;
 #[cfg(test)]
 mod retained_deletion_tests;

@@ -88,7 +88,7 @@ COMMIT;
 在启动 `bootstrap.yaml` 或运行管理端迁移前，在部署流水线中调用 `assess`。
 Helm 用部署方审核后的字节建议设置实际 PG PVC 申请值。仓库的
 [Kubernetes 启动清单](enterprise-kubernetes.zh-CN.md) 接入已有 PostgreSQL，
-管理状态 PVC 与 Gateway WAL PVC 各有自己的用途。扩容计划须指向实际 PG PVC。
+管理状态 PVC 与 PostgreSQL 数据卷各有自己的用途。Gateway 无持久卷；扩容计划须指向实际 PG PVC。
 
 ```sh
 python3 -B scripts/enterprise_pg_capacity.py assess pg-capacity-evidence.json

@@ -106,27 +106,16 @@ restored copy, so the transaction capacity check is installed with the applicati
 
 The Gateway reuses its rotating projected CA/token and existing shared connection.
 It binds the original pinned bundle before enqueueing, rather than substituting
-its later active head. No Tier2 input enters Tier1 WAL, usage or accounting ACKs.
+its later active head. Tier2 input is independent of usage and accounting ACKs.
 
-Production holder grants are explicitly management-owned: allowed channels and
-an immutable authorization ID join an existing trusted WAL volume/holder. The
-first announcement binds each channel to one current T12 process and exact stream
-in the same transaction as its live-session check. Sends hold that session,
-registration and grant through commit. The sender cannot grant itself a volume,
-channel, workspace or Pod identity. In static mode, replacing a process or tuple
-requires revoking the authorization ID and supplying a new grant. Revocation is durable
-across replicas/reopen, including replicas holding an old file. Omission from a
-file is not global revocation. Exact static tuple assignments remain supported
-and grant no dynamic registration. See the bilingual
-[deployment guide](../../../../../docs/management-gateway-sync.md#optional-tier-2-telemetry).
-
-Managed Tier2 derives the holder and its channels from the existing trusted WAL
-mount snapshot when `tier2.managed_capture` is true. Both channels can announce
-at startup. Within one accounting epoch, a replacement process must pass fresh
-TokenReview and match the current T12 process session before it can bind a new
-tuple. Replaced bindings remain reserved in PG with uncertain-tail coverage.
-Replace trusted WAL mounts through the existing WAL ownership workflow and
-refresh the management replicas that read that snapshot.
+Production holder grants are management-owned and derived from the freshly
+TokenReview-verified workload identity for each allowed channel. The first
+announcement binds the channel to the current confirmed process and exact
+producer stream in the same transaction as its live-session check. Sends hold
+that session, registration and grant through commit. A replacement process must
+pass fresh TokenReview and match the current process session before binding a
+new stream. Replaced bindings remain reserved in PostgreSQL with uncertain-tail
+coverage. Static tuple grants retain explicit, durable revocation across replicas.
 
 For managed content writes, the transaction holds the live policy row through
 commit and uses the exact retained bundle of the request. Both the current PG

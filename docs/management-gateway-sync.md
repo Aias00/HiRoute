@@ -26,16 +26,16 @@ When the gRPC message header declares a larger size, Gateway returns
 For Kubernetes startup commands, see the [cluster deployment guide](enterprise-kubernetes.zh-CN.md).
 The [fresh-deployment acceptance reference](enterprise-deployment-acceptance.md)
 connects schema bootstrap, normal source/price/Plan authoring, employee issuance,
-trusted WAL registration and two-Gateway accounting. Fixture preparation is not
+authenticated workload identity and two-Gateway accounting. Fixture preparation is not
 a deployer command.
 
 [全新部署验收参考](enterprise-deployment-acceptance.md)将空库、正常作者入口、员工授权、
-可信WAL登记和双Gateway账务串联；测试写库不作为生产部署入口。
+工作负载身份验证和双 Gateway 账务串联；测试写库不作为生产部署入口。
 
 Management caches only successful, fully validated TokenReview identities. Each
 entry is keyed by a length-framed SHA-256 digest of the opaque token, audience,
 allowed namespace/ServiceAccount and declared Pod namespace, account, name and
-UID. Process epochs remain inputs to the PG and WAL admission fences. A cache
+UID. Process epochs remain inputs to the PG admission fences. A cache
 hit still requires the RPC deadline to be live. Failures are never cached.
 The fixed lifetime starts when the review begins and never slides on use;
 unverified JWT claims, including `exp`, do not participate.
@@ -66,7 +66,7 @@ layouts fail closed. The management deployment supplies one persistent, external
 protected, nonzero 32-byte `protection_key_file`. Losing or changing that root does
 not initialize over retained ciphertext. Provider material and immutable protobuf
 bundles are encrypted in PG; their exact reference/generation and workspace are
-bound into authenticated encryption. No configuration snapshot is restored from WAL.
+bound into authenticated encryption. Gateway configuration snapshots remain memory-only.
 
 Add `--management-sync-config /absolute/sync.json` to the existing
 `hirouted --role management --management-config /absolute/runtime.json --workspace WORKSPACE`
@@ -102,14 +102,12 @@ name and certificate chain using the platform-provided CA bundle.
 部署时将服务端证书链和配套私钥挂载到 `tls_directory`，由 HiRoute 管理端热加载；
 Gateway 使用平台提供的 CA 信任包校验服务名和证书链。
 
-These values have no implicit production defaults. T65 owns deployment calibration.
-With `usage_authority_file` configured, `ManagementHandle::start_gateway_sync`
-composes the frozen SyncConfig/ReportUsageBatch service and a separate optional
-internal `hiroute.loss.v1.GatewayLossReport` service with the same
-reviewed workload identity. The file supplies the original producer/PVC
-bindings for the active accounting epoch. Omitting the file selects SyncConfig
-alone. Each receiving path confirms its own durable PG transaction. See the
-[management receiver contract](../crates/management-rpc/README.md#reportlossevidence-receiver).
+Lease and capacity values are explicit deployment inputs. The management listener
+always includes the Direct ReportUsageBatch receiver alongside SyncConfig.
+Authenticated workload identity and the confirmed live process in PostgreSQL
+supply admission; no operator-owned producer or volume registration is required.
+Each accepted usage batch is acknowledged only after its PG transaction commits.
+See the [management receiver contract](../crates/management-rpc/README.md).
 
 ## Optional Key budget reads
 
@@ -161,92 +159,27 @@ companion 后重跑带显式 `--runtime-role` 的正式 `bootstrap-gateway-sync`
 省略配置不影响原 SyncConfig 启动；选中预算后无法核验真实余额或完整历史时返回
 `Unavailable`，不返回推测的零余额。
 
-## Discover the epoch and register WAL ownership
+## Discover the current epoch
 
-After bootstrap, start the management process with its SyncConfig deployment and
-omit `usage_authority_file` for the first startup. SyncConfig initializes the
-durable workspace generation. Query it using the management runtime PG config
-on the management host:
+After bootstrap and management startup, query the committed workspace generation
+using the runtime identity on the management host:
 
 ```sh
 hiroute-management-db --config /absolute/runtime.json gateway-epoch --workspace WORKSPACE
 ```
 
-The output is `{"workspace_id":"WORKSPACE","control_epoch":"COMMITTED_EPOCH","recovery_ready":true}`.
-This command uses a read-only transaction and rejects a migration/owner identity.
-It requires the normal runtime role's schema access and SELECT access to
-`gateway_sync_meta`, `gateway_sync_workspaces` and `gateway_control_epochs`. It does not need the
-snapshot protection key. A workspace with no initialized epoch returns
-`{"workspace_id":"WORKSPACE","control_epoch":null,"recovery_ready":false}`
-and creates nothing. Missing schema, permission or connection failures exit
-nonzero with the existing closed error codes. A committed epoch whose
-`recovery_ready` is false remains fenced until the recovery owner completes its
-normal recovery procedure.
+The read-only response contains `workspace_id`, `control_epoch` and
+`recovery_ready`. A missing workspace returns a null epoch and false readiness
+without creating it. A recovery-in-progress workspace stays fenced. This command
+rejects migration/owner identities and requires the runtime role's schema access
+and SELECT permission on the Gateway sync tables. It needs no protection key.
+Wait for a non-null, ready epoch and confirmed full configuration on both
+Gateways before opening model traffic. Process restarts and Pod replacement need
+fresh authenticated SyncConfig, with no producer-registration step.
 
-Start each Gateway with its actual dedicated `--wal-directory`. It durably writes
-`producer-<sha256>.json` before recording facts. A trusted operator reads the
-`identities` from these registration records on that exact mounted volume and
-independently verifies the immutable PVC UID and current Pod identity through the
-deployment controller/Kubernetes API. Producer coordinates describe WAL origin.
-The management holder identity comes from the trusted deployment view. Review of
-a Gateway token alone does not establish a PVC assignment.
-
-Install a management-owned file at an absolute path. The following object shows
-one volume and the three producer streams. Replace every example coordinate with
-the verified current epoch, actual volume, holder and exact producer coordinates:
-
-```json
-{
-  "schema": "hiroute.management-wal-registrations/v1",
-  "workspace_id": "WORKSPACE",
-  "control_epoch": "COMMITTED_EPOCH",
-  "mounts": [{
-    "volume": {"workspace_id":"WORKSPACE","control_epoch":"COMMITTED_EPOCH","claim_uid":"PVC_UID"},
-    "holder": {"namespace":"gateway-system","service_account":"gateway","pod_name":"gateway-0","pod_uid":"POD_UID"}
-  }],
-  "producers": [
-    {"volume":{"workspace_id":"WORKSPACE","control_epoch":"COMMITTED_EPOCH","claim_uid":"PVC_UID"},"producer":{"producer_epoch":"EXECUTION_EPOCH","stream":"execution_fact","producer_id":"EXECUTION_PRODUCER","stream_id":"EXECUTION_STREAM"}},
-    {"volume":{"workspace_id":"WORKSPACE","control_epoch":"COMMITTED_EPOCH","claim_uid":"PVC_UID"},"producer":{"producer_epoch":"RELATION_EPOCH","stream":"run_relation","producer_id":"RELATION_PRODUCER","stream_id":"RELATION_STREAM"}},
-    {"volume":{"workspace_id":"WORKSPACE","control_epoch":"COMMITTED_EPOCH","claim_uid":"PVC_UID"},"producer":{"producer_epoch":"NATIVE_EPOCH","stream":"native_continuation","producer_id":"NATIVE_PRODUCER","stream_id":"NATIVE_STREAM"}}
-  ]
-}
-```
-
-For two Gateways, assign their actual PVCs and Pod UIDs separately. Keep
-`usage_authority_file` writable only by the trusted deployment owner and projected
-read-only into management. The v1 file is read at listener startup. Kubernetes
-installations can enable revisioned v2 refresh and run a registrar under their
-existing deployment identity. The registrar verifies the current StatefulSet Pod,
-container process, attached PVC UID, committed epoch and content-addressed
-producer file before a compare-and-swap update. A different Pod UID additionally
-requires scoped evidence from the storage and deployment owners. See the
-[enablement, takeover and recovery runbook](enterprise-wal-registration.zh-CN.md#4-启用自动登记与热刷新).
-
-A v2 snapshot retains v1 registrations as its `registrations` member. It adds
-a positive `revision`, one `sessions` entry of `claim_uid` and `process_epoch`
-per volume, and a `revoked_producers` array keyed by `stream` and
-`producer_epoch`. An explicit null process epoch retires a claim. Original
-producer bindings and revocations are retained across revisions. A management
-receiver checkpoints the accepted revision on its private state PVC and switches
-the usage and loss authority atomically after admitted commits drain. An unreadable,
-invalid, stale or contradictory projection fences those receivers. For v2, each
-commit also requires a workload verified within the configured authentication
-cache lifetime and the exact active, confirmed
-PG session in the current accounting epoch. Pending reports keep their original
-coordinates while the current authorized process replays them. Accounting epoch
-changes follow [management epoch recovery](management-pg-recovery.md#promote-a-restored-management-epoch).
-
-首次部署先用 Sync-only 管理进程建立持久 epoch，再以 runtime 身份执行
-`gateway-epoch --workspace WORKSPACE` 查询。命令使用只读事务，未初始化返回
-`control_epoch: null`、`recovery_ready: false`，不会创建工作区或解除恢复围栏。
-查询结果中的 epoch 来自 PG 已提交工作区，PG 连接资料仅留在管理端。
-
-运维方从独占 WAL 卷读取原始注册，通过受信部署视图核实 PVC UID、当前 Pod/SA
-及进程会话。v1 启动时读取。启用 v2 后，现有部署身份可自动追加同 Pod 重启的三流
-坐标并保留历史；Pod UID 变化仍需要部署及存储所有者提供接管证据。管理端保存
-已接受版本，通过共享提交围栏原子切换 usage/loss 授权；无效、回退或缺失投影拒绝
-接收。v2 的每次提交都绑定 TokenReview 核验的 Pod、该卷授权的进程及 PG 已确认
-的当前会话。操作步骤见 [WAL 登记指南](enterprise-wal-registration.zh-CN.md#4-启用自动登记与热刷新)。
+中文要点：`gateway-epoch` 只读，不创建工作区或解除恢复围栏。确认当前代已就绪，
+两个 Gateway 均安装并确认完整配置后再开放流量。新 Pod／进程通过原 TLS 和
+TokenReview 身份重新同步，无需登记卷或生产者。
 
 ## Publication and failure behavior
 
@@ -301,7 +234,7 @@ look for `stage=publish outcome=publication_reused` on publication or
 revisions or payloads, deletion cursors, identity and recovery failures.
 Gateway RPCs retain their existing status codes and generic messages.
 
-A new process always receives Full, including when its Pod UID and WAL volume match
+A new process always receives Full, including when its Pod UID matches
 the previous process. Deletion pages are ordered within control_epoch; ACKs cannot
 advance beyond an offered prefix, old epochs cannot clear new state, and an old or
 unproven cursor requires a complete mirror reset. Rejected versions retain bounded
@@ -338,7 +271,7 @@ SyncConfig 仍由原事务选择响应和续租。首次或变更发布复用成
 `stage=publish outcome=refresh_reused`。可按静态 `stage`、`code`、`reason` 区分发布输入变化、
 版本或载荷冲突、删除游标、身份和恢复围栏。RPC 保持现有状态码和通用消息。
 
-新进程必须先取得完整有效快照，即使 Pod UID、WAL 卷不变。PG 断连、依赖缺失、
+新进程必须先取得完整有效快照，即使 Pod UID 不变。PG 断连、依赖缺失、
 凭据撤销或传输语义不一致均不能生成新可用清单。删除游标按 control_epoch 单调分页，
 只接受已下发且完成本地清理的 ACK；过旧或无法证明的游标返回整镜像重置。
 预算这里只发布真实账本已经供应的周期、代次和定义引用，不用配置金额充值或重置。
@@ -347,23 +280,11 @@ SyncConfig 仍由原事务选择响应和续租。首次或变更发布复用成
 V1/V2 组装向量位于 `crates/daemon/src/management/sync_tests.rs`。用例需要显式独占
 `HIROUTE_PG_FIXTURE_MANIFEST`，执行遵循项目验证脚本与提交绑定。内部适配断言不替代
 T10/T15 凭据经 TLS 同步、真实上游和账务对账；T09 的受控 TokenReview 不替代真实集群
-身份、证书/PVC 接管及 Higress xDS 验收。Sync-only 启动不伪造上报持久 ACK。
+身份、证书轮换及 Higress xDS 验收。用量 ACK 只表示对应 PostgreSQL 事务已经提交。
 
 Session erasure and optional management `deletion_redis` use the [single PG transaction and independent cleanup phases](management-session-deletion.md). A replica timeout is not a clear ACK.
 
 会话删除与可选管理 `deletion_redis` 配置见[删除补偿指南](management-session-deletion.md)；副本超时不等于已清理。
-
-The internal loss route is present only when `usage_authority_file` supplies the
-real trusted receiver. Sync-only and existing `start_rpc`/`serve` calls preserve
-T05's two methods and leave the additional service unregistered. Loss evidence
-uses the same TLS/token review and durable recovery admission as the ordinary
-receiver; its response contains only evidence scope/batch identity and never a
-usage watermark. Gateway loss retries do not reclaim ordinary WAL segments.
-
-损失证据通过同一 TLS listener 的独立内部服务上报，不修改冻结 T05 的两个 RPC。
-仅在管理侧配置可信 WAL 归属并装配真实接收器时注册；原 Sync-only／serve／start_rpc
-入口保持旧服务。证据事务复用当前控制代及恢复进程准入围栏，回执不授予计费水位
-或普通 WAL 回收权限。Gateway 仍复用原投射 CA／Token 和共享连接，不复制认证栈。
 
 ## Optional Tier 2 telemetry
 
@@ -378,8 +299,7 @@ To enable it, add an explicit `tier2` object to the management sync deployment:
 
 ```json
 {
-  "authority_file": "/run/hiroute/tier2-authority.json",
-  "capture_content": false,
+  "managed_capture": true,
   "max_batch_records": 128,
   "max_batch_bytes": 4194304,
   "max_in_flight": 4,
@@ -387,77 +307,29 @@ To enable it, add an explicit `tier2` object to the management sync deployment:
 }
 ```
 
-These sample limits are deployment inputs, not calibrated production defaults.
-Gateway reduces its per-lane batch size when Management rejects a record or
-byte budget, down to one record for older deployments with smaller limits.
-The byte budget must still accommodate an individual record.
-Omit the object to leave the Tier 2 service unregistered. The authority file is
-operator-owned, never writable by a Gateway. For process-generated streams use:
+These limits are deployment inputs, not calibrated production defaults. Omit
+`tier2` to leave its service unregistered. The receiver derives stream bindings
+from the authenticated Pod and confirmed process in the same PG transaction;
+there is no holder, claim or producer-registration input. A replacement process
+must first complete authenticated configuration sync.
 
-```json
-{
-  "schema": "hiroute.management-tier2-registrations/v2",
-  "workspace_id": "personal/default",
-  "control_epoch": "the-current-management-epoch",
-  "holders": [{
-    "authorization_id": "gateway-0-start-001",
-    "claim_uid": "the-registered-wal-pvc-uid",
-    "holder": {
-      "namespace": "hiroute",
-      "service_account": "gateway",
-      "pod_name": "gateway-0",
-      "pod_uid": "the-current-pod-uid"
-    },
-    "channels": ["lifecycle"]
-  }],
-  "producers": [],
-  "revoked_authorization_ids": []
-}
-```
+Gateway enables its sender with `--tier2-managed-content`,
+`--tier2-content-directory /run/hiroute-content` and
+`--tier2-timeout-ms 5000`. Use an exclusive 512 MiB emptyDir separate from Replay.
+Lifecycle delivery is enabled; conversation bodies additionally require the
+workspace capture policy, which defaults off and is distributed through SyncConfig.
+Gateway reduces its per-lane batch size when Management rejects a record or byte
+budget, down to one record; the budget must fit an individual record.
 
-The holder and claim must match the already configured `usage_authority_file`.
-Both receivers consume one parsed operator snapshot, so an atomic file replacement
-cannot split their mount view. The first announcement fixes each permitted channel
-to the current live T12 process and exact stream in the same PG transaction.
-A process restart or replacement does not inherit this binding. Stop/fence old
-writers, list the prior ID in `revoked_authorization_ids`, remove its active grant
-and supply a distinct ID for the new holder/process. Restart management with the
-updated operator configuration. Revoked IDs cannot be restored, old replicas
-cannot use them, and omission alone does not revoke another replica's policy.
-PG backups include grants, bindings and revocations with content/checkpoints.
+Retries retain original bytes, stream IDs and BundleVersion. Historical HMAC
+checks and deletion barriers remain in force. An unavailable volatile tail stays
+unknown without an invented loss count. Disabling capture neither persists bodies
+nor rewrites historical capture status.
 
-The existing exact-tuple mode remains available with
-`hiroute.management-tier2-registrations/v1` and `producers` entries containing
-`channel`, `producer_id`, `producer_epoch`, `stream_id` and `holder`. It creates no
-dynamic grant. V2 may also carry these exact assignments. Keep all replicas on
-the intended static policy when withdrawing exact assignments.
-
-Gateway enables the production sender only with explicit
-`--tier2-content-directory /run/hiroute-content --tier2-timeout-ms 5000`, alongside
-its existing authenticated control-plane and WAL flags. Use an exclusive 512 MiB
-emptyDir separate from Tier 1 WAL and Replay. Lifecycle is enabled; permitted
-conversation capture additionally requires `--tier2-capture-content` and a
-management grant containing `conversation_content` with `capture_content: true`.
-A lifecycle-only sender announces only lifecycle. The terminal Tier 1 execution fact records the content-capture policy pinned for the request. Receivers accept older facts that omit it. Disabling content does not
-persist bodies or fabricate capture loss. Retries retain original bytes, stream
-IDs and BundleVersion; historical HMAC checks and deletion barriers are unchanged.
-An unavailable volatile tail stays unknown without an invented loss count.
-
-会话正文状态取决于请求发生时的采集策略和留存证据。旧请求缺少证据时显示「采集状态未知」；后续启停采集不会改写它的历史状态。
-
-可选 Tier 2 仍默认关闭。管理端显式配置 `tier2`，Gateway 显式配置独占 Content
-目录和超时后，才在原 TLS／TokenReview 通道上装配独立内部服务；T05 两个 RPC
-保持不变，也不改变管理员登录或员工权限。
-
-V2 授权文件由管理方控制，只允许已有可信 WAL PVC 的精确 holder 和指定 channel。
-首次通告与当前 T12 进程会话检查在同一 PG 事务中绑定临时 stream，不能通过通告
-自授权限或跨 Pod／进程／控制代接管。进程重启后需明确撤销旧授权 ID，再配置新 ID；
-省略旧项不等于全副本撤销。原 V1 精确 tuple 模式继续可用，不获得动态注册能力。
-
-仅配置发送目录时只上报 lifecycle；正文还需 Gateway 的 `--tier2-capture-content`、
-管理端 `capture_content: true` 和对应 channel 授权。Content 使用与 WAL／Replay
-分离的 512 MiB emptyDir。正文禁用、原始 bundle／历史 HMAC、删除围栏、未知尾部
-和账务边界保持原语义；上报失败不会转入计费 WAL，也不生成丢失条数或计费水位。
+管理端显式配置 `tier2.managed_capture: true` 后，发送端通过已验证的 Pod 与当前进程
+自动绑定，不依赖卷、holder 或生产者登记文件。Gateway 配置独立 Content 临时目录和
+超时；正文采集由默认关闭的工作区策略控制。重启或替换需要先完成完整配置同步。
+正文状态依据请求发生时的采集策略和留存证据；后续启停不会改写历史状态。
 
 ## Managed content capture policy
 

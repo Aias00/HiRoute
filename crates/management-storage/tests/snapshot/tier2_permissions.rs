@@ -179,7 +179,7 @@ async fn commit_origin(
     });
     let envelope = serde_json::to_vec(&wire).unwrap();
     hiroute_integrations::gateway::project_execution_payload(&envelope).unwrap();
-    let batch = v1::ReportUsageBatchRequest {
+    let mut batch = v1::ReportUsageBatchRequest {
         instance: Some(instance.clone()),
         control_epoch: version.control_epoch.clone(),
         batch_id: format!("{request}-origin"),
@@ -195,8 +195,13 @@ async fn commit_origin(
             envelope,
         }],
     };
+    batch.batch_id = hiroute_management_storage::tier1::content_addressed_batch_id(
+        &version.workspace_id,
+        &version.control_epoch,
+        &batch.records,
+    );
     let committed = pool
-        .commit_managed_tier1_batch(&version.workspace_id, &version.control_epoch, &batch)
+        .commit_direct_tier1_batch(&version.workspace_id, &version.control_epoch, &batch)
         .await
         .unwrap();
     assert_eq!(committed.committed.len(), 1);

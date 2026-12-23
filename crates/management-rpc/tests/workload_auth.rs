@@ -4,98 +4,10 @@ mod support;
 
 use std::time::{Duration, Instant};
 
-use hiroute_control_protocol::loss::v1::ReportLossEvidenceRequest;
 use hiroute_control_protocol::v1::{ReportUsageBatchRequest, SyncConfigRequest};
 use support::{ApiFixture, Harness, SLOW_DELAY, call, instance, wait_for};
 use tonic::{Code, Request};
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn loss_rpc_requires_reviewed_workload_before_evidence_dispatch() {
-    let api = ApiFixture::start().await;
-    let mut harness = Harness::start(&api, Duration::from_secs(1)).await;
-    for (token, expected) in [
-        ("invalid-audience", Code::Unauthenticated),
-        ("wrong-uid", Code::PermissionDenied),
-        ("api-error", Code::Unavailable),
-    ] {
-        let status = harness
-            .loss_client
-            .report_loss_evidence(support::authenticated(
-                ReportLossEvidenceRequest {
-                    instance: Some(instance()),
-                    ..Default::default()
-                },
-                token,
-                None,
-            ))
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(status.code(), expected);
-        assert_eq!(harness.effects.snapshot().loss_evidence_writes, 0);
-    }
-    for _ in 0..2 {
-        harness
-            .loss_client
-            .report_loss_evidence(support::authenticated(
-                ReportLossEvidenceRequest {
-                    instance: Some(instance()),
-                    ..Default::default()
-                },
-                "valid",
-                None,
-            ))
-            .await
-            .unwrap();
-    }
-    let effects = harness.effects.snapshot();
-    assert_eq!(effects.loss_evidence_writes, 2);
-    assert_eq!(effects.accounting_writes, 0);
-    assert_eq!(effects.configuration_reads, 0);
-    assert_eq!(api.count("valid").entered, 2);
-    harness.finish().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn legacy_tls_entry_keeps_loss_service_absent_without_internal_owner() {
-    let api = ApiFixture::start().await;
-    let mut harness =
-        Harness::start_with_handlers(&api, Duration::from_secs(1), support::Effects::default())
-            .await;
-    let error = harness
-        .loss_client
-        .report_loss_evidence(support::authenticated(
-            ReportLossEvidenceRequest {
-                instance: Some(instance()),
-                ..Default::default()
-            },
-            "valid",
-            None,
-        ))
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(error.code(), Code::Unimplemented);
-    assert_eq!(api.count("valid").entered, 0);
-    let reply = harness
-        .client
-        .sync_config(support::authenticated(
-            SyncConfigRequest {
-                instance: Some(instance()),
-                ..Default::default()
-            },
-            "valid",
-            None,
-        ))
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(reply.target_version.unwrap().bundle_revision, 41);
-    harness.finish().await;
-}
-
-/// These are controlled HTTPS TokenReview substitutes. Issuer, signature and
-/// expiry decisions are returned by the substitute, and require T50 cluster proof.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn both_tls_rpcs_review_every_call_and_reject_without_business_effects() {
     let api = ApiFixture::start().await;

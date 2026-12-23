@@ -1,5 +1,5 @@
 //! Admission and exact losses for the enterprise lifecycle stream.
-use super::super::super::{latency::RequestLatency, wal::WalBundleVersion};
+use super::super::super::{RequestBundleVersion, latency::RequestLatency};
 use super::*;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -109,7 +109,7 @@ impl ByteBoundedObservationProducer {
     pub(in super::super) fn publish_bulk_frame<F>(
         &self,
         timing: Option<RequestLatency>,
-        source: Option<Arc<WalBundleVersion>>,
+        source: Option<Arc<RequestBundleVersion>>,
         build: F,
     ) where
         F: FnOnce(ObservationSequenceStamp) -> Vec<u8>,
@@ -124,7 +124,7 @@ impl ByteBoundedObservationProducer {
     pub(super) fn publish_lifecycle<F>(
         &self,
         timing: Option<RequestLatency>,
-        source: Option<Arc<WalBundleVersion>>,
+        source: Option<Arc<RequestBundleVersion>>,
         bulk_frame: bool,
         build: F,
     ) -> ObservationPublishOutcome

@@ -20,7 +20,7 @@ impl DrainProgress {
 }
 
 /// Test teardown observes actual worker completion, including release of its sink.
-/// Keeping this witness alive never keeps a producer sender or WAL alive.
+/// Keeping this witness alive never keeps a producer sender alive.
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct WorkerCompletion {

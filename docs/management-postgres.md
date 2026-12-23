@@ -2,15 +2,15 @@
 
 For a fresh cluster, start with [Kubernetes deployment](enterprise-kubernetes.zh-CN.md),
 [matching Linux images](enterprise-container-images.zh-CN.md) and
-[WAL registration](enterprise-wal-registration.zh-CN.md). The separate
+[Direct delivery](gateway-enterprise-state.md). The separate
 [operator and 43-task acceptance reference](enterprise-deployment-acceptance.md)
 defines the qualification scope. The manifest startup rehearsal covers deployment,
-new Plan publication and WAL authority mounts; it sent no inference and makes no new billing claim.
+new Plan publication and Direct usage configuration; it sent no inference and makes no new billing claim.
 
 全新集群从[部署指南](enterprise-kubernetes.zh-CN.md)、[镜像准备](enterprise-container-images.zh-CN.md)
-和 [WAL 登记](enterprise-wal-registration.zh-CN.md)开始；完整操作与 43 项验收入口见
-[验收参考](enterprise-deployment-acceptance.md)。本次清单首启演练覆盖部署、新 Plan 发布和 WAL
-授权挂载，未发送推理请求，不新增真实费用或持久计费资格结论；历史证据保留原有候选与范围。
+和 [Direct 用量投递](gateway-enterprise-state.md)开始；完整操作与 43 项验收入口见
+[验收参考](enterprise-deployment-acceptance.md)。本次清单首启演练覆盖部署、新 Plan 发布和 Direct 用量
+配置，未发送推理请求，不新增真实费用或持久计费资格结论；历史证据保留原有候选与范围。
 
 Enterprise management owns the PostgreSQL driver, connection information and
 Secrets. Gateway has no PostgreSQL dependency, DSN, password or database socket.
@@ -276,34 +276,26 @@ This path provisions a fresh cluster; it performs no Local data import or recove
 
 ## Tier 1 observation batches
 
-After management bootstrap, the migration owner installs the Tier 1 schema using
-`PgPool::install_tier1_schema`. The management receiver passes the authenticated
-workspace and active accounting epoch to `commit_tier1_batch`. Producer lineage and
-PVC ownership must be authorized by the receiver before it invokes this interface.
-The existing synchronous `ObservationCommitPort` addresses single local execution or
-content writes and has no batch, bundle version or remote watermark. The PG batch
-adapter reuses the same execution-envelope projection and relation/native validators,
-and stores the original report record so an operator can query its frozen price inputs.
+Management bootstrap installs the Tier 1 schema using the migration identity.
+The receiver validates the authenticated workload and PG-confirmed live process
+before `commit_direct_tier1_batch`. Direct delivery uses content-addressed immutable
+batches; each original UsageRecord retains its producer epoch, sequence, event ID
+and request-pinned BundleVersion.
 
-Retries preserve the producer epoch, sequence, event ID and bundle version. An identical
-replay has no additional accounting effect. A different event at the same coordinate or a
-reused event ID at a different coordinate aborts the entire transaction. The returned
-watermark is the contiguous committed prefix within one workspace, control epoch,
-producer epoch and stream. Out-of-order ordinary records can be stored before a hole
-closes. This entry accepts request-associated ordinary records; a producer-level loss
-notice without an attributable bundle goes through separate loss accounting.
-`tier1_request_billing` reads only committed, request-scoped records and passes the
-frozen quote and reported usage to the existing valuation functions. A supplier error
-without usage retains an unknown cost.
+A PG transaction commits every received record, including records after a missing
+sequence, and projects them without waiting for an unavailable prefix. Scoped event
+IDs and stored payload digests make identical retries idempotent; conflicting
+coordinates or bytes abort the transaction. A successful response matches the
+batch ID and submitted stream records. Its `through_sequence` represents the
+committed records covered by that receipt, not proof that every earlier sequence
+arrived. Gateway removes only the acknowledged immutable batch.
 
-Management installs the loss evidence tables through the same migration-role
-`install_tier1_schema` entry. `commit_tier1_loss` stores the verified startup
-registration and raw gap declarations in a separate transaction. The existing
-PostgreSQL observation reader exposes the active workspace and accounting epoch
-through `hiroute sessions status --tier1-loss`. A stream with only startup
-evidence has a null ordinary watermark and a possible-tail alert. Exact counts
-use the union of declared sequence ranges after subtracting ordinary records
-committed for the same identity. See [the loss RPC](../crates/management-rpc/README.md#reportlossevidence-receiver).
+`tier1_request_billing` reads committed request-scoped records and passes frozen
+quotes and actual reported usage to the existing valuation functions. Missing
+supplier usage remains unknown. Capacity eviction, prolonged outage or Gateway
+crash can lose unacknowledged data; private Direct queue/retry/drop metrics and
+independent supplier evidence support reconciliation. There is no separate
+producer-registration, volume authority or loss-evidence receiver.
 
 ## Enterprise configuration repository (T92)
 
@@ -625,12 +617,12 @@ pre-admission, DDL, post-admission and commit on one physical backend. It checks
 the existing foundation/control schema and preserves incompatible projections;
 it does not create a separate migration coordinator.
 
-Request projections advance in the Tier 1 commit transaction only through its
-contiguous durable watermarks. A sparse tail beyond a missing sequence does not
-become visible history or a known-loss assertion. Rebuilding projections reads
-the same committed prefixes. Frozen settlement, current API-equivalent comparison
-and routing timelines reuse the existing Observation arithmetic/reducers; the
-comparison never rewrites the original quote or reported token counts.
+Request projections advance in the same Direct Tier 1 commit transaction for
+each committed record, including sparse sequences. A missing earlier observation
+does not hide later committed facts or establish an exact loss count. Rebuilding
+projections reads those same committed records. Frozen settlement, current
+API-equivalent comparison and routing timelines reuse existing arithmetic/reducers;
+the comparison never rewrites the original quote or reported token counts.
 
 | Query boundary | Current adapter coverage |
 | --- | --- |
@@ -641,7 +633,7 @@ comparison never rewrites the original quote or reported token counts.
 | API-equivalent value and trial cost | Frozen execution usage semantics, source-matched price comparison, persistent turn membership and immutable stage witnesses. |
 | Content page, catalog and ancestry | Authenticated Tier 2 storage seams; catalog coordinates and transcript links must be supplied explicitly. Missing runtime input selection/anchor proof remains partial. |
 | Text and live session search | Original UTF-8 byte offsets, cross-block overlap, Unicode folding, run/query scope and current deletion visibility. Only published catalog entries enter search; provider state and reasoning content kinds are excluded. |
-| Status and maintenance | Committed watermarks, unresolved prefix gaps, retained bytes and bounded retention entry. |
+| Status and maintenance | Committed usage status, retained bytes and bounded retention entry. |
 | Default CLI V1 session list/detail and receipt | Persisted session headers, original frozen receipts and authentic message metadata; the body budget and deletion behavior retain the Local contract. |
 | Retained analysis scopes and all six views | Captured physical membership and R proofs, one pinned numeric E, one captured current-price P, exact narrowing/page binding, current source/proof/visibility checks and original query deadline. |
 | Recovery-only V1 value and local capacity mutation | Unavailable; these local-store flows are not shared PostgreSQL administration. |
@@ -649,7 +641,7 @@ comparison never rewrites the original quote or reported token counts.
 The Tier 2 text seam stores complete UTF-8 text only. The management-only
 [receiver core](../crates/management-storage/src/observation_query/tier2/README.md)
 validates existing content/lifecycle/gap envelopes and consumes fresh T09-reviewed
-identity plus explicit trusted producer assignments. Its native composition port
+identity plus PG-confirmed live-process bindings. Its native composition port
 shares the management repository and explicitly registers an independent internal
 Tier2 service on the existing authenticated listener. It does not infer message
 roles/positions from execution facts. Original bundle/HMAC proof stays separate
@@ -689,24 +681,24 @@ uses a separate detail budget and rotates capture cleanup across authorized
 historical epochs. Full-detail expiry archives numeric contribution before erasure;
 explicit deletion can remove those rollups even after the last request is gone.
 Permanent request/content fences and session time barriers and retained report digests prevent old
-WAL/body replays from reviving erased data. The transaction commits with
+usage/body retries from reviving erased data. The transaction commits with
 `synchronous_commit=on`. Shared Gateway/Redis instance cleanup and compensation
 remain separate orchestration responsibilities.
 
 Real-server query tests are
 `observation_query_postgres`, `observation_query_value_quality`,
 `observation_query_legacy` and `observation_query_analysis`. These require
-an exclusive fixture manifest and retained authentic Gateway WAL input through
-`HIROUTE_PG_FIXTURE_MANIFEST` and `HIROUTE_WAL_CAPTURE`; ignored tests without
+an exclusive fixture manifest and retained authentic Gateway usage input through
+`HIROUTE_PG_FIXTURE_MANIFEST` and `HIROUTE_USAGE_CAPTURE`; ignored tests without
 those inputs do not establish query acceptance. SQLite is an independent test
 oracle only. PostgreSQL aggregates support the full checked `u64` domain; the
 older SQLite `SUM` has an `i64` boundary, so numerical-domain equivalence must not
 be inferred beyond the compared range. A task-branch result still requires final
 integrated-candidate and management-process qualification before product handoff.
 
-管理端观测查询只公开已持久提交的连续前缀，不把缺号后的稀疏数据当作完整历史。
+管理端观测查询公开实际提交的事实，不等待缺失的早期序号；稀疏数据不表示完整历史。
 正文和目录通过认证后的 Tier 2 入口写入 PG；缺少输入边界证明时继续返回部分状态，
-不创建本地正文缓存。保留期清理先归档金额，再删除明细；删除栅栏阻止旧 WAL 和正文
+不创建本地正文缓存。保留期清理先归档金额，再删除明细；删除栅栏阻止迟到用量和正文
 重试复活已删除的数据。默认 CLI 的 session 列表、详情及 receipt 使用持久会话头、冻结 receipt 和真实消息元数据。
 Tier 2 收据版本 2 需要协调升级同一数据库上的 Management 实例。后台分批压缩同时保留原始反馈和重放证据。
 迁移次序、积压查询和磁盘统计见 [PostgreSQL Tier 2 收据操作说明](../crates/management-storage/src/observation_query/tier2/README.md#postgresql-tier-2-receipt-storage)。
@@ -746,7 +738,7 @@ epochs. It preserves raw source evidence and the latest numeric version of each
 live request. The management owner must schedule the bounded maintenance entry;
 a process-local running flag is not a cluster-wide worker lease.
 
-Newly contiguous execution/native deliveries record their processing order and
+Newly committed execution/native deliveries record their processing order and
 digest in the same durable transaction as projection and ACK. A source stream's
 sequence proves that stream's order, not the historical order of other streams.
 T94 journal rows and watermarks cannot reconstruct every cross-stream release
@@ -760,7 +752,7 @@ cuts together; it does not replay the history in a new guessed order.
 完整保留分析固定一小时租约；时间下限按租约到期时的保留边界裁剪。首次数值就绪时固定
 E，当前价格只捕获一次 P；后来的用量、结算或价格变化不会改写旧会话。数字任务进展来自
 真实队列目标和处理时点，未知时点明确为零。维护有界清理已过期租约与不再使用的数值版本，
-并覆盖旧 accounting epoch 的过期派生租约，不删除唯一原始证据。多流旧 WAL 缺少原始释放
+并覆盖旧 accounting epoch 的过期派生租约，不删除唯一原始证据。历史多流用量缺少原始释放
 次序时保持未就绪，不按时间戳、请求编号或物理行序猜测历史。
 
 ### Management observation configuration

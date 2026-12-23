@@ -49,31 +49,14 @@ previous-read epochs, and cover first-user inference for observation with isolat
 [identity contract](../gateway-shared-identity.md) separates addresses from later Store recovery.
 [Async migration spike](../../crates/gateway/src/ports/async_migration_tests.rs) holds real loopback
 ACKs while Tokio tasks progress and checks quota cancellation/Drop dispositions.
-[Tier 1 WAL cases](../../crates/gateway/src/observation/wal/tests.rs) preserve all three
-original producer streams and request-frozen bundle identities, reject corrupt/substituted
-material and verify exclusive writer ownership across repeated shutdowns. Same-process
-reopen tests wait for each worker to release its sink before taking the lock again.
-The [state contract](../gateway-enterprise-state.md)
-separates local fsync from remote PG ACK and records unexecuted Redis/cluster obligations.
-The [owned WAL worker gate](../../crates/gateway/src/observation/wal/stall.rs)
-is available only on Unix debug builds with `e2e-test-control`. An explicit
-`HIROUTE_E2E_WAL_STALL_ROOT` points to a canonical 0700 directory disjoint from
-WAL, with private `owner.json` containing `owner: "t13-owned-wal-stall-1"`, the
-exact canonical `wal_directory`, and a 64-hex `nonce`. Private `control.json`
-contains `{"hold":false}`. Replacing it atomically with `{"hold":true}` pauses
-only the real durable WAL sink worker before writing a segment. The private
-`entered.json` records the actual process/thread/time and owner nonce hash.
-Preserve that marker before a replacement process and remove only this owned
-witness before restarting. Resume by restoring `hold:false`. Queue capacities,
-model retry limits, configuration transport and ordinary deadlines keep their
-production settings. Positive live acceptance requires actual supplier/HTTP
-completion while held, immutable known WAL preservation and explicit unknown
-volatile tails after a controlled process replacement.
-
-The [WAL sender probe](../../crates/gateway/examples/t14_wal_sender_probe.rs) and
-[PG adapter probe](../../crates/management-storage/examples/t14_wal_receiver_probe.rs)
-cover actual files, receipt loss, partial restart and retained holes with an explicit test transport;
-production workload authentication and reporter startup remain separate T10/T12 assembly gates.
+[Direct usage cases](../../crates/gateway/src/observation/direct_usage/tests.rs)
+cover the 32 MiB / 4096-batch buffer, immutable retry payloads, oldest-batch
+capacity loss and graceful deadline handling. The
+[state contract](../gateway-enterprise-state.md) distinguishes local volatile
+acceptance from committed PostgreSQL acknowledgement. The
+[real receiver scenarios](../../crates/management-rpc/tests/usage_postgres.rs)
+cover commit failure, lost-response retry and database restart without duplicate
+billing. Crash tails and evicted observations cannot be recovered from Gateway.
 
 The [native Tier2 QA launcher](../../crates/gateway/examples/t36_native_acceptance.rs)
 retains the public production monitor and delegates to the real management channel.

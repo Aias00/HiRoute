@@ -18,7 +18,6 @@ pub(crate) mod ingest;
 mod input_anchor;
 mod legacy;
 pub(crate) mod legacy_rollup;
-mod loss;
 pub(crate) mod managed_text;
 mod native_turns;
 mod quality;

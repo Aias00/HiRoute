@@ -71,6 +71,9 @@ class ChartTest(unittest.TestCase):
 
     def render(self, *args, namespace=NAMESPACE):
         manifest = self.success(self.template(*args, namespace=namespace))
+        return self.decode(manifest, namespace)
+
+    def decode(self, manifest, namespace):
         self.decoder.joinpath("objects.yaml").write_text(manifest, encoding="utf-8")
         decoded = self.success(self.helm("template", "decode", self.decoder))
         config = json.loads(next(line for line in decoded.splitlines() if line.startswith("{")))
@@ -81,6 +84,35 @@ class ChartTest(unittest.TestCase):
             if item["kind"] not in ("ClusterRole", "ClusterRoleBinding"):
                 self.assertEqual(item["metadata"]["namespace"], namespace)
         return indexed
+
+    def test_independent_kubernetes_manifests_use_direct_deployment(self):
+        directory = ROOT / "deploy/kubernetes"
+        manifest = "\n---\n".join(directory.joinpath(name).read_text()
+                                  for name in ("management.yaml", "gateway.yaml"))
+        objects = self.decode(manifest, "hiroute-system")
+        self.assertFalse(any(kind == "StatefulSet" for kind, _ in objects))
+        self.assertNotIn(("Service", "hiroute-gateway-headless"), objects)
+        self.assertFalse(any("pods/exec" in json.dumps(item) for item in objects.values()))
+        gateway = objects["Deployment", "hiroute-gateway"]
+        self.assertEqual(gateway["spec"]["replicas"], 2)
+        self.assertEqual(gateway["spec"]["strategy"], {"type": "RollingUpdate"})
+        self.assertNotIn("volumeClaimTemplates", gateway["spec"])
+        spec = pod(gateway)
+        self.assert_hardened(spec, 10001)
+        volumes = by_name(spec["volumes"])
+        self.assertFalse(any("persistentVolumeClaim" in volume for volume in spec["volumes"]))
+        for name in ("content", "replay"):
+            self.assertEqual(volumes[name]["emptyDir"], {"sizeLimit": "512Mi"})
+        self.assertIn("redis-credentials", volumes)
+        args = spec["containers"][0]["args"]
+        self.assertNotIn("--wal-directory", args)
+        self.assertNotIn("HIROUTE_WAL_REGISTRATION_FILE", json.dumps(spec))
+        self.assertIn("--tier2-managed-content", args)
+        self.assertIn(("PersistentVolumeClaim", "hiroute-management-state"), objects)
+        sync = json.loads(objects["ConfigMap", "hiroute-management-config"]["data"]["sync.json"])
+        self.assertTrue(sync["tier2"]["managed_capture"])
+        for removed in ("direct_usage", "usage_authority_file", "usage_authority_reload"):
+            self.assertNotIn(removed, sync)
 
     def assert_no_secret_documents(self, objects):
         self.assertFalse(any(kind == "Secret" for kind, _ in objects))
@@ -114,7 +146,7 @@ class ChartTest(unittest.TestCase):
                                        *self.values(mode, "workloads"), *IMAGES))
         self.success(self.helm("lint", CHART, "--strict", "--kube-version", KUBE_VERSION,
                                *self.values("bundled", "workloads"), *IMAGES,
-                               "--set", "phase=gateway,management.walAuthority=static"))
+                               "--set", "phase=gateway"))
 
     def test_bundled_first_install_waits_for_database(self):
         values = self.values("bundled")
@@ -208,78 +240,62 @@ class ChartTest(unittest.TestCase):
                     self.assertTrue(all("hiroute-postgres" not in name for _, name in first))
                 self.assert_no_secret_documents(first)
 
-    def test_wal_scrape_port_is_optional_and_never_changes_service_routing(self):
+    def test_usage_scrape_port_is_optional_and_never_changes_service_routing(self):
         base = self.values("external", "workloads") + list(IMAGES) + [
-            "--is-upgrade", "--set", "phase=serving,management.walAuthority=reload"]
+            "--is-upgrade", "--set", "phase=serving"]
         default = self.render(*base)
-        self.assertEqual(default, self.render(*base, "--set", "gateway.wal.metricsPort=null"))
-        enabled = self.render(*base, "--set", "gateway.wal.metricsPort=9090")
-        key = ("StatefulSet", "hiroute-gateway")
+        self.assertEqual(default, self.render(*base, "--set", "gateway.directUsage.metricsPort=null"))
+        enabled = self.render(*base, "--set", "gateway.directUsage.metricsPort=9090")
+        key = ("Deployment", "hiroute-gateway")
         gateway = by_name(pod(default[key])["containers"])["gateway"]
-        self.assertNotIn("--wal-metrics-listen", gateway["args"])
-        self.assertNotIn("wal-metrics", by_name(gateway["ports"]))
+        self.assertNotIn("--usage-metrics-listen", gateway["args"])
+        self.assertNotIn("usage-metrics", by_name(gateway["ports"]))
         observed = by_name(pod(enabled[key])["containers"])["gateway"]
-        index = observed["args"].index("--wal-metrics-listen")
+        index = observed["args"].index("--usage-metrics-listen")
         self.assertEqual(observed["args"][index + 1], "0.0.0.0:9090")
-        self.assertEqual(by_name(observed["ports"])["wal-metrics"]["containerPort"], 9090)
+        self.assertEqual(by_name(observed["ports"])["usage-metrics"]["containerPort"], 9090)
         for resource, obj in default.items():
             if resource[0] == "Service":
                 self.assertEqual(enabled[resource], obj)
         for port in ("-1", "80", "8317", "65536"):
             with self.subTest(port=port):
-                result = self.template(*base, "--set", f"gateway.wal.metricsPort={port}")
-                self.assert_chart_error(result, "gateway.wal.metricsPort")
+                result = self.template(*base, "--set", f"gateway.directUsage.metricsPort={port}")
+                self.assert_chart_error(result, "gateway.directUsage.metricsPort")
 
-    def test_gateway_and_wal_staging(self):
+    def test_gateway_direct_staging_and_management_authority(self):
         base = self.values("external", "workloads") + list(IMAGES) + ["--is-upgrade"]
         management = self.render(*base, "--set", "phase=management")
-        self.assertNotIn(("StatefulSet", "hiroute-gateway"), management)
+        self.assertNotIn(("Deployment", "hiroute-gateway"), management)
         stage = self.render(*base, "--set", "phase=gateway")
-        static = self.render(*base, "--set", "phase=gateway,management.walAuthority=static")
-        reload = self.render(*base, "--set", "phase=gateway,management.walAuthority=reload")
-        serving = self.render(*base, "--set", "phase=serving,management.walAuthority=reload")
-        controller = ("StatefulSet", "hiroute-gateway")
-        self.assertEqual(stage[controller], serving[controller], "opening traffic must not recreate Gateway Pods")
+        serving = self.render(*base, "--set", "phase=serving")
+        controller = ("Deployment", "hiroute-gateway")
         endpoint = ("Service", "hiroute-gateway")
-        for phase, selector in [(stage, "closed"), (static, "closed"), (reload, "closed"), (serving, "accepted")]:
+        for phase, selector in [(stage, "closed"), (serving, "accepted")]:
             self.assertEqual(phase[endpoint]["spec"]["selector"]["hiroute.io/traffic"], selector)
             self.assertEqual(phase[endpoint]["spec"]["type"], "ClusterIP")
             self.assert_no_secret_documents(phase)
-            self.assertNotIn(("ConfigMap", "hiroute-wal-authority"), phase)
-        self.assertEqual(serving["Service", "hiroute-gateway-headless"]["spec"]["clusterIP"], "None")
-        sts = serving[controller]["spec"]
-        self.assertEqual(sts["serviceName"], "hiroute-gateway-headless")
-        self.assertEqual(sts["replicas"], 2)
-        self.assertNotIn("hiroute.io/traffic", sts["template"]["metadata"]["labels"])
-        self.assertEqual(sts["updateStrategy"], {"type": "OnDelete"})
-        self.assertEqual(sts["persistentVolumeClaimRetentionPolicy"], {
-            "whenDeleted": "Retain", "whenScaled": "Retain",
-        })
-        template = sts["volumeClaimTemplates"][0]
-        self.assertEqual(template["metadata"]["name"], "wal")
-        self.assertEqual(template["spec"]["resources"]["requests"]["storage"], "2Gi")
+            self.assertFalse(any(kind == "StatefulSet" for kind, _ in phase))
+            self.assertFalse(any("pods/exec" in json.dumps(item) for item in phase.values()))
+        self.assertNotIn("hiroute.io/traffic", stage[controller]["spec"]["template"]["metadata"]["labels"])
+        self.assertEqual(serving[controller]["spec"]["template"]["metadata"]["labels"]["hiroute.io/traffic"], "accepted")
+        self.assertEqual(serving[controller]["spec"]["replicas"], 2)
+        self.assertEqual(serving[controller]["spec"]["strategy"], {"type": "RollingUpdate"})
+        self.assertNotIn("volumeClaimTemplates", serving[controller]["spec"])
+        self.assertNotIn(("Service", "hiroute-gateway-headless"), serving)
         self.assertEqual(serving["PodDisruptionBudget", "hiroute-gateway"]["spec"]["minAvailable"], 1)
 
         cfg = ("ConfigMap", "hiroute-management-config")
         deployment = ("Deployment", "hiroute-management")
-        sync_only, v1, v2 = (json.loads(phase[cfg]["data"]["sync.json"]) for phase in (stage, static, reload))
-        self.assertNotIn("usage_authority_file", sync_only)
-        self.assertNotIn("tier2", sync_only)
-        self.assertNotIn("usage_authority_reload", v1)
-        self.assertTrue(v2["tier2"]["managed_capture"])
-        self.assertEqual(v2["usage_authority_file"], "/run/authority/wal-authority.json")
-        self.assertEqual(v2["usage_authority_reload"]["checkpoint_file"],
-                         "/state/runtime/wal-authority-checkpoint.json")
-        volumes = by_name(pod(serving[deployment])["volumes"])
-        self.assertEqual(volumes["wal-authority"]["configMap"]["name"], "hiroute-wal-authority")
-        self.assertNotIn("items", volumes["wal-authority"]["configMap"])
-        self.assertFalse(any("migration" in name for name in volumes))
-        self.assertNotIn("wal-authority", by_name(pod(stage[deployment])["volumes"]))
-        self.assertNotEqual(stage[deployment]["spec"]["template"]["metadata"]["annotations"],
-                            static[deployment]["spec"]["template"]["metadata"]["annotations"])
+        self.assertEqual(stage[cfg], serving[cfg])
+        sync = json.loads(stage[cfg]["data"]["sync.json"])
+        self.assertTrue(sync["tier2"]["managed_capture"])
+        for removed in ("direct_usage", "usage_authority_file", "usage_authority_reload"):
+            self.assertNotIn(removed, sync)
+        self.assertEqual(stage[deployment], serving[deployment])
         self.assertEqual(serving["PersistentVolumeClaim", "hiroute-management-state"]
                          ["metadata"]["annotations"]["helm.sh/resource-policy"], "keep")
         self.assert_hardened(pod(serving[deployment]), 10001)
+        self.assertFalse(any("migration" in name for name in by_name(pod(serving[deployment])["volumes"])))
 
         gateway = pod(serving[controller])
         self.assert_hardened(gateway, 10001)
@@ -290,7 +306,11 @@ class ChartTest(unittest.TestCase):
                          {"hiroute-redis-gateway"})
         self.assertNotIn("--redis-content-key-file", gateway["containers"][0]["args"])
         self.assertNotIn("redis-content-key", by_name(gateway["containers"][0]["volumeMounts"]))
-        token = by_name(gateway["volumes"])["control-identity"]["projected"]["sources"][1]["serviceAccountToken"]
+        volumes = by_name(gateway["volumes"])
+        self.assertEqual(volumes["replay"]["emptyDir"]["sizeLimit"], "512Mi")
+        self.assertEqual(volumes["content"]["emptyDir"]["sizeLimit"], "512Mi")
+        self.assertFalse(any("persistentVolumeClaim" in volume for volume in gateway["volumes"]))
+        token = volumes["control-identity"]["projected"]["sources"][1]["serviceAccountToken"]
         self.assertEqual(token["audience"], "hiroute-control-v1")
         self.assertIn(f"https://management.{NAMESPACE}.svc:7443", gateway["containers"][0]["args"])
         self.assertEqual(gateway["containers"][0]["readinessProbe"]["httpGet"]["path"], "/_hiroute/ready")
@@ -349,7 +369,7 @@ class ChartTest(unittest.TestCase):
         self.assert_chart_error(unknown, "Additional property unknown")
 
     def test_gateway_listener_worker_threads(self):
-        for values, kind in [(("external", "workloads"), "StatefulSet"), (("external", "stateless"), "Deployment")]:
+        for values, kind in [(("external", "workloads"), "Deployment"), (("external", "stateless"), "Deployment")]:
             base = self.values(*values) + list(IMAGES) + ["--is-upgrade", "--set", "phase=gateway"]
             original = self.render(*base)[kind, "hiroute-gateway"]
             self.assertNotIn("--listener-worker-threads", pod(original)["containers"][0]["args"])
@@ -388,7 +408,7 @@ class ChartTest(unittest.TestCase):
         self.assertEqual(by_name(container["ports"])["usage-metrics"]["containerPort"], 9090)
 
         sync = json.loads(objects["ConfigMap", "hiroute-management-config"]["data"]["sync.json"])
-        self.assertTrue(sync["direct_usage"])
+        self.assertNotIn("direct_usage", sync)
         self.assertTrue(sync["tier2"]["managed_capture"])
         self.assertNotIn("usage_authority_file", sync)
         self.assertNotIn("usage_authority_reload", sync)
@@ -405,11 +425,11 @@ class ChartTest(unittest.TestCase):
                 for encrypted in (False, True):
                     with self.subTest(pg=mode, nonroot=nonroot, encrypted=encrypted):
                         # A stored new-style Secret name alone must never enable history encryption.
-                        args = (f"phase=serving,management.walAuthority=static,{identity},"
+                        args = (f"phase=serving,{identity},"
                                 f"redis.contentEncryption.enabled={str(encrypted).lower()},"
                                 "redis.contentEncryption.existingSecret=history-key")
                         objects = self.render(*base, "--is-upgrade", "--set", args)
-                        gateway = pod(objects["StatefulSet", "hiroute-gateway"])
+                        gateway = pod(objects["Deployment", "hiroute-gateway"])
                         management = pod(objects["Deployment", "hiroute-management"])
                         for spec in (bootstrap, management, gateway):
                             if nonroot:
@@ -458,131 +478,25 @@ class ChartTest(unittest.TestCase):
         legacy = self.render(*base, "phase=gateway,redis.contentKeySecret=old-key")
         current = self.render(*base, "phase=gateway,redis.contentEncryption.enabled=true,"
                               "redis.contentEncryption.existingSecret=old-key")
-        self.assertEqual(legacy["StatefulSet", "hiroute-gateway"], current["StatefulSet", "hiroute-gateway"])
+        self.assertEqual(legacy["Deployment", "hiroute-gateway"], current["Deployment", "hiroute-gateway"])
 
     def test_upgrade_keeps_gateway_and_references_existing_claims(self):
         base = self.values("bundled", "workloads") + list(IMAGES)
         stage = self.render(*base, "--is-upgrade", "--set",
-                            "phase=gateway,management.paused=true,management.walAuthority=reload",
+                            "phase=gateway,management.paused=true",
                             "--set-string", "bootstrap.runId=upgrade-1",
                             "--set", "postgresql.bundled.storage.existingClaim=held-db,"
                                      "management.storage.existingClaim=held-management",
                             namespace="other-namespace")
         self.assertFalse(any(kind == "PersistentVolumeClaim" for kind, _ in stage))
         self.assertEqual(stage["Deployment", "hiroute-management"]["spec"]["replicas"], 0)
-        self.assertEqual(stage["StatefulSet", "hiroute-gateway"]["spec"]["replicas"], 2)
+        self.assertEqual(stage["Deployment", "hiroute-gateway"]["spec"]["replicas"], 2)
         self.assertIn(("Job", "hiroute-bootstrap-upgrade-1"), stage)
         for deploy, volume, claim in [("hiroute-postgres", "data", "held-db"),
                                       ("hiroute-management", "state", "held-management")]:
             volumes = by_name(pod(stage["Deployment", deploy])["volumes"])
             self.assertEqual(volumes[volume]["persistentVolumeClaim"]["claimName"], claim)
         self.assertIn(("ClusterRole", "other-namespace-hiroute-tokenreview"), stage)
-
-    def registrar_values(self):
-        return self.values("external", "workloads") + list(IMAGES) + [
-            "--is-upgrade", "--set", "phase=gateway,management.walAuthority=reload,walRegistrar.enabled=true",
-            "--set", "walRegistrar.image=example.invalid/render/registrar@sha256:" + "e" * 64,
-            "--set", "walRegistrar.managementPod=hiroute-management-abcdef1234-abcde",
-            "--set", "walRegistrar.authorityUID=00000000-0000-0000-0000-000000000001",
-            "--set", "walRegistrar.gatewayStatefulSetUID=00000000-0000-0000-0000-000000000002",
-            "--set", "walRegistrar.managementDeploymentUID=00000000-0000-0000-0000-000000000003",
-        ]
-
-    def test_registrar_is_opt_in_and_does_not_change_business_workloads(self):
-        base = self.values("external", "workloads") + list(IMAGES) + [
-            "--is-upgrade", "--set", "phase=gateway,management.walAuthority=reload"]
-        disabled = self.render(*base)
-        legacy = self.render(*base, "--set", "walRegistrar=null")
-        self.assertEqual(disabled, legacy)
-        self.assertFalse(any(name == "hiroute-wal-registrar" for _, name in disabled))
-        preview = self.render(*self.registrar_values())
-        self.assertEqual(set(preview) - set(disabled), {
-            (kind, "hiroute-wal-registrar") for kind in ("Deployment", "ServiceAccount", "Role", "RoleBinding")})
-        for key, document in disabled.items():
-            self.assertEqual(preview[key], document, key)
-        self.assertNotIn(("ConfigMap", "hiroute-wal-authority"), preview)
-
-    def test_registrar_has_scoped_rbac_and_fixed_nonroot_runtime(self):
-        base = self.registrar_values()
-        preview = self.render(*base, "--set", "securityContext.runAsNonRoot=false")
-        name = "hiroute-wal-registrar"
-        workload = preview["Deployment", name]
-        self.assertEqual(workload["spec"]["replicas"], 1)
-        self.assertEqual(workload["spec"]["strategy"], {"type": "Recreate"})
-        spec = pod(workload)
-        self.assert_hardened(spec, 10001)
-        self.assertTrue(spec["automountServiceAccountToken"])
-        self.assertFalse(spec["enableServiceLinks"])
-        self.assertEqual(spec["serviceAccountName"], name)
-        self.assertEqual(spec["volumes"], [{"name": "tmp", "emptyDir": {"sizeLimit": "32Mi"}}])
-        container, = spec["containers"]
-        self.assertEqual(container["volumeMounts"], [{"name": "tmp", "mountPath": "/tmp"}])
-        self.assertEqual(container["command"], ["python3", "-I", "-B", "-u",
-            "/opt/hiroute/enterprise-wal-registration.py", "watch", "--in-cluster",
-            "--interval-seconds", "30"])
-        self.assertEqual(container["readinessProbe"]["exec"]["command"], ["python3", "-I", "-B",
-            "/opt/hiroute/enterprise-wal-registration.py", "registrar-ready"])
-        env = by_name(container["env"])
-        self.assertEqual(env["NS"]["valueFrom"], {"fieldRef": {"fieldPath": "metadata.namespace"}})
-        self.assertEqual(env["WORKSPACE"]["value"], "enterprise/main")
-        self.assertEqual(env["WAL_MANAGEMENT_POD"]["value"], "hiroute-management-abcdef1234-abcde")
-        for key, suffix in (("WAL_AUTHORITY_UID", 1), ("WAL_GATEWAY_UID", 2), ("WAL_MANAGEMENT_UID", 3)):
-            self.assertEqual(env[key]["value"], f"00000000-0000-0000-0000-{suffix:012d}")
-        self.assertEqual(env["HOME"]["value"], "/tmp")
-        self.assertFalse(set(env) & {"KUBECONFIG", "KUBE_CONTEXT", "GOOGLE_APPLICATION_CREDENTIALS"})
-        self.assertFalse(preview["ServiceAccount", name]["automountServiceAccountToken"])
-        binding = preview["RoleBinding", name]
-        self.assertEqual(binding["roleRef"], {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": name})
-        self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": name, "namespace": NAMESPACE}])
-        rules = preview["Role", name]["rules"]
-        targets = ["hiroute-gateway-0", "hiroute-gateway-1", "hiroute-management-abcdef1234-abcde"]
-        self.assertEqual(rules, [
-            {"apiGroups": [""], "resources": ["pods"], "verbs": ["list"]},
-            {"apiGroups": [""], "resources": ["pods"], "resourceNames": targets, "verbs": ["get"]},
-            {"apiGroups": [""], "resources": ["pods/exec"], "resourceNames": targets, "verbs": ["get", "create"]},
-            {"apiGroups": [""], "resources": ["persistentvolumeclaims"],
-             "resourceNames": ["wal-hiroute-gateway-0", "wal-hiroute-gateway-1"], "verbs": ["get"]},
-            {"apiGroups": ["apps"], "resources": ["deployments"], "resourceNames": ["hiroute-management"], "verbs": ["get"]},
-            {"apiGroups": ["apps"], "resources": ["statefulsets"], "resourceNames": ["hiroute-gateway"], "verbs": ["get"]},
-            {"apiGroups": [""], "resources": ["configmaps"],
-             "resourceNames": ["hiroute-management-config", "hiroute-wal-authority"], "verbs": ["get"]},
-        ])
-        active = self.render(*base, "--set", "walRegistrar.apply=true,walRegistrar.intervalSeconds=60")
-        self.assertEqual(active["Role", name]["rules"], rules + [{"apiGroups": [""], "resources": ["configmaps"],
-            "resourceNames": ["hiroute-wal-authority"], "verbs": ["patch"]}])
-        self.assertEqual(pod(active["Deployment", name])["containers"][0]["command"][-3:],
-                         ["--interval-seconds", "60", "--apply"])
-        self.assert_no_secret_documents(active)
-
-    def test_registrar_rejects_unqualified_settings(self):
-        base = self.registrar_values()
-        cases = [
-            ("phase=management", "gateway or serving phase"),
-            ("phase=database", "gateway or serving phase"),
-            ("management.walAuthority=static", "reload WAL authority"),
-            ("management.walAuthority=sync-only", "reload WAL authority"),
-            ("management.paused=true", "active Management"),
-            ("walRegistrar.image=", "set walRegistrar.image"),
-            ("walRegistrar.image=example.invalid/registrar:latest", "walRegistrar.image"),
-            ("walRegistrar.managementPod=", "set walRegistrar.managementPod"),
-            ("walRegistrar.managementPod=hiroute-postgres-0", "walRegistrar.managementPod"),
-            ("walRegistrar.managementPod=hiroute-management-*", "walRegistrar.managementPod"),
-            ("walRegistrar.authorityUID=", "set walRegistrar.authorityUID"),
-            ("walRegistrar.gatewayStatefulSetUID=", "set walRegistrar.gatewayStatefulSetUID"),
-            ("walRegistrar.managementDeploymentUID=", "set walRegistrar.managementDeploymentUID"),
-            ("walRegistrar.authorityUID=not-a-uid", "walRegistrar.authorityUID"),
-            ("walRegistrar.intervalSeconds=9", "walRegistrar.intervalSeconds"),
-            ("walRegistrar.intervalSeconds=601", "walRegistrar.intervalSeconds"),
-            ("walRegistrar.unknown=true", "Additional property unknown"),
-        ]
-        for value, error in cases:
-            with self.subTest(value=value):
-                result = self.template(*base, "--set", value)
-                self.assert_chart_error(result, error)
-        for key in ("enabled", "apply"):
-            with self.subTest(key=key):
-                result = self.template(*base, "--set-string", f"walRegistrar.{key}=false")
-                self.assert_chart_error(result, f"walRegistrar.{key}")
 
     def test_invalid_values_fail_closed(self):
         base = self.values("external", "workloads") + list(IMAGES)
@@ -618,17 +532,17 @@ class ChartTest(unittest.TestCase):
              "Additional property password"),
             ("bootstrap beside Management", base + ["--set", "phase=management,bootstrap.runId=next"],
              "paused Management"),
-            ("serving before authority", base + ["--is-upgrade", "--set", "phase=serving"], "installed WAL authority"),
-            ("serving on fresh install", base + ["--set", "phase=serving,management.walAuthority=static"],
-             "upgrade after staged WAL acceptance"),
-            ("direct delivery needs direct authority", base + ["--is-upgrade", "--set",
-             "phase=serving,gateway.usageDelivery=direct"], "requires management.walAuthority=direct"),
-            ("direct authority needs direct delivery", base + ["--is-upgrade", "--set",
-             "phase=serving,management.walAuthority=direct"], "requires gateway.usageDelivery=direct"),
-            ("direct mode rejects registrar", base + ["--is-upgrade", "--set",
-             "phase=gateway,gateway.usageDelivery=direct,management.walAuthority=direct,walRegistrar.enabled=true"],
-             "incompatible with direct usage delivery"),
-            ("invalid storage", base + ["--set", "gateway.wal.size=0Gi"], "gateway.wal.size"),
+            ("serving on fresh install", base + ["--set", "phase=serving"],
+             "upgrade after staged acceptance"),
+            ("removed delivery switch", base + ["--set", "gateway.usageDelivery=direct"],
+             "Additional property usageDelivery"),
+            ("removed authority switch", base + ["--set", "management.walAuthority=direct"],
+             "Additional property walAuthority"),
+            ("removed registrar", base + ["--set", "walRegistrar.enabled=false"],
+             "Additional property walRegistrar"),
+            ("removed Gateway storage", base + ["--set", "gateway.wal.size=1Gi"],
+             "Additional property wal"),
+            ("invalid storage", base + ["--set", "management.storage.size=0Gi"], "management.storage.size"),
         ]
         for description, args, error in cases:
             with self.subTest(case=description):

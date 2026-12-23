@@ -19,19 +19,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     // extern_path. Isolate each internal generation so it cannot replace the control types.
     let control_types = std::fs::read(output.join("hiroute.control.v1.rs"))?;
     let control_descriptor = std::fs::read(output.join("control.bin"))?;
-    std::fs::create_dir_all(output.join("loss"))?;
     std::fs::create_dir_all(output.join("tier2"))?;
-    let mut loss = tonic_prost_build::Config::new();
-    loss.protoc_executable(protoc_bin_vendored::protoc_bin_path()?);
-    loss.skip_debug(["."]);
-    tonic_prost_build::configure()
-        .out_dir(output.join("loss"))
-        .extern_path(".hiroute.control.v1", "crate::v1")
-        .file_descriptor_set_path(
-            std::path::PathBuf::from(std::env::var("OUT_DIR")?).join("loss.bin"),
-        )
-        .compile_with_config(loss, &["proto/hiroute/loss/v1/loss.proto"], &["proto"])?;
-    println!("cargo:rerun-if-changed=proto/hiroute/loss/v1/loss.proto");
     println!("cargo:rerun-if-changed=proto/hiroute/control/v1/control.proto");
     let mut tier2 = tonic_prost_build::Config::new();
     tier2.protoc_executable(protoc_bin_vendored::protoc_bin_path()?);

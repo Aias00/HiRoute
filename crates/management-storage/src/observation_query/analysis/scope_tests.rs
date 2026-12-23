@@ -3,9 +3,7 @@
 use super::super::{lifecycle, prices};
 use super::*;
 use crate::{PgConfig, PgPool};
-use hiroute_control_protocol::v1::{
-    BundleVersion, ReportUsageBatchRequest, UsageRecord, UsageStream,
-};
+use hiroute_control_protocol::v1::ReportUsageBatchRequest;
 use hiroute_integrations::gateway::project_execution_payload;
 use hiroute_observation::{
     DigestAuthority, LocalObservationStore,
@@ -14,23 +12,9 @@ use hiroute_observation::{
 use serde_json::Value;
 use std::sync::Arc;
 
-#[derive(Deserialize)]
-struct Captured {
-    epoch: String,
-    sequence: u64,
-    id: String,
-    request: String,
-    version: Version,
-    schema: String,
-    digest: Vec<u8>,
-    body: Vec<u8>,
-}
-#[derive(Deserialize)]
-struct Version {
-    workspace_id: String,
-    bundle_revision: u64,
-    bundle_sha256: Vec<u8>,
-}
+#[path = "../../../tests/support/usage_records.rs"]
+mod usage_records;
+
 fn config(role: &str) -> PgConfig {
     let manifest: Value = serde_json::from_slice(
         &std::fs::read(std::env::var("HIROUTE_PG_FIXTURE_MANIFEST").unwrap()).unwrap(),
@@ -69,37 +53,25 @@ impl Fixture {
                 .unwrap()
                 .as_nanos()
         );
-        let captured: Vec<Captured> = serde_json::from_slice(
-            &std::fs::read(std::env::var("HIROUTE_WAL_CAPTURE").unwrap()).unwrap(),
-        )
-        .unwrap();
-        let records = captured
+        let records = usage_records::captured()
             .into_iter()
-            .map(|r| UsageRecord {
-                producer_epoch: r.epoch,
-                sequence: r.sequence,
-                event_id: r.id,
-                request_id: r.request,
-                stream: UsageStream::ExecutionFact as i32,
-                bundle_version: Some(BundleVersion {
-                    workspace_id: r.version.workspace_id,
-                    control_epoch: epoch.clone(),
-                    bundle_revision: r.version.bundle_revision,
-                    bundle_sha256: r.version.bundle_sha256,
-                }),
-                envelope_schema: r.schema,
-                envelope_sha256: r.digest,
-                envelope: r.body,
+            .map(|mut record| {
+                record.bundle_version.as_mut().unwrap().control_epoch = epoch.clone();
+                record
             })
             .collect::<Vec<_>>();
         let committed = pool
-            .commit_tier1_batch(
+            .commit_direct_tier1_batch(
                 WorkspaceId::DEFAULT,
                 &epoch,
                 &ReportUsageBatchRequest {
                     instance: None,
                     control_epoch: epoch.clone(),
-                    batch_id: "analysis-lease-fixture".into(),
+                    batch_id: crate::tier1::content_addressed_batch_id(
+                        WorkspaceId::DEFAULT,
+                        &epoch,
+                        &records,
+                    ),
                     records: records.clone(),
                 },
             )
@@ -147,7 +119,7 @@ impl Fixture {
                     });
             }
         }
-        assert_eq!(count, 48);
+        assert_eq!(count, records.len());
         while local.settle_pending_valuations(200).unwrap() > 0 {}
         let now = last + 1;
         let reader = ObservationReaderContext::local_user(
@@ -240,7 +212,7 @@ impl Fixture {
 }
 
 #[tokio::test]
-#[ignore = "requires an exclusive owned PostgreSQL fixture and original Gateway WAL capture"]
+#[ignore = "requires an exclusive owned PostgreSQL fixture and original Gateway usage capture"]
 async fn real_pg_scope_population_cas_cursor_epoch_expiry_and_local_oracle() {
     let f = Fixture::open().await;
     let q = f.query();
@@ -435,7 +407,7 @@ async fn real_pg_scope_population_cas_cursor_epoch_expiry_and_local_oracle() {
 }
 
 #[tokio::test]
-#[ignore = "requires an exclusive owned PostgreSQL fixture and original Gateway WAL capture"]
+#[ignore = "requires an exclusive owned PostgreSQL fixture and original Gateway usage capture"]
 async fn real_pg_price_dedup_fixed_scope_lease_and_bounded_reclamation() {
     let f = Fixture::open().await;
     let q = f.query();
@@ -562,7 +534,7 @@ async fn real_pg_price_dedup_fixed_scope_lease_and_bounded_reclamation() {
 }
 
 #[tokio::test]
-#[ignore = "requires an exclusive owned PostgreSQL fixture and original Gateway WAL capture"]
+#[ignore = "requires an exclusive owned PostgreSQL fixture and original Gateway usage capture"]
 async fn real_pg_price_quota_admits_one_concurrent_final_slot_without_repricing_scopes() {
     let f = Fixture::open().await;
     let q = f.query();

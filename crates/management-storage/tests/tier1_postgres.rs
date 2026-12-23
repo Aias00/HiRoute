@@ -73,12 +73,12 @@ fn batch(records: Vec<UsageRecord>) -> ReportUsageBatchRequest {
     ReportUsageBatchRequest {
         instance: None,
         control_epoch: EPOCH.into(),
-        batch_id: "batch".into(),
+        batch_id: content_addressed_batch_id(WS, EPOCH, &records),
         records,
     }
 }
 async fn through(pool: &PgPool, records: Vec<UsageRecord>) -> u64 {
-    pool.commit_tier1_batch(WS, EPOCH, &batch(records))
+    pool.commit_direct_tier1_batch(WS, EPOCH, &batch(records))
         .await
         .unwrap()
         .committed[0]
@@ -86,7 +86,7 @@ async fn through(pool: &PgPool, records: Vec<UsageRecord>) -> u64 {
 }
 #[tokio::test]
 #[ignore = "requires an isolated, disposable PostgreSQL 16.16 fixture"]
-async fn commit_retry_conflict_hole_and_restart() {
+async fn direct_commit_retry_conflict_gap_and_restart() {
     let manifest: Value = serde_json::from_slice(
         &std::fs::read(std::env::var("HIROUTE_PG_FIXTURE_MANIFEST").unwrap()).unwrap(),
     )
@@ -102,7 +102,7 @@ async fn commit_retry_conflict_hole_and_restart() {
     migration.bootstrap("hiroute_runtime").await.unwrap();
     migration.install_tier1_schema().await.unwrap();
     let runtime = PgPool::open(config("runtime")).await.unwrap();
-    assert_eq!(through(&runtime, vec![relation(3, "third")]).await, 0);
+    assert_eq!(through(&runtime, vec![relation(3, "third")]).await, 3);
     // A successful commit may be followed by loss of the response. Repeat the identical record.
     // The receiver commits but its connection closes before a single reply byte is written.
     // This is a local adapter fault harness. The authenticated RPC belongs to T12.
@@ -113,7 +113,7 @@ async fn commit_retry_conflict_hole_and_restart() {
     let receiver = tokio::spawn(async move {
         let (mut connection, _) = listener.accept().await.unwrap();
         assert_eq!(connection.read_u8().await.unwrap(), 1);
-        assert_eq!(through(&commit_pool, vec![relation(1, "first")]).await, 1);
+        assert_eq!(through(&commit_pool, vec![relation(1, "first")]).await, 3);
         drop(connection);
     });
     let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
@@ -123,11 +123,13 @@ async fn commit_retry_conflict_hole_and_restart() {
     assert!(reply.is_empty());
     receiver.await.unwrap();
 
-    assert_eq!(through(&runtime, vec![relation(1, "first")]).await, 1);
+    assert_eq!(through(&runtime, vec![relation(1, "first")]).await, 3);
     // The first insert must roll back when the second record reuses an event ID.
     let conflict = batch(vec![relation(2, "second"), relation(4, "first")]);
     assert!(matches!(
-        runtime.commit_tier1_batch(WS, EPOCH, &conflict).await,
+        runtime
+            .commit_direct_tier1_batch(WS, EPOCH, &conflict)
+            .await,
         Err(ReportError::DataLoss)
     ));
     assert_eq!(
@@ -143,7 +145,7 @@ async fn commit_retry_conflict_hole_and_restart() {
     changed.bundle_version.as_mut().unwrap().bundle_revision = 3;
     assert!(matches!(
         runtime
-            .commit_tier1_batch(WS, EPOCH, &batch(vec![changed]))
+            .commit_direct_tier1_batch(WS, EPOCH, &batch(vec![changed]))
             .await,
         Err(ReportError::DataLoss)
     ));
@@ -185,7 +187,10 @@ async fn commit_retry_conflict_hole_and_restart() {
     assert_eq!(through(&after, vec![relation(3, "third")]).await, 3);
     let both = batch(vec![relation(3, "third"), native()]);
     for _ in 0..2 {
-        let response = after.commit_tier1_batch(WS, EPOCH, &both).await.unwrap();
+        let response = after
+            .commit_direct_tier1_batch(WS, EPOCH, &both)
+            .await
+            .unwrap();
         assert_eq!(response.committed.len(), 2);
         assert_eq!(response.committed[0].through_sequence, 3);
         assert_eq!(response.committed[1].through_sequence, 1);
@@ -202,19 +207,19 @@ async fn commit_retry_conflict_hole_and_restart() {
     wrong.request_id = "different".into();
     assert!(matches!(
         after
-            .commit_tier1_batch(WS, EPOCH, &batch(vec![wrong]))
+            .commit_direct_tier1_batch(WS, EPOCH, &batch(vec![wrong]))
             .await,
         Err(ReportError::InvalidRecord)
     ));
     assert!(matches!(
-        after.commit_tier1_batch(WS, "old", &both).await,
-        Err(ReportError::WrongScope)
+        after.commit_direct_tier1_batch(WS, "old", &both).await,
+        Err(ReportError::InvalidRecord)
     ));
 }
 
 #[tokio::test]
 #[ignore = "requires an isolated, disposable PostgreSQL 16.16 fixture"]
-async fn direct_commit_is_out_of_order_idempotent_and_loss_tolerant() {
+async fn direct_commit_is_out_of_order_and_idempotent() {
     let manifest: Value = serde_json::from_slice(
         &std::fs::read(std::env::var("HIROUTE_PG_FIXTURE_MANIFEST").unwrap()).unwrap(),
     )
@@ -274,15 +279,6 @@ async fn direct_commit_is_out_of_order_idempotent_and_loss_tolerant() {
     ));
 
     let db = runtime.get().await.unwrap();
-    let loss_tolerant: bool = db
-        .query_one(
-            "SELECT loss_tolerant FROM tier1_stream WHERE workspace=$1 AND control_epoch=$2 AND producer_epoch=$3 AND stream=$4",
-            &[&DIRECT_WS, &DIRECT_EPOCH, &"producer-a", &(UsageStream::RunRelation as i32)],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    assert!(loss_tolerant);
 }
 
 #[tokio::test]
@@ -310,16 +306,15 @@ async fn tier1_commit_waits_for_retention_lock_before_writing_events() {
     // locked `tier1_stream` before `observation_query_meta`, this probe would fail.
     {
         let seed = runtime.get().await.unwrap();
-        for (producer, loss_tolerant) in [("producer-a", false), ("producer-direct", true)] {
+        for producer in ["producer-a", "producer-direct"] {
             seed.execute(
-                "INSERT INTO tier1_stream(workspace,control_epoch,producer_epoch,stream,loss_tolerant)
-                 VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+                "INSERT INTO tier1_stream(workspace,control_epoch,producer_epoch,stream)
+                 VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",
                 &[
                     &RETENTION_WS,
                     &RETENTION_EPOCH,
                     &producer,
                     &(UsageStream::RunRelation as i32),
-                    &loss_tolerant,
                 ],
             )
             .await
@@ -357,20 +352,33 @@ async fn tier1_commit_waits_for_retention_lock_before_writing_events() {
             .unwrap();
     }
 
-    let mut wal_record = relation(1, "retention-race");
-    wal_record.bundle_version.as_mut().unwrap().workspace_id = RETENTION_WS.into();
-    wal_record.bundle_version.as_mut().unwrap().control_epoch = RETENTION_EPOCH.into();
-    let wal_batch = ReportUsageBatchRequest {
+    let retention_record = |producer: &str, request: &str| {
+        let mut record = relation(1, request);
+        record.producer_epoch = producer.into();
+        record.request_id = request.into();
+        record.bundle_version.as_mut().unwrap().workspace_id = RETENTION_WS.into();
+        record.bundle_version.as_mut().unwrap().control_epoch = RETENTION_EPOCH.into();
+        let mut envelope: Value = serde_json::from_slice(&record.envelope).unwrap();
+        envelope["workspace_id"] = RETENTION_WS.into();
+        envelope["producer_epoch"] = producer.into();
+        envelope["request_id"] = request.into();
+        record.envelope = serde_json::to_vec(&envelope).unwrap();
+        record.envelope_sha256 = Sha256::digest(&record.envelope).to_vec();
+        record
+    };
+    let first_record = retention_record("producer-a", "retention-race");
+    let first_batch = ReportUsageBatchRequest {
         control_epoch: RETENTION_EPOCH.into(),
-        batch_id: "batch-retention-wal".into(),
-        records: vec![wal_record],
+        batch_id: content_addressed_batch_id(
+            RETENTION_WS,
+            RETENTION_EPOCH,
+            std::slice::from_ref(&first_record),
+        ),
+        records: vec![first_record],
         ..Default::default()
     };
 
-    let mut direct_record = relation(1, "direct-retention-race");
-    direct_record.producer_epoch = "producer-direct".into();
-    direct_record.bundle_version.as_mut().unwrap().workspace_id = RETENTION_WS.into();
-    direct_record.bundle_version.as_mut().unwrap().control_epoch = RETENTION_EPOCH.into();
+    let direct_record = retention_record("producer-direct", "direct-retention-race");
     let direct_records = vec![direct_record];
     let direct_batch = ReportUsageBatchRequest {
         control_epoch: RETENTION_EPOCH.into(),
@@ -380,10 +388,10 @@ async fn tier1_commit_waits_for_retention_lock_before_writing_events() {
     };
     let direct_retry = direct_batch.clone();
 
-    let wal_pool = runtime.clone();
-    let wal_commit = tokio::spawn(async move {
-        wal_pool
-            .commit_tier1_batch(RETENTION_WS, RETENTION_EPOCH, &wal_batch)
+    let first_pool = runtime.clone();
+    let first_commit = tokio::spawn(async move {
+        first_pool
+            .commit_direct_tier1_batch(RETENTION_WS, RETENTION_EPOCH, &first_batch)
             .await
     });
     let direct_pool = runtime.clone();
@@ -396,7 +404,7 @@ async fn tier1_commit_waits_for_retention_lock_before_writing_events() {
     // Give both spawned tasks time to reach the first blocking PG lock, then verify
     // neither acquired `tier1_stream FOR UPDATE` ahead of `observation_query_meta`.
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    assert!(!wal_commit.is_finished());
+    assert!(!first_commit.is_finished());
     assert!(!direct_commit.is_finished());
     {
         let mut probe_db = runtime.get().await.unwrap();
@@ -413,7 +421,7 @@ async fn tier1_commit_waits_for_retention_lock_before_writing_events() {
     }
 
     eraser.commit().await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(3), wal_commit)
+    tokio::time::timeout(std::time::Duration::from_secs(3), first_commit)
         .await
         .unwrap()
         .unwrap()
@@ -424,7 +432,7 @@ async fn tier1_commit_waits_for_retention_lock_before_writing_events() {
         .unwrap()
         .unwrap();
 
-    // Both WAL and Direct tombstoned events must be stored scrubbed with retired_digest,
+    // Both concurrent direct tombstoned events must be stored scrubbed with retired_digest,
     // and retrying the scrubbed Direct batch must succeed idempotently.
     let observer = runtime.get().await.unwrap();
     for req_id in ["retention-race", "direct-retention-race"] {
@@ -442,126 +450,4 @@ async fn tier1_commit_waits_for_retention_lock_before_writing_events() {
         .commit_direct_tier1_batch(RETENTION_WS, RETENTION_EPOCH, &direct_retry)
         .await
         .expect("retrying a tombstoned/scrubbed direct batch must remain idempotent");
-}
-
-#[derive(serde::Deserialize)]
-struct Captured {
-    epoch: String,
-    sequence: u64,
-    id: String,
-    request: String,
-    version: CapturedVersion,
-    schema: String,
-    digest: Vec<u8>,
-    body: Vec<u8>,
-}
-#[derive(serde::Deserialize)]
-struct CapturedVersion {
-    workspace_id: String,
-    control_epoch: String,
-    bundle_revision: u64,
-    bundle_sha256: Vec<u8>,
-}
-
-#[tokio::test]
-#[ignore = "requires original T13 ordinary WAL bytes and an isolated PG fixture"]
-async fn replay_recovered_gateway_records_and_read_billing() {
-    let required = [
-        "HIROUTE_WAL_CAPTURE",
-        "HIROUTE_PG_FIXTURE_MANIFEST",
-        "HIROUTE_SUPPLIER_LEDGER",
-        "HIROUTE_BILLING_RECEIPT",
-    ];
-    if let Some(missing) = required.iter().find(|name| std::env::var(name).is_err()) {
-        eprintln!("skipping replay evidence test because {missing} is not set");
-        return;
-    }
-    let captured: Vec<Captured> = serde_json::from_slice(
-        &std::fs::read(std::env::var("HIROUTE_WAL_CAPTURE").unwrap()).unwrap(),
-    )
-    .unwrap();
-    let manifest: Value = serde_json::from_slice(
-        &std::fs::read(std::env::var("HIROUTE_PG_FIXTURE_MANIFEST").unwrap()).unwrap(),
-    )
-    .unwrap();
-    let config = |role: &str| {
-        serde_json::from_slice(&std::fs::read(manifest["configs"][role].as_str().unwrap()).unwrap())
-            .unwrap()
-    };
-    let management = PgPool::open(config("migrate")).await.unwrap();
-    management.bootstrap("hiroute_runtime").await.unwrap();
-    management.install_tier1_schema().await.unwrap();
-    let pg = PgPool::open(config("runtime")).await.unwrap();
-    let epoch = captured[0].version.control_epoch.clone();
-    let records = captured
-        .into_iter()
-        .map(|r| UsageRecord {
-            producer_epoch: r.epoch,
-            sequence: r.sequence,
-            event_id: r.id,
-            request_id: r.request,
-            stream: UsageStream::ExecutionFact as i32,
-            bundle_version: Some(BundleVersion {
-                workspace_id: r.version.workspace_id,
-                control_epoch: r.version.control_epoch,
-                bundle_revision: r.version.bundle_revision,
-                bundle_sha256: r.version.bundle_sha256,
-            }),
-            envelope_schema: r.schema,
-            envelope_sha256: r.digest,
-            envelope: r.body,
-        })
-        .collect::<Vec<_>>();
-    let ids = records
-        .iter()
-        .map(|r| r.request_id.clone())
-        .collect::<std::collections::BTreeSet<_>>();
-    let mut request = batch(records);
-    request.control_epoch = epoch.clone();
-    let initial = pg.commit_tier1_batch(WS, &epoch, &request).await.unwrap();
-    let retry = pg.commit_tier1_batch(WS, &epoch, &request).await.unwrap();
-    assert!(initial.committed == retry.committed);
-    let mut all = std::collections::BTreeMap::new();
-    let mut models = Vec::new();
-    for id in ids {
-        let attempts = pg.tier1_request_billing(WS, &epoch, &id).await.unwrap();
-        for a in &attempts {
-            assert_eq!(a.usage.input, Some(3));
-            assert_eq!(a.usage.output, Some(2));
-            assert_eq!(
-                a.valuation.as_ref().unwrap().known_sum_micros,
-                Some(7 * a.bundle_revision)
-            );
-            models.push(a.model.clone());
-        }
-        all.insert(id, attempts);
-    }
-    let suppliers: Vec<Value> = serde_json::from_slice(
-        &std::fs::read(std::env::var("HIROUTE_SUPPLIER_LEDGER").unwrap()).unwrap(),
-    )
-    .unwrap();
-    let mut billed_models = models;
-    let mut upstream_models: Vec<String> = suppliers
-        .iter()
-        .filter(|v| v["status"] == 200)
-        .map(|v| v["model"].as_str().unwrap().to_owned())
-        .collect();
-    billed_models.sort();
-    upstream_models.sort();
-    // The original producer lost an explicit range during the disk fault.
-    // No accounting query may manufacture unseen calls. Compare recovered, covered attempts.
-    for model in &billed_models {
-        let index = upstream_models
-            .iter()
-            .position(|m| m == model)
-            .expect("unexpected billed model");
-        upstream_models.remove(index);
-    }
-    assert_eq!(billed_models.len(), 4);
-    let receipt = json!({"verdict":"pass","report_records":request.records.len(),"attempts_by_request":all,"recovered_supplier_calls":billed_models.len(),"unmatched_supplier_models":upstream_models});
-    std::fs::write(
-        std::env::var("HIROUTE_BILLING_RECEIPT").unwrap(),
-        serde_json::to_vec_pretty(&receipt).unwrap(),
-    )
-    .unwrap();
 }

@@ -2,8 +2,8 @@
 use super::channel::ManagementChannel;
 use crate::server::core_runtime::observation::{
     ObservationAckV2, ObservationNackV1,
+    direct_usage::ReportGeneration,
     tier2::{Tier2BatchError, Tier2Feedback, Tier2ProducerRun, Tier2ReportPort, Tier2Unavailable},
-    wal::reporter::ReportGeneration,
 };
 use async_trait::async_trait;
 use hiroute_control_protocol::{

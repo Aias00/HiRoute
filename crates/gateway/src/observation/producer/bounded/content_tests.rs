@@ -80,7 +80,7 @@ fn content_delivery_keeps_its_request_frozen_bundle_version() {
         sink.clone(),
     )
     .unwrap();
-    let bundle = Arc::new(super::super::super::wal::WalBundleVersion {
+    let bundle = Arc::new(super::super::super::RequestBundleVersion {
         workspace_id: "workspace-frozen".into(),
         control_epoch: "control-frozen".into(),
         bundle_revision: 19,

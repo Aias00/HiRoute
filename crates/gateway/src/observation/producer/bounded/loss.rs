@@ -36,7 +36,7 @@ impl ByteBoundedObservationProducer {
 
     pub(super) fn reserve_sequence(
         &self,
-        source: Option<&super::super::super::wal::WalBundleVersion>,
+        source: Option<&super::super::super::RequestBundleVersion>,
     ) -> u64 {
         let scope = &self.shared.loss_scope;
         // A mismatched caller permanently withdraws the exclusive-scope proof
@@ -54,7 +54,7 @@ impl ByteBoundedObservationProducer {
 }
 
 pub(super) fn same_scope(
-    source: &super::super::super::wal::WalBundleVersion,
+    source: &super::super::super::RequestBundleVersion,
     accounting: &(String, String),
 ) -> bool {
     source.workspace_id == accounting.0 && source.control_epoch == accounting.1
@@ -63,7 +63,7 @@ pub(super) fn same_scope(
 #[derive(Clone)]
 pub(super) struct PendingLoss {
     pub(super) watermark: ObservationLossWatermark,
-    pub(super) bundle_version: Option<Arc<super::super::super::wal::WalBundleVersion>>,
+    pub(super) bundle_version: Option<Arc<super::super::super::RequestBundleVersion>>,
 }
 
 #[cfg(test)]
@@ -74,7 +74,7 @@ pub(super) fn record_loss(shared: &ProducerShared, loss: ObservationLossWatermar
 pub(super) fn record_loss_in_bundle(
     shared: &ProducerShared,
     loss: ObservationLossWatermark,
-    bundle_version: Option<Arc<super::super::super::wal::WalBundleVersion>>,
+    bundle_version: Option<Arc<super::super::super::RequestBundleVersion>>,
 ) {
     if let Some(lifecycle) = shared.bound_lifecycle() {
         lifecycle.record_loss(
@@ -225,7 +225,7 @@ pub(super) fn gap_heartbeat_record(
 pub(super) fn gap_heartbeat_record_in_bundle(
     identity: &ObservationProducerIdentity,
     loss: ObservationLossWatermark,
-    bundle_version: Option<Arc<super::super::super::wal::WalBundleVersion>>,
+    bundle_version: Option<Arc<super::super::super::RequestBundleVersion>>,
 ) -> ObservationRecord {
     let stamp = ObservationSequenceStamp {
         identity: identity.clone(),
@@ -289,7 +289,7 @@ pub(super) fn restore_worker_loss(
     shared: &ProducerShared,
     sequence: u64,
     reason: ObservationLossReason,
-    bundle_version: Option<Arc<super::super::super::wal::WalBundleVersion>>,
+    bundle_version: Option<Arc<super::super::super::RequestBundleVersion>>,
 ) {
     record_loss_in_bundle(
         shared,

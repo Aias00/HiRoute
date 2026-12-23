@@ -100,7 +100,7 @@ current progress with its original local result.
 ## Replay/retention boundaries
 
 The Tier 1 projection, Tier 2 writer and deletion share the original observation meta
-row lock. Request/session tombstones stop late WAL/body resurrection. The shared
+row lock. Request/session tombstones stop late usage/body resurrection. The shared
 `content_write` transaction fence checks the known request and its session-through
 barrier; per-content expiry fences remain additional checks in the owning writers.
 T35's real staging/capture purge hook runs before public content deletion in this
@@ -136,7 +136,7 @@ Runtime progress, shared invalidation confirmation and the real accepted-clear A
 require the current barrier and either direct local closure or that checkpoint
 witness. Original outcomes stay in their original epoch. The verified tombstone
 policy/through fence is also projected into the new epoch before readiness so late
-WAL/body writes remain fenced; this is not a repeated erasure or a completion proof.
+usage/body writes remain fenced; this is not a repeated erasure or a completion proof.
 Old Redis receipts and replica clear acknowledgements are never promoted. A failed
 or changed witness stays pending instead of becoming a successful clear.
 

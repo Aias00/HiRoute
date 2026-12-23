@@ -493,7 +493,7 @@ def run(args):
             if table not in epoch_tables:
                 require(target_before_ready["tables"][table] == original,
                         "restored checkpoint changed business table " + table)
-        require(watermarks(cluster, RESTORED) == checkpoint_acks, "restore mixed later old WAL coordinates")
+        require(watermarks(cluster, RESTORED) == checkpoint_acks, "restore mixed later old usage coordinates")
         simulated = {"format": "hiroute.restore-owners/v1", "plan_sha256": plan_hash}
         for owner in OWNERS:
             if owner == "backup_obligations_installed" and compensation_ddl is None:
@@ -543,7 +543,7 @@ def run(args):
         require(state(cluster, RESTORED)["ready"] and not state(cluster, SOURCE)["ready"],
                 "readiness released the source or failed to release target SyncConfig")
         require(watermarks(cluster, SOURCE) == isolated_acks
-                and watermarks(cluster, RESTORED) == checkpoint_acks, "readiness changed old WAL watermarks")
+                and watermarks(cluster, RESTORED) == checkpoint_acks, "readiness changed old usage watermarks")
         if compensation_ddl is not None:
             require(compensation_snapshot(cluster, SOURCE) == later_compensation,
                     "recovery changed fenced source compensation history")

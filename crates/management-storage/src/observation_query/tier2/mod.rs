@@ -1,5 +1,5 @@
 //! Management-only, best-effort Tier2 ingestion. This is independent of Tier1
-//! WAL/accounting ACKs and exposes no new public network endpoint.
+//! usage/accounting ACKs and exposes no new public network endpoint.
 use super::*;
 use crate::snapshot::{PgGatewaySnapshots, Tier2ContentAuthority};
 use hiroute_domain::*;

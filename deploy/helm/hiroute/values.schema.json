@@ -87,7 +87,7 @@
     "management": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["image", "imagePullPolicy", "paused", "tlsSecret", "caConfigMap", "rootsSecret", "storage", "resources", "walAuthority"],
+      "required": ["image", "imagePullPolicy", "paused", "tlsSecret", "caConfigMap", "rootsSecret", "storage", "resources"],
       "properties": {
         "image": {"$ref": "#/definitions/appImage"},
         "imagePullPolicy": {"$ref": "#/definitions/pullPolicy"},
@@ -105,47 +105,18 @@
             "capacity": {"type": "integer", "minimum": 1, "maximum": 65536},
             "bearerRefreshMs": {"type": "integer", "minimum": 0, "maximum": 5000}
           }
-        },
-        "walAuthority": {"enum": ["sync-only", "static", "reload", "direct"]}
-      }
-    },
-    "walRegistrar": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["enabled", "apply", "image", "imagePullPolicy", "managementPod", "authorityUID", "gatewayStatefulSetUID", "managementDeploymentUID", "intervalSeconds", "resources"],
-      "properties": {
-        "enabled": {"type": "boolean"},
-        "apply": {"type": "boolean"},
-        "image": {"type": "string", "pattern": "^([a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64})?$"},
-        "imagePullPolicy": {"$ref": "#/definitions/pullPolicy"},
-        "managementPod": {"type": "string", "maxLength": 63, "pattern": "^(hiroute-management-[a-z0-9]{1,10}-[a-z0-9]{5})?$"},
-        "authorityUID": {"$ref": "#/definitions/optionalUID"},
-        "gatewayStatefulSetUID": {"$ref": "#/definitions/optionalUID"},
-        "managementDeploymentUID": {"$ref": "#/definitions/optionalUID"},
-        "intervalSeconds": {"type": "integer", "minimum": 10, "maximum": 600},
-        "resources": {"$ref": "#/definitions/resources"}
+        }
       }
     },
     "gateway": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["image", "imagePullPolicy", "usageDelivery", "wal", "replaySizeLimit", "contentSizeLimit", "resources"],
+      "required": ["image", "imagePullPolicy", "replaySizeLimit", "contentSizeLimit", "resources"],
       "properties": {
         "image": {"$ref": "#/definitions/appImage"},
         "imagePullPolicy": {"$ref": "#/definitions/pullPolicy"},
-        "usageDelivery": {"enum": ["direct", "wal"]},
         "listenerWorkerThreads": {"type": "integer", "minimum": 1, "maximum": 255},
         "replicas": {"type": "integer", "minimum": 1, "maximum": 2147483647},
-        "wal": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["storageClassName", "size"],
-          "properties": {
-            "metricsPort": {"type": "integer", "anyOf": [{"const": 0}, {"minimum": 1024, "maximum": 65535, "not": {"const": 8317}}]},
-            "storageClassName": {"$ref": "#/definitions/optionalName"},
-            "size": {"$ref": "#/definitions/capacity"}
-          }
-        },
         "directUsage": {
           "type": "object",
           "additionalProperties": false,
@@ -184,7 +155,6 @@
   "definitions": {
     "empty": {"type": "object", "maxProperties": 0},
     "name": {"type": "string", "maxLength": 253, "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$"},
-    "optionalUID": {"type": "string", "pattern": "^([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})?$"},
     "optionalName": {"anyOf": [{"const": ""}, {"$ref": "#/definitions/name"}]},
     "pgIdentifier": {
       "type": "string",

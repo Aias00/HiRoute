@@ -151,59 +151,6 @@ fn tier2_starts_with_direct_usage_and_keeps_its_own_content_root() {
 }
 
 #[test]
-fn wal_directory_requires_the_explicit_enterprise_source() {
-    let root = TestRoot::new();
-    let output = failure(&root, available_address(), &["--wal-directory", "wal"]);
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--control-plane"));
-    assert_eq!(root.entries(), 0);
-}
-
-#[test]
-fn enterprise_wal_is_exclusive_and_does_not_restore_configuration() {
-    let root = TestRoot::new();
-    let wal = root.path().canonicalize().unwrap().join("wal");
-    let wal = wal.to_str().unwrap();
-    let args = [
-        "--control-plane",
-        "https://127.0.0.1:1",
-        "--wal-directory",
-        wal,
-    ];
-    let address = available_address();
-    let mut process = Process::spawn(&root, address, &args);
-    assert!(
-        process
-            .wait_response(address, "/_hiroute/ready", "")
-            .starts_with("HTTP/1.1 503")
-    );
-    let registrations = || {
-        fs::read_dir(wal)
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_name().to_string_lossy().starts_with("producer-"))
-            .count()
-    };
-    assert_eq!(registrations(), 1);
-    failure(&root, available_address(), &args);
-    assert_eq!(registrations(), 1, "refused writer registered producers");
-    drop(process);
-    let address = available_address();
-    let mut restarted = Process::spawn(&root, address, &args);
-    assert!(
-        restarted
-            .wait_response(address, "/_hiroute/ready", "")
-            .starts_with("HTTP/1.1 503")
-    );
-    assert_eq!(registrations(), 2);
-    assert_eq!(
-        root.entries(),
-        1,
-        "WAL startup created unrelated local state"
-    );
-    assert!(!root.path().join(DEFAULT_LKG).exists());
-}
-
-#[test]
 fn file_mode_keeps_default_lkg_and_explicit_lkg_selection() {
     let root = TestRoot::new();
     let sentinel = b"invalid default LKG must still refuse startup";

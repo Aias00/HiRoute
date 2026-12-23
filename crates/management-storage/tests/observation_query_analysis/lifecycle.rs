@@ -187,13 +187,17 @@ async fn ingest_native(f: &Fixture, event: &NativeContinuationEvidenceV1) {
                 envelope,
             };
             let ack = pool
-                .commit_tier1_batch(
+                .commit_direct_tier1_batch(
                     WorkspaceId::DEFAULT,
                     epoch,
                     &ReportUsageBatchRequest {
                         instance: None,
                         control_epoch: epoch.clone(),
-                        batch_id: event.event_id.clone(),
+                        batch_id: hiroute_management_storage::tier1::content_addressed_batch_id(
+                            WorkspaceId::DEFAULT,
+                            epoch,
+                            std::slice::from_ref(&record),
+                        ),
                         records: vec![record],
                     },
                 )

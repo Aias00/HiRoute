@@ -1,7 +1,5 @@
-//! CLI DTO parity over the acknowledged Gateway prefix, with live fixture dates.
-use hiroute_control_protocol::v1::{
-    BundleVersion, ReportUsageBatchRequest, UsageRecord, UsageStream,
-};
+//! CLI DTO parity over the received Gateway records, with live fixture dates.
+use hiroute_control_protocol::v1::{ReportUsageBatchRequest, UsageRecord};
 use hiroute_domain::*;
 use hiroute_integrations::gateway::project_execution_payload;
 use hiroute_management_storage::{PgConfig, PgPool, observation_query::PgObservationStore};
@@ -20,32 +18,17 @@ mod recovery_fixture;
 #[path = "support/restored_legacy_details.rs"]
 mod restored_legacy_details;
 
-#[derive(serde::Deserialize)]
-struct Captured {
-    epoch: String,
-    sequence: u64,
-    id: String,
-    request: String,
-    version: Version,
-    schema: String,
-    digest: Vec<u8>,
-    body: Vec<u8>,
-}
-#[derive(serde::Deserialize)]
-struct Version {
-    workspace_id: String,
-    bundle_revision: u64,
-    bundle_sha256: Vec<u8>,
-}
+#[path = "support/usage_records.rs"]
+mod usage_records;
 
 // The CLI uses the transaction clock. Move the fixture's observations together
 // into its live window for both stores, retaining the original price evidence,
 // delivery order and sequence holes. The original capture stays on disk.
-fn align_observation_times(input: &mut [Captured]) {
+fn align_observation_times(input: &mut [UsageRecord]) {
     let latest = input
         .iter()
         .map(|item| {
-            let event: Value = serde_json::from_slice(&item.body).unwrap();
+            let event: Value = serde_json::from_slice(&item.envelope).unwrap();
             event["occurred_at_unix_nanos"].as_u64().unwrap()
         })
         .max()
@@ -57,12 +40,12 @@ fn align_observation_times(input: &mut [Captured]) {
         .unwrap()
         .saturating_sub(latest);
     for item in input {
-        assert_eq!(Sha256::digest(&item.body)[..], item.digest);
-        let mut event: Value = serde_json::from_slice(&item.body).unwrap();
+        assert_eq!(Sha256::digest(&item.envelope)[..], item.envelope_sha256);
+        let mut event: Value = serde_json::from_slice(&item.envelope).unwrap();
         let timestamp = event["occurred_at_unix_nanos"].as_u64().unwrap();
         event["occurred_at_unix_nanos"] = (timestamp + shift).into();
-        item.body = serde_json::to_vec(&event).unwrap();
-        item.digest = Sha256::digest(&item.body).to_vec();
+        item.envelope = serde_json::to_vec(&event).unwrap();
+        item.envelope_sha256 = Sha256::digest(&item.envelope).to_vec();
     }
 }
 fn config(role: &str) -> PgConfig {
@@ -79,8 +62,8 @@ fn config(role: &str) -> PgConfig {
         .unwrap()
 }
 #[test]
-#[ignore = "requires isolated owned PostgreSQL and original ordinary Gateway WAL capture"]
-fn real_pg_default_cli_session_and_receipt_reads_match_local_acknowledged_prefix() {
+#[ignore = "requires isolated owned PostgreSQL and original direct Gateway usage capture"]
+fn real_pg_default_cli_session_and_receipt_reads_match_local_received_records() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -98,38 +81,23 @@ fn real_pg_default_cli_session_and_receipt_reads_match_local_acknowledged_prefix
                 .unwrap()
                 .as_nanos()
         );
-        let mut captured: Vec<Captured> = serde_json::from_slice(
-            &std::fs::read(std::env::var("HIROUTE_WAL_CAPTURE").unwrap()).unwrap(),
-        )
-        .unwrap();
-        align_observation_times(&mut captured);
-        let records = captured
-            .into_iter()
-            .map(|r| UsageRecord {
-                producer_epoch: r.epoch,
-                sequence: r.sequence,
-                event_id: r.id,
-                request_id: r.request,
-                stream: UsageStream::ExecutionFact as i32,
-                bundle_version: Some(BundleVersion {
-                    workspace_id: r.version.workspace_id,
-                    control_epoch: epoch.clone(),
-                    bundle_revision: r.version.bundle_revision,
-                    bundle_sha256: r.version.bundle_sha256,
-                }),
-                envelope_schema: r.schema,
-                envelope_sha256: r.digest,
-                envelope: r.body,
-            })
-            .collect::<Vec<_>>();
+        let mut records = usage_records::captured();
+        align_observation_times(&mut records);
+        for record in &mut records {
+            record.bundle_version.as_mut().unwrap().control_epoch = epoch.clone();
+        }
         let committed = pool
-            .commit_tier1_batch(
+            .commit_direct_tier1_batch(
                 WorkspaceId::DEFAULT,
                 &epoch,
                 &ReportUsageBatchRequest {
                     instance: None,
                     control_epoch: epoch.clone(),
-                    batch_id: "legacy-default-cli".into(),
+                    batch_id: hiroute_management_storage::tier1::content_addressed_batch_id(
+                        WorkspaceId::DEFAULT,
+                        &epoch,
+                        &records,
+                    ),
                     records: records.clone(),
                 },
             )
@@ -163,7 +131,7 @@ fn real_pg_default_cli_session_and_receipt_reads_match_local_acknowledged_prefix
             );
             visible += 1;
         }
-        assert_eq!(visible, 48);
+        assert_eq!(visible, records.len());
         let workspace = WorkspaceId::default();
         let pg = PgObservationStore::open(
             config("runtime"),

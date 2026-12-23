@@ -17,7 +17,7 @@ impl OfflineImportTarget {
         ))?;
         for row in workspaces {
             let workspace: String = row.get(0);
-            // A new control epoch isolates imported local history from Gateway WAL.
+            // A new control epoch isolates imported local history from Gateway usage.
             let epoch = CanonicalDigest::of(&("offline-import-epoch/v1", &m.source_id, &workspace))
                 .map_err(|_| ImportError::Mapping)?
                 .to_string();

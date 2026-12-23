@@ -129,9 +129,9 @@ response bodies on managed Gateways. Turning it off keeps already retained
 content, which remains subject to existing deletion and retention controls.
 
 The control requires a running management SyncConfig listener with
-`tier2.managed_capture: true` and a managed Tier 2 receiver backed by trusted WAL
-registrations. Gateways need managed capture provisioning to apply the policy. Sync-only and legacy
-static Tier 2 deployments show dynamic switching as unavailable. After bootstrap,
+`tier2.managed_capture: true` and a managed Tier 2 receiver bound to authenticated Pod/process identity.
+Gateways need managed capture provisioning to apply the policy. Static deployments
+show dynamic switching as unavailable. After bootstrap,
 a click saves the workspace policy in PostgreSQL without restarting services or
 registering Gateways. Gateways pick up revisions during SyncConfig and use the
 policy for new requests. The Console reports the saved value and has no
@@ -165,7 +165,7 @@ Expand **Upstream request body** or **Upstream response body** to see retained a
 
 The same managed SyncConfig/receiver prerequisites and saved-policy/application caveat apply as for workspace content capture. An unavailable receiver makes reads unavailable rather than returning a misleading empty record.
 
-The viewer reports retained and observed lengths, truncation and end-of-stream separately. Upstream bodies remain available after conversation content expires while their own retention permits. Their deadline is measured from request start and defaults to seven days. Explicit session content deletion also erases upstream evidence. The sender uses a bounded queue outside the accounting WAL. Saturation, a process restart, exhausted storage or a prolonged receiver outage can leave an attempt without a raw record. Requests continue to be served. An empty page alone does not prove that the switch was off.
+The viewer reports retained and observed lengths, truncation and end-of-stream separately. Upstream bodies remain available after conversation content expires while their own retention permits. Their deadline is measured from request start and defaults to seven days. Explicit session content deletion also erases upstream evidence. The sender uses a bounded queue separate from the Direct usage buffer. Saturation, a process restart, exhausted storage or a prolonged receiver outage can leave an attempt without a raw record. Requests continue to be served. An empty page alone does not prove that the switch was off.
 
 When upgrading an existing managed deployment, run the migration-role `bootstrap-observation --runtime-role <runtime-role>` to install the additive policy columns. Upgrade management receivers and Console instances before saving larger limits or starting Gateways that use them. Older Gateways can sync and upload with the original 256 KiB per direction. Retain a management version that can read extended captures while these rows remain in use.
 
@@ -182,7 +182,7 @@ The displayed usage counts staged Tier 2 content and retained upstream raw bodie
 
 The page shows remaining space and current capacity status. Storage is full when retained bytes reach or exceed capacity. It is nearly full when some space remains and that space is at most 10% of capacity. Rejection history shows the cumulative count and the latest rejection's time and size. When that size exceeds the current total capacity, the page flags it beside the rejection history. A smaller capture can still be stored when it fits. Cleanup or a capacity increase can restore available space, and rejection history remains visible. Capacity rejection can leave raw bodies unavailable while the model request completes. A saved capture switch confirms policy configuration, and retained records confirm successful collection.
 
-Background maintenance removes expired content in bounded batches. **Clean up expired content** runs one batch immediately and reports whether more expired content remains. Shortening retention requires confirmation because it applies to existing content. Expiry remains anchored to the original request start and the original expiry deadline. Cleanup preserves execution and accounting facts, accepts delayed WAL usage and prevents expired bodies from being uploaded again. Sessions with both expired and available transcripts show incomplete content. Select an individual request to see its own status. Unexpired content remains retained until its deadline or an explicit content/session deletion.
+Background maintenance removes expired content in bounded batches. **Clean up expired content** runs one batch immediately and reports whether more expired content remains. Shortening retention requires confirmation because it applies to existing content. Expiry remains anchored to the original request start and the original expiry deadline. Cleanup preserves execution and accounting facts, accepts delayed usage reports and prevents expired bodies from being uploaded again. Sessions with both expired and available transcripts show incomplete content. Select an individual request to see its own status. Unexpired content remains retained until its deadline or an explicit content/session deletion.
 
 After a shorter retention period is saved, open upstream body viewers in the same Console origin discard their displayed bodies and reload from the first page. Returning to an open viewer also checks its current read permission and expiry. You can preview, copy and download eligible bodies again after the read succeeds. Previously downloaded files stay on the device where they were saved.
 

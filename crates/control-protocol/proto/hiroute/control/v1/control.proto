@@ -192,13 +192,13 @@ message ReportUsageBatchRequest {
 message DurableWatermark {
   string producer_epoch = 1;
   UsageStream stream = 2;
-  // Inclusive contiguous durable prefix. Never acknowledges an unseen hole.
+  // Highest committed sequence for this stream. Gaps are possible.
   uint64 through_sequence = 3;
 }
 
 message ReportUsageBatchResponse {
   string control_epoch = 1;
   string batch_id = 2;
-  // All records covered by these prefixes have committed to PostgreSQL.
+  // The echoed batch ID confirms its exact records. Stream maxima do not confirm gaps.
   repeated DurableWatermark committed = 3;
 }

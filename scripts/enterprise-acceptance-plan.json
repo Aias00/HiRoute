@@ -52,11 +52,11 @@
     },
     {
       "id": "T06",
-      "capability": "WAL/Redis状态契约",
+      "capability": "Direct/Redis状态契约",
       "production_owners": [
         "docs/gateway-enterprise-state.md"
       ],
-      "required_behavior": "用样本逐项推演 WAL 接管、ACK 丢失、过期重建、超窗操作、四类 Store 恢复、公共前缀不足以辨别版本、已发送未知用量和三个请求级结束点。留存键/状态表、预期返回及待标定的 N、TTL 和超时条目。 用迟到 CAS、失联镜像和恢复旧库三个向量核对完成点。",
+      "required_behavior": "用样本逐项推演 Direct 内存队列、ACK 丢失重试、进程替换丢失未确认记录、过期重建、超窗操作、四类 Store 恢复、公共前缀不足以辨别版本、已发送未知用量和三个请求级结束点。留存键/状态表、预期返回及待标定的 N、TTL 和超时条目。用迟到 CAS、失联镜像和恢复旧库三个向量核对完成点。",
       "evidence_kind": "contract_or_component_with_consumers",
       "command_group": "CONTRACT",
       "execution": "not_executed",
@@ -120,7 +120,7 @@
         "crates/gateway/src/server/remote/bundle",
         "crates/gateway/src/server/remote/sync_service.rs"
       ],
-      "required_behavior": "双实例请求分别固定 V1/V2，损坏 V2 保留有效 V1。在控制面或 PG 断连时模拟热进程、进程重启和新 Pod：热进程按快照与凭据 TTL 服务，超期拒绝受影响请求；冷进程即使挂回旧 WAL 仍 NotReady。恢复后首次全量同步才接流。检查相关卷和日志无快照，T02 旧文件模式仍可用。 用可控时钟在 V1 受理后安装 V2，分别跨越目标凭据到期点；核对已发流完成，待发尝试未使用 V2 凭据且上游未收到请求。",
+      "required_behavior": "双实例请求分别固定 V1/V2，损坏 V2 保留有效 V1。在控制面或 PG 断连时模拟热进程、进程重启和新 Pod：热进程按快照与凭据 TTL 服务，超期拒绝受影响请求；冷进程无有效内存配置时仍 NotReady。恢复后首次全量同步才接流。检查相关卷和日志无快照，T02 旧文件模式仍可用。 用可控时钟在 V1 受理后安装 V2，分别跨越目标凭据到期点；核对已发流完成，待发尝试未使用 V2 凭据且上游未收到请求。",
       "evidence_kind": "production_fault_or_boundary",
       "command_group": "GW",
       "execution": "not_executed",
@@ -141,26 +141,27 @@
     },
     {
       "id": "T13",
-      "capability": "Tier1持久WAL",
+      "capability": "Tier1有界Direct队列",
       "production_owners": [
-        "crates/gateway/src/observation/wal.rs",
-        "crates/gateway/src/observation/wal"
+        "crates/gateway/src/observation/direct_usage.rs",
+        "crates/gateway/src/observation/direct_usage/reporter.rs"
       ],
-      "required_behavior": "将 WAL 落在实际本地卷目录，阻断后台磁盘写入时模型前台仍完成输出；强制重启可恢复已持久化记录及其原流/序号/事件 ID。留存前后 WAL 游标、请求时间与文件脱敏扫描，凭据从未写入。",
+      "required_behavior": "在真实 Gateway 中阻断管理上报，模型前台仍完成输出。将内存队列压到生产容量边界，验证按批淘汰最旧积压及丢弃指标与告警；进程替换后未确认队列不恢复，不宣称持久投递或精确崩溃丢失数量。留存请求时间、内存/队列水位与独立供应商样本。",
       "evidence_kind": "production_fault_or_boundary",
-      "command_group": "WAL",
+      "command_group": "DIRECT",
       "execution": "not_executed",
       "receipt": null
     },
     {
       "id": "T14",
-      "capability": "异步上报与回收",
+      "capability": "Direct异步上报与确认",
       "production_owners": [
-        "crates/gateway/src/observation/wal/reporter.rs"
+        "crates/gateway/src/observation/direct_usage.rs",
+        "crates/gateway/src/observation/direct_usage/reporter.rs"
       ],
-      "required_behavior": "真实双进程中断管理服务后完成模型调用，未 ACK 记录仍在 WAL；服务恢复后重传原 ID。覆盖 ACK 丢失和部分确认，只有已确认记录能清理且费用不重复，旧代积压不会作为新代重传。留存队列/WAL 水位、RPC 回执及数据库计数。",
+      "required_behavior": "真实双进程中断管理服务后完成模型调用；同一 Gateway 进程在服务恢复后重试原批次、事件及序列 ID。覆盖 ACK 丢失、部分确认、拒收与代次变更，仅移除已确认或明确丢弃的批次且费用不重复；进程替换不恢复易失队列。留存 RPC 回执、内存队列指标及数据库计数。",
       "evidence_kind": "production_fault_or_boundary",
-      "command_group": "WAL",
+      "command_group": "DIRECT",
       "execution": "not_executed",
       "receipt": null
     },
@@ -170,9 +171,9 @@
       "production_owners": [
         "crates/daemon/src/management/sync.rs"
       ],
-      "required_behavior": "两个真实 PID 下，从管理员发布到 Gateway 同步、完整应用并回报 V1，凭员工模型凭据经 Gateway 访问真实 HTTPS 供应商，WAL 提交后管理台按请求 ID 查到模型、策略、用量和费用。保留监听、认证、调用与账务证据并标注身份签发环境。用候选复跑 T01/T02，分别留存回归结果。",
+      "required_behavior": "两个真实 PID 下，从管理员发布到 Gateway 同步、完整应用并回报 V1，凭员工模型凭据经 Gateway 访问真实 HTTPS 供应商，Direct gRPC 提交 PostgreSQL 并确认后管理台按请求 ID 查到模型、策略、用量和费用。保留监听、认证、调用与账务证据并标注身份签发环境。用候选复跑 T01/T02，分别留存回归结果。",
       "evidence_kind": "production_fault_or_boundary",
-      "command_group": "FRESH_SMOKE_PLUS_SYNC_WAL_PG",
+      "command_group": "FRESH_SMOKE_PLUS_SYNC_DIRECT_PG",
       "execution": "not_executed",
       "receipt": null
     },
@@ -206,9 +207,9 @@
       "capability": "旧备份恢复换代",
       "production_owners": [
         "scripts/management-epoch-recovery.py",
-        "crates/management-storage/tests/tier1_recovery.rs"
+        "crates/management-storage/tests/observation_recovery.rs"
       ],
-      "required_behavior": "双进程恢复前后比对 Plan、计费事实、正文、删除标记与内部授权，恢复结果等于所选备份；旧代 WAL 延迟到达不混入，新代可调用和入账。留存分代回执、隔离水位及库对照。外部供应商凭据效力按供应商实际状态核验。",
+      "required_behavior": "双进程恢复前后比对 Plan、计费事实、正文、删除标记与内部授权，恢复结果等于所选备份；旧代 Direct 批次迟到不混入，新代可调用和入账。留存分代回执、隔离水位及库对照。外部供应商凭据效力按供应商实际状态核验。",
       "evidence_kind": "production_fault_or_boundary",
       "command_group": "BACKUP",
       "execution": "not_executed",
@@ -391,7 +392,7 @@
         "crates/management-storage/src/compensation",
         "crates/daemon/src/management/deletion.rs"
       ],
-      "required_behavior": "Redis 断连时本地查询已删除，普通 Key 仍可用；重启管理服务，恢复后补偿幂等。让 B 离线持旧镜像，再重连先清除后接续，旧 CAS/WAL 不复活。恢复旧备份只续办备份内待办，旧代不改新数据。留存管理回执、DB/Redis、双实例 ACK 和代次轨迹。 另断开 PG：删除事务未提交时不返回本地成功；PG 恢复后同一操作 ID 重试可查到唯一状态。",
+      "required_behavior": "Redis 断连时本地查询已删除，普通 Key 仍可用；重启管理服务，恢复后补偿幂等。让 B 离线持旧镜像，再重连先清除后接续，旧 CAS/用量批次 不复活。恢复旧备份只续办备份内待办，旧代不改新数据。留存管理回执、DB/Redis、双实例 ACK 和代次轨迹。 另断开 PG：删除事务未提交时不返回本地成功；PG 恢复后同一操作 ID 重试可查到唯一状态。",
       "evidence_kind": "production_fault_or_boundary",
       "command_group": "DELETE",
       "execution": "not_executed",
@@ -417,7 +418,7 @@
         "crates/gateway/src/observation/tier2.rs",
         "crates/gateway/src/server/remote/tier2_service.rs"
       ],
-      "required_behavior": "在候选 Gateway 使队列满并替换进程/临时盘，管理端得到相应 gap 与覆盖率；关闭内容观测时无正文传输，密文仍排除。检查 Tier 1 WAL 写入未被 Content 占用，留存水位、报表和磁盘用量。",
+      "required_behavior": "在候选 Gateway 使队列满并替换进程/临时盘，管理端得到相应 gap 与覆盖率；关闭内容观测时无正文传输，密文仍排除。检查 Tier 1 Direct 上报未被 Content 占用，留存水位、报表和磁盘用量。",
       "evidence_kind": "production_fault_or_boundary",
       "command_group": "TIER2",
       "execution": "not_executed",
@@ -425,26 +426,25 @@
     },
     {
       "id": "T37",
-      "capability": "精确丢失/未知tail",
+      "capability": "Direct丢弃指标与易失tail",
       "production_owners": [
-        "crates/gateway/src/observation/wal/loss.rs",
-        "crates/management-rpc/src/loss.rs",
-        "crates/management-storage/src/tier1/loss"
+        "crates/gateway/src/observation/direct_usage.rs",
+        "crates/gateway/src/observation/direct_usage/reporter.rs"
       ],
-      "required_behavior": "分别压满队列、写满 WAL 和在首份持久证据前 `SIGKILL`。存活时前两类给出精确序列区间/数量及告警，后者只报告该代次可能有不可精确计数的尾缺口。保留持久水位、告警和独立上游对账样本。",
+      "required_behavior": "分别压满 Direct 队列、拒收批次并在收到确认前替换 Gateway 进程。存活进程准确记录队列淘汰和拒收的已知丢弃计数并告警；崩溃的未确认尾部可能丢失，不报告猜测的精确数量或管理端丢失区间回执。独立上游对账确认模型服务及账务证据边界。",
       "evidence_kind": "production_fault_or_boundary",
-      "command_group": "LOSS",
+      "command_group": "DIRECT",
       "execution": "not_executed",
       "receipt": null
     },
     {
       "id": "T38",
-      "capability": "排空/三盘隔离",
+      "capability": "排空与临时Content隔离",
       "production_owners": [
         "crates/gateway/src/server/drain.rs",
-        "crates/gateway/tests/sync_config_process/drain.rs"
+        "crates/gateway/src/observation/direct_usage/drain.rs"
       ],
-      "required_behavior": "真实进程排空时已收 SSE 到达终态，观察 WAL 刷新和 `drain_execution_facts` 回执；管理不可达时未确认记录保留，重开后可读。留存流时间线、退出码和目录归属供 Helm 挂载验收。",
+      "required_behavior": "真实进程排空时已收 SSE 到达终态，并在有界期限内尝试投递 Direct 内存用量。管理不可达时有界退出，未确认数据可能丢失，重启不重放。核对关闭准入、退出码、流时间线、Direct 丢弃指标及独立 Content 临时目录。",
       "evidence_kind": "production_fault_or_boundary",
       "command_group": "DRAIN",
       "execution": "not_executed",
@@ -568,7 +568,7 @@
         ]
       ],
       "real_effects_required": [
-        "Frozen original control descriptor and two-RPC clients preserved alongside independent loss/tier2 wire generation",
+        "Current SyncConfig, Direct ReportUsageBatch and Tier2 clients interoperate; retired Gateway WAL registration and loss RPCs are absent",
         "Clean offline generation with pinned tools; second deterministic generation has no diff"
       ]
     },
@@ -679,7 +679,7 @@
         "snapshot",
         "migration",
         "tier1_postgres",
-        "tier1_recovery"
+        "observation_recovery"
       ],
       "cargo_template": [
         "cargo",
@@ -700,26 +700,6 @@
       ],
       "real_effects_required": [
         "Concurrency, rollback, interrupted commit/replay, permission denial, incompatible schema, restart and outage do not invent active data or ACKs"
-      ]
-    },
-    "WAL": {
-      "cargo_payloads": [
-        [
-          "cargo",
-          "test",
-          "--locked",
-          "-p",
-          "hiroute-gateway",
-          "--features",
-          "e2e-test-control",
-          "--lib",
-          "observation::wal"
-        ]
-      ],
-      "real_effects_required": [
-        "Actual model output completes while background disk/report path is stalled",
-        "Original immutable coordinates survive restart, partial/lost ACKs only reclaim durable confirmed prefixes",
-        "Use the archived source-bound T13/T14 native driver with final-source executables; no fabricated supplier counts"
       ]
     },
     "BACKUP": {
@@ -915,28 +895,6 @@
         "Replaced scratch/new process, content disabled and opaque-material exclusion; unknown tail is never a guessed loss count"
       ]
     },
-    "LOSS": {
-      "cargo_payloads": [
-        [
-          "cargo",
-          "test",
-          "--locked",
-          "-p",
-          "hiroute-management-storage",
-          "--test",
-          "tier1_loss_postgres",
-          "--",
-          "--ignored",
-          "--nocapture",
-          "--test-threads=1"
-        ]
-      ],
-      "real_effects_required": [
-        "Actual queue refusal, controlled test-volume ENOSPC and kill before first durable evidence",
-        "Original exact sequence ranges and unknown tails, authenticated replay/PG alerts, recovered records retract exact losses",
-        "Loss receipt cannot bill, advance ordinary ACK or reclaim WAL; stream counts are not provider calls"
-      ]
-    },
     "DRAIN": {
       "cargo_payloads": [
         [
@@ -964,7 +922,7 @@
           "e2e-test-control",
           "--test",
           "sync_config_process",
-          "drain::sigterm_preserves_unacknowledged_facts_for_the_production_wal_reader",
+          "metrics::direct_usage_retries_over_tls_and_flushes_on_sigterm",
           "--",
           "--exact",
           "--nocapture"
@@ -972,7 +930,7 @@
       ],
       "real_effects_required": [
         "SIGTERM after accepted SSE text rejects new ingress but completes original framing and facts",
-        "Management offline retains original unACKed WAL; production reader reopens same records twice; private roots do not overlap"
+        "Bounded Direct reporter drain attempts current in-memory batches; offline management cannot prevent bounded exit and no unACKed restart replay is promised; Content scratch is independent"
       ]
     },
     "QUERY": {
@@ -996,14 +954,34 @@
       ],
       "fixture_inputs": [
         "HIROUTE_PG_FIXTURE_MANIFEST",
-        "HIROUTE_WAL_CAPTURE: original pinned T94/T95 63-record input for its fixture-specific assertions, not a new15-record smoke capture"
+        "HIROUTE_USAGE_CAPTURE: source-bound array of protobuf-encoded UsageRecord bytes declared by the current tests; fixture-only success is not fresh Gateway delivery evidence"
       ],
       "real_effects_required": [
         "Current-query same-key replica/reopen, wrong-key refusal and complete fact pagination",
         "Local/PG six-view differential, quality, lease expiry, u64 amounts, automatic retention/archive/delete and no replay resurrection"
       ]
     },
-    "FRESH_SMOKE_PLUS_SYNC_WAL_PG": {
+    "DIRECT": {
+      "cargo_payloads": [
+        [
+          "cargo",
+          "test",
+          "--locked",
+          "-p",
+          "hiroute-gateway",
+          "--features",
+          "e2e-test-control",
+          "--lib",
+          "observation::direct_usage::tests"
+        ]
+      ],
+      "real_effects_required": [
+        "Actual model output completes while management report RPCs are unavailable; bounded production memory queue evicts oldest backlog without rejecting valid model requests",
+        "Same-process lost/partial/mismatched ACK retry preserves immutable batch/event/producer/sequence IDs; PostgreSQL commits exactly once",
+        "Queue/rejected-batch drops produce local counters and warnings; process replacement loses unconfirmed volatile state and never claims durable replay or exact crash-tail loss"
+      ]
+    },
+    "FRESH_SMOKE_PLUS_SYNC_DIRECT_PG": {
       "local_payloads": [
         [
           "python3",
@@ -1015,9 +993,9 @@
         ]
       ],
       "real_effects_required": [
-        "Normal production source/price/Plan/employee issuance and trusted volume registration from empty dedicated PG",
+        "Normal production source/price/Plan/employee issuance from empty dedicated PG",
         "Actual full bundle receive/install and separate confirmation for A/B",
-        "Actual HTTPS provider requests, original WAL/report/ACK/PG/source-wire evidence and management query join",
+        "Actual HTTPS provider requests, Direct report/ACK/PG/source-wire evidence and management query join",
         "Smoke proves only the explicit projections documented by its result; stronger wire/supplier/Sync proofs retain separate receipts"
       ]
     }

@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hiroute_control_protocol::loss::v1::{ReportLossEvidenceRequest, ReportLossEvidenceResponse};
 use hiroute_control_protocol::v1::gateway_control_client::GatewayControlClient;
 use hiroute_control_protocol::v1::{
     InstanceIdentity, ReportUsageBatchRequest, ReportUsageBatchResponse, SyncConfigRequest,
@@ -32,7 +31,6 @@ pub struct EffectCounts {
     pub configuration_reads: usize,
     pub instance_updates: usize,
     pub accounting_writes: usize,
-    pub loss_evidence_writes: usize,
 }
 
 #[derive(Clone, Default)]
@@ -71,22 +69,6 @@ impl ManagementHandlers for Effects {
         Ok(ReportUsageBatchResponse {
             batch_id: req.batch_id,
             ..Default::default()
-        })
-    }
-}
-
-#[tonic::async_trait]
-impl hiroute_management_rpc::loss::LossHandlers for Effects {
-    async fn report_loss_evidence(
-        &self,
-        caller: WorkloadIdentity,
-        request: ReportLossEvidenceRequest,
-    ) -> Result<ReportLossEvidenceResponse, Status> {
-        assert_eq!(caller.pod_uid, "pod-uid-1");
-        self.0.lock().unwrap().loss_evidence_writes += 1;
-        Ok(ReportLossEvidenceResponse {
-            control_epoch: request.control_epoch,
-            batch_id: request.batch_id,
         })
     }
 }
@@ -296,10 +278,6 @@ fn response(token: &str) -> Value {
 
 pub struct Harness {
     pub client: GatewayControlClient<Channel>,
-    pub loss_client:
-        hiroute_control_protocol::loss::v1::gateway_loss_report_client::GatewayLossReportClient<
-            Channel,
-        >,
     pub auth: AuthBoundary,
     pub effects: Effects,
     #[allow(dead_code)]
@@ -314,15 +292,7 @@ pub struct Harness {
 impl Harness {
     pub async fn start(api: &ApiFixture, timeout: Duration) -> Self {
         let effects = Effects::default();
-        Self::start_inner(
-            api,
-            timeout,
-            effects.clone(),
-            effects.clone(),
-            Some(Arc::new(effects)),
-            None,
-        )
-        .await
+        Self::start_inner(api, timeout, effects.clone(), effects.clone(), None).await
     }
 
     #[allow(dead_code)]
@@ -331,17 +301,7 @@ impl Harness {
         timeout: Duration,
         handlers: H,
     ) -> Self {
-        Self::start_inner(api, timeout, handlers, Effects::default(), None, None).await
-    }
-
-    #[allow(dead_code)]
-    pub async fn start_with_internal<H: ManagementHandlers>(
-        api: &ApiFixture,
-        timeout: Duration,
-        handlers: H,
-        loss: Arc<dyn hiroute_management_rpc::loss::LossHandlers>,
-    ) -> Self {
-        Self::start_inner(api, timeout, handlers, Effects::default(), Some(loss), None).await
+        Self::start_inner(api, timeout, handlers, Effects::default(), None).await
     }
 
     #[allow(dead_code)]
@@ -355,7 +315,6 @@ impl Harness {
             Duration::from_secs(2),
             effects.clone(),
             effects,
-            None,
             Some(cache),
         )
         .await
@@ -366,7 +325,6 @@ impl Harness {
         timeout: Duration,
         handlers: H,
         effects: Effects,
-        loss: Option<Arc<dyn hiroute_management_rpc::loss::LossHandlers>>,
         cache: Option<hiroute_management_rpc::KubeReviewCacheConfig>,
     ) -> Self {
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -413,10 +371,7 @@ impl Harness {
                 Duration::from_millis(25),
                 server_auth,
                 handlers,
-                hiroute_management_rpc::InternalServices {
-                    loss,
-                    ..Default::default()
-                },
+                hiroute_management_rpc::InternalServices::default(),
                 async {
                     let _ = stopped.await;
                 },
@@ -427,10 +382,8 @@ impl Harness {
         let ca_pem = certified.cert.pem();
         let channel = Self::channel_at(address, &ca_pem).await;
         let client = GatewayControlClient::new(channel.clone());
-        let loss_client = hiroute_control_protocol::loss::v1::gateway_loss_report_client::GatewayLossReportClient::new(channel);
         Self {
             client,
-            loss_client,
             auth,
             effects,
             address,

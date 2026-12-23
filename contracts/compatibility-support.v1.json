@@ -285,11 +285,6 @@
     "hiroute.gateway.request-authority/v2",
     "hiroute.gateway.sealed-candidate-execution/v1",
     "hiroute.gateway.session-invalidation/v1",
-    "hiroute.gateway.tier1-confirmed-prefix/v1",
-    "hiroute.gateway.tier1-current-producer/v1",
-    "hiroute.gateway.tier1-producers/v1",
-    "hiroute.gateway.tier1-segment-ack/v1",
-    "hiroute.gateway.tier1-wal/v1",
     "hiroute.header-secret-lease-request/v1",
     "hiroute.hermes-config-restore/v1",
     "hiroute.hermes-native-restore/v1",
@@ -319,10 +314,6 @@
     "hiroute.management-provider-secret-effect/v1",
     "hiroute.management-quota-provision/v1",
     "hiroute.management-snapshot-key/v1",
-    "hiroute.management-tier2-registrations/v1",
-    "hiroute.management-tier2-registrations/v2",
-    "hiroute.management-wal-registrations/v1",
-    "hiroute.management-wal-registrations/v2",
     "hiroute.materialized-route-digest/v1",
     "hiroute.migration-store/v1",
     "hiroute.model-availability/v2",
@@ -1698,58 +1689,6 @@
       "removal_condition": "Retire only with the enterprise session governance boundary; retain deletion fences through every admissible delayed-write horizon."
     },
     {
-      "subject": "management_wal_registration_modes",
-      "owner": "daemon/management/sync/usage",
-      "audited_prefixes": [
-        "hiroute.management-wal-registrations"
-      ],
-      "current_contracts": [
-        "hiroute.management-wal-registrations/v2"
-      ],
-      "legacy_support": [
-        {
-          "contract": "hiroute.management-wal-registrations/v1",
-          "mode": "legacy_adapter",
-          "owner": "daemon/management/sync/usage",
-          "reason": "Preserve explicitly configured static v1 WAL authority files without enabling v2 refresh or takeover.",
-          "removal_condition": "Retire only after supported deployments have migrated their static v1 registration files.",
-          "allowed_paths": [
-            "crates/daemon/src/management/sync/usage.rs",
-            "docs/management-gateway-sync.md",
-            "docs/enterprise-wal-registration.zh-CN.md",
-            "scripts/enterprise-wal-registration.py"
-          ]
-        }
-      ],
-      "reason": "V2 allows management to refresh trusted WAL assignments while V1 keeps fixed assignments.",
-      "removal_condition": "Retire with the management WAL authority boundary."
-    },
-    {
-      "subject": "management_tier2_registration_modes",
-      "owner": "daemon/management/tier2",
-      "audited_prefixes": [
-        "hiroute.management-tier2-registrations"
-      ],
-      "current_contracts": [
-        "hiroute.management-tier2-registrations/v2"
-      ],
-      "legacy_support": [
-        {
-          "contract": "hiroute.management-tier2-registrations/v1",
-          "mode": "legacy_adapter",
-          "owner": "daemon/management/tier2",
-          "reason": "Retain existing operator V1 files containing exact producer/epoch/stream/holder assignments. The current reader rejects holders and revoked_authorization_ids in a V1 file, so its static tuple authority cannot acquire V2 dynamic holder privileges. V2 is the current authority-file format and also supports exact assignments.",
-          "removal_condition": "Retire only after the supported deployment-configuration policy explicitly retires existing V1 authority files; never silently reinterpret their static assignments as dynamic holder grants.",
-          "allowed_paths": [
-            "crates/daemon/src/management/tier2.rs",
-            "docs/management-gateway-sync.md"
-          ]
-        }
-      ],
-      "reason": "The current V2 operator authority file supports holder authorizations and explicit revocation IDs bound to trusted WAL assignments, together with exact producer assignments. The retained V1 reader keeps its narrower static authority; neither accepts producer-supplied authorization or bypasses control epoch checks.",
-      "removal_condition": "Retire with the management Tier2 operator-authority boundary; preserve explicit V1 compatibility until its deployment support is retired."
-    },
-    {
       "subject": "employee_chat_plan_grant",
       "owner": "domain/agents",
       "audited_prefixes": [
@@ -3055,12 +2994,11 @@
       "field": "omitted content_capture_enabled under the pre-capture execution port digest",
       "mode": "legacy_adapter",
       "owner": "gateway-observation",
-      "reason": "Read retained WAL records and reports from prior Gateway writers with their original bytes. Local and other unmarked facts retain the same wire digest. The old digest cannot authenticate a capture policy value.",
-      "removal_condition": "Retire only after supported old senders, unmarked producers, and retained WAL and report sources stop using this digest.",
+      "reason": "Read retained execution records and reports from prior Gateway writers with their original bytes. Local and other unmarked facts retain the same wire digest. The old digest cannot authenticate a capture policy value.",
+      "removal_condition": "Retire only after supported old senders, unmarked producers, and retained reports stop using this digest.",
       "allowed_paths": [
         "crates/gateway/src/observation/contracts.rs",
         "crates/gateway/src/observation/request/emission.rs",
-        "crates/gateway/src/observation/wal/tests.rs",
         "crates/integrations/src/gateway/mod.rs",
         "crates/integrations/src/gateway/tests.rs",
         "crates/management-rpc/tests/fixtures/usage_execution.json",
@@ -3233,8 +3171,8 @@
       "field": "omitted failure_reason under pre-failure execution digest sha256:b2e4f829ebe34c6352764e5d300173b65f2930fab95d0c1b4f8f2f6158a86575",
       "mode": "legacy_adapter",
       "owner": "gateway-observation",
-      "reason": "Preserve original wire bytes for existing WAL records and for current facts without a pre-attempt failure reason. The retained descriptor authenticates capture policy evidence, while only the extended descriptor authenticates a closed-code failure_reason.",
-      "removal_condition": "Retire only after supported old senders, unmarked producers, and retained WAL and report sources no longer use this digest.",
+      "reason": "Preserve original wire bytes for existing execution records and for current facts without a pre-attempt failure reason. The retained descriptor authenticates capture policy evidence, while only the extended descriptor authenticates a closed-code failure_reason.",
+      "removal_condition": "Retire only after supported old senders, unmarked producers, and retained reports no longer use this digest.",
       "allowed_paths": [
         "crates/gateway/src/observation/contracts.rs",
         "crates/gateway/src/observation/request/emission.rs",

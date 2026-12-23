@@ -2,8 +2,6 @@
 {{- $management := .Values.management }}
 {{- $claim := default "hiroute-management-state" $management.storage.existingClaim }}
 {{- $rbac := printf "%s-hiroute-tokenreview" .Release.Namespace }}
-{{- $wal := has $management.walAuthority (list "static" "reload") }}
-{{- $direct := eq $management.walAuthority "direct" }}
 {{- $cache := default (dict) $management.tokenReviewCache }}
 {{- $positiveTtlMs := 5000 }}
 {{- if hasKey $cache "positiveTtlMs" }}
@@ -32,17 +30,7 @@
     "token_review_cache" (dict "positive_ttl_ms" $positiveTtlMs "capacity" $capacity "bearer_refresh_ms" $bearerRefreshMs)
     "policy" (dict "manifest_ttl_ms" 300000 "credential_ttl_ms" 600000 "hmac_ttl_ms" 600000 "refresh_ahead_ms" 5000 "issuance_skew_ms" 0 "deletion_page_size" 128)
 -}}
-{{- if $wal -}}
-  {{- $_ := set $sync "usage_authority_file" "/run/authority/wal-authority.json" -}}
-  {{- $_ := set $sync "tier2" (dict "managed_capture" true "max_batch_records" 128 "max_batch_bytes" 4194304 "max_in_flight" 8 "timeout_ms" 3000) -}}
-{{- end -}}
-{{- if $direct -}}
-  {{- $_ := set $sync "direct_usage" true -}}
-  {{- $_ := set $sync "tier2" (dict "managed_capture" true "max_batch_records" 128 "max_batch_bytes" 4194304 "max_in_flight" 8 "timeout_ms" 3000) -}}
-{{- end -}}
-{{- if eq $management.walAuthority "reload" -}}
-  {{- $_ := set $sync "usage_authority_reload" (dict "interval_ms" 1000 "checkpoint_file" "/state/runtime/wal-authority-checkpoint.json") -}}
-{{- end -}}
+{{- $_ := set $sync "tier2" (dict "managed_capture" true "max_batch_records" 128 "max_batch_bytes" 4194304 "max_in_flight" 8 "timeout_ms" 3000) -}}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -180,9 +168,6 @@ spec:
             - {name: roots, mountPath: /run/roots, readOnly: true}
             - {name: tls, mountPath: /run/tls, readOnly: true}
             - {name: state, mountPath: /state}
-            {{- if $wal }}
-            - {name: wal-authority, mountPath: /run/authority, readOnly: true}
-            {{- end }}
       volumes:
         {{- include "hiroute.pgRuntimeVolumes" . | nindent 8 }}
         - name: tmp
@@ -201,8 +186,4 @@ spec:
             items: [{key: tls.crt, path: tls.crt}, {key: tls.key, path: tls.key}]
         - name: state
           persistentVolumeClaim: {claimName: {{ $claim | quote }}}
-        {{- if $wal }}
-        - name: wal-authority
-          configMap: {name: hiroute-wal-authority, defaultMode: 0444}
-        {{- end }}
 {{- end }}

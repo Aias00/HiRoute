@@ -34,34 +34,14 @@ spec:
       port: 8317
       targetPort: http
 ---
-apiVersion: v1
-kind: Service
-metadata:
-  name: hiroute-gateway-headless
-  namespace: hiroute-system
-spec:
-  clusterIP: None
-  selector:
-    app.kubernetes.io/name: hiroute-gateway
-  ports:
-    - name: http
-      port: 8317
-      targetPort: http
----
 apiVersion: apps/v1
-kind: StatefulSet
+kind: Deployment
 metadata:
   name: hiroute-gateway
   namespace: hiroute-system
 spec:
-  serviceName: hiroute-gateway-headless
   replicas: 2
-  podManagementPolicy: Parallel
-  updateStrategy:
-    type: OnDelete
-  persistentVolumeClaimRetentionPolicy:
-    whenDeleted: Retain
-    whenScaled: Retain
+  strategy: {type: RollingUpdate}
   selector:
     matchLabels:
       app.kubernetes.io/name: hiroute-gateway
@@ -119,8 +99,6 @@ spec:
             - $(POD_UID)
             - --sync-workspace
             - enterprise/main
-            - --wal-directory
-            - /var/lib/hiroute/wal/records
             - --tier2-managed-content
             - --tier2-content-directory
             - /run/hiroute-content/spill
@@ -140,8 +118,6 @@ spec:
             - $(REDIS_PREFIX)
           env:
             - {name: HIROUTE_REPLAY_ROOT, value: /var/run/hiroute-replay/requests}
-            # Local evidence read by the existing trusted deployment operator.
-            - {name: HIROUTE_WAL_REGISTRATION_FILE, value: /var/lib/hiroute/wal/current-producer.json}
             - name: POD_NAMESPACE
               valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
             - name: SERVICE_ACCOUNT
@@ -183,7 +159,6 @@ spec:
             limits: {cpu: "2", memory: 1Gi}
           volumeMounts:
             - {name: tmp, mountPath: /tmp}
-            - {name: wal, mountPath: /var/lib/hiroute/wal}
             - {name: replay, mountPath: /var/run/hiroute-replay}
             - {name: content, mountPath: /run/hiroute-content}
             - {name: control-identity, mountPath: /var/run/hiroute/control, readOnly: true}
@@ -214,13 +189,6 @@ spec:
             items: [{key: content.key, path: content.key}]
         - name: redis-credentials
           secret: {secretName: hiroute-redis-gateway, defaultMode: 0440}
-  volumeClaimTemplates:
-    - metadata:
-        name: wal
-      spec:
-        accessModes: [ReadWriteOnce]
-        resources:
-          requests: {storage: 1Gi}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -228,8 +196,7 @@ metadata:
   name: hiroute-gateway
   namespace: hiroute-system
 spec:
-  # Voluntary eviction must leave one Ready replica. OnDelete replacements
-  # still require the operator to check readiness and fence the WAL holder.
+  # Voluntary eviction must leave one Ready replica.
   minAvailable: 1
   selector:
     matchLabels:

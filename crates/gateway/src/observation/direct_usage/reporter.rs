@@ -1,4 +1,17 @@
-use super::super::wal::reporter::{ReportGeneration, ReportUnavailable, ReporterDrain};
+#[path = "drain.rs"]
+mod drain;
+pub(crate) use drain::ReporterDrain;
+
+/// Accounting scope confirmed by this process's in-memory configuration.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReportGeneration {
+    pub workspace_id: String,
+    pub control_epoch: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("usage reporter unavailable")]
+pub struct ReportUnavailable;
 use super::DirectUsageBuffer;
 use async_trait::async_trait;
 use hiroute_control_protocol::v1::{

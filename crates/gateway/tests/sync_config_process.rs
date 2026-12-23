@@ -16,9 +16,6 @@ use rcgen::{BasicConstraints, Certificate, CertificateParams, IsCa, KeyPair};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-#[cfg(unix)]
-#[path = "sync_config_process/drain.rs"]
-mod drain;
 #[path = "sync_config_process/metrics.rs"]
 mod metrics;
 #[path = "sync_config_process/peer.rs"]
@@ -230,7 +227,7 @@ fn sync_config_real_gateway_tls_rotation() {
     fs::write(root.path().join("summary.json"), serde_json::to_vec_pretty(&json!({
         "status": "passed", "management": "controlled shared-wire peer",
         "gateway": gateway_executable(),
-        "scenarios": ["production-wal-report", "report-sync-shared-connection", "report-token-rotation", "report-ack-reclamation", "connection-reuse", "deletion-ack", "cursor-reset-ack", "per-call-token-rotation", "applied-version-report", "damaged-manifest-rejection", "dual-trust-new-handshake", "renewed-leaf-new-handshake", "new-root-new-handshake", "old-root-only-client-refused", "removed-old-root-new-handshake", "service-name-mismatch-refused", "removed-root-certificate-refused", "recovery"],
+        "scenarios": ["production-direct-report", "report-sync-shared-connection", "report-token-rotation", "report-ack", "connection-reuse", "deletion-ack", "cursor-reset-ack", "per-call-token-rotation", "applied-version-report", "damaged-manifest-rejection", "dual-trust-new-handshake", "renewed-leaf-new-handshake", "new-root-new-handshake", "old-root-only-client-refused", "removed-old-root-new-handshake", "service-name-mismatch-refused", "removed-root-certificate-refused", "recovery"],
         "pending": "T09 management/PG cross-branch acceptance"
     })).unwrap()).unwrap();
     println!("SyncConfig process evidence {}", root.evidence.display());
@@ -314,30 +311,21 @@ fn start_gateway(
     uid: &str,
     ca: &str,
 ) -> Process {
-    start_gateway_with_delivery(root, peer, listen, uid, ca, None, false)
+    start_gateway_with_metrics(root, peer, listen, uid, ca, None)
 }
 
-fn start_gateway_with_delivery(
+fn start_gateway_with_metrics(
     root: &Path,
     peer: SocketAddr,
     listen: SocketAddr,
     uid: &str,
     ca: &str,
     metrics: Option<SocketAddr>,
-    direct: bool,
 ) -> Process {
     let state = root.join(format!("gateway-{uid}"));
     fs::create_dir_all(&state).unwrap();
     let state = state.canonicalize().unwrap();
     let mut command = Command::new(gateway_executable());
-    if direct {
-        command.env(
-            "HIROUTE_WAL_REGISTRATION_FILE",
-            state.join("registration.json"),
-        );
-    } else {
-        command.arg("--wal-directory").arg(state.join("wal"));
-    }
     Process(
         command
             .args([
@@ -360,10 +348,7 @@ fn start_gateway_with_delivery(
                 "--sync-interval-ms",
                 "100",
             ])
-            .args(metrics.map(|addr| {
-                let option = if direct { "usage" } else { "wal" };
-                format!("--{option}-metrics-listen={addr}")
-            }))
+            .args(metrics.map(|addr| format!("--usage-metrics-listen={addr}")))
             .env("HIROUTE_REPLAY_ROOT", state.join("replay"))
             .current_dir(state)
             .env_remove("HIROUTE_LAUNCHER_EXECUTABLE_SHA256")
@@ -507,18 +492,6 @@ fn assert_usage_report(root: &Path, address: SocketAddr, stage: &str, sync: &Val
             assert!(!row["event_id"].as_str().unwrap().is_empty());
         }
     }
-    // Only the reporter's validated receipt path removes immutable WAL segments.
-    wait_for(|| {
-        fs::read_dir(root.join("gateway-main/wal"))
-            .unwrap()
-            .all(|entry| {
-                entry
-                    .unwrap()
-                    .path()
-                    .extension()
-                    .is_none_or(|extension| extension != "wal")
-            })
-    });
 }
 
 fn read_model_response(stream: &mut TcpStream) -> String {

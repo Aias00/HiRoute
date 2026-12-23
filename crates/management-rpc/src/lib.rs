@@ -1,6 +1,5 @@
 //! TLS and Kubernetes authentication boundary shared by the enterprise management RPCs.
 mod auth;
-pub mod loss;
 mod review;
 pub mod tier2;
 mod tls;
@@ -81,7 +80,6 @@ impl<H: ManagementHandlers> GatewayControl for ManagementRpc<H> {
 /// The frozen T05 trait and its two generated RPCs remain source/wire compatible.
 #[derive(Default)]
 pub struct InternalServices {
-    pub loss: Option<Arc<dyn loss::LossHandlers>>,
     pub tier2: Option<tier2::Tier2Receiver>,
     pub upstream_wire: Option<upstream_wire::UpstreamWireReceiver>,
 }
@@ -131,9 +129,6 @@ where
         return Err(io::Error::other("TLS reload interval must be positive").into());
     }
     let incoming = tls.incoming(listener, Duration::from_secs(10), 128)?;
-    let loss = internal
-        .loss
-        .map(|handlers| loss::service(auth.clone(), handlers));
     let tier2 = internal
         .tier2
         .map(|receiver| tier2::wire::service(auth.clone(), receiver));
@@ -143,7 +138,6 @@ where
     let server = tonic::transport::Server::builder()
         .layer(MapRequestLayer::new(auth::stamp_arrival))
         .add_service(GatewayControlServer::new(ManagementRpc { auth, handlers }))
-        .add_optional_service(loss)
         .add_optional_service(tier2)
         .add_optional_service(upstream_wire)
         .serve_with_incoming_shutdown(incoming, shutdown);

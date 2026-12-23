@@ -261,12 +261,7 @@ impl ObservationControl {
                 return serde_json::to_value(self.service.tier2_coverage(&principal, &query, now)?)
                     .map_err(|_| ObservationQueryError::Corrupt);
             }
-            let query: hiroute_domain::Tier1LossQueryV1 =
-                serde_json::from_value(payload).map_err(|_| ObservationQueryError::InvalidQuery)?;
-            let principal =
-                self.local_or_protected_principal(grant, "GetObservationStatus", &query, true)?;
-            return serde_json::to_value(self.service.tier1_loss_alerts(&principal, &query)?)
-                .map_err(|_| ObservationQueryError::Corrupt);
+            return Err(ObservationQueryError::InvalidQuery);
         }
         let principal =
             self.local_or_protected_principal(grant, "GetObservationStatus", &json!({}), true)?;
@@ -707,19 +702,6 @@ mod tests {
             Ok(empty_value(query))
         }
 
-        fn tier1_loss_alerts(
-            &self,
-            workspace: &WorkspaceId,
-            _: &hiroute_domain::Tier1LossQueryV1,
-        ) -> Result<hiroute_domain::Tier1LossPageV1, ObservationQueryError> {
-            Ok(hiroute_domain::Tier1LossPageV1 {
-                workspace: workspace.clone(),
-                control_epoch: "active-epoch".into(),
-                streams: Vec::new(),
-                next: None,
-            })
-        }
-
         fn tier2_coverage(
             &self,
             reader: &hiroute_domain::ObservationReaderContext,
@@ -803,41 +785,6 @@ mod tests {
                 ContentMode::Messages
             ]
         );
-    }
-
-    #[test]
-    fn management_loss_status_requires_an_explicit_view_and_the_workspace_reader() {
-        let control = control(Arc::new(FixedPorts::new(1000, &[])))
-            .with_workspace(WorkspaceId::parse("ws-loss").unwrap());
-        let query = json!({ "view": "tier1_loss_alerts" });
-        assert_eq!(
-            control
-                .status(PrincipalKind::Skill, None, query.clone())
-                .unwrap(),
-            json!({"workspace": "ws-loss", "control_epoch":"active-epoch", "streams":[]})
-        );
-        assert_eq!(
-            control.status(PrincipalKind::SealedCollaboration, None, query.clone()),
-            Err(ObservationQueryError::Unauthorized)
-        );
-        let mut bad_grant = grant();
-        bad_grant.capability = "foreign".into();
-        assert_eq!(
-            control.status(PrincipalKind::Desktop, Some(&bad_grant), query),
-            Err(ObservationQueryError::Unauthorized)
-        );
-        assert_eq!(
-            control.status(
-                PrincipalKind::Skill,
-                None,
-                json!({"view":"tier1_loss_alerts","workspace":"another"})
-            ),
-            Err(ObservationQueryError::InvalidQuery)
-        );
-        let ordinary = control
-            .status(PrincipalKind::Skill, None, json!({}))
-            .unwrap();
-        assert!(serde_json::from_value::<ObservationStatusV1>(ordinary).is_ok());
     }
 
     #[test]

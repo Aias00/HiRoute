@@ -104,7 +104,7 @@ impl PgGatewaySnapshots {
 
     /// Every successful reply, including Unchanged, uses a fresh PG transaction
     /// and the exact active complete bundle. ACKs are scoped to this reviewed UID
-    /// and process epoch, never inherited from a previous process's WAL volume.
+    /// and process epoch, never inherited from a previous process's retained state.
     pub fn sync_reply(
         &self,
         request: &SyncConfigRequest,

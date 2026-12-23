@@ -27,7 +27,7 @@ Command pointers (choose only what the goal needs; prefix each with hiroute):
 - Agent model routes and built-in Skills: agents connect preview / apply / status · agents restore
 - Delegated tasks and history: worker plans / exec / list / status / result / continue / cancel
 - Sessions, model performance and usage: sessions · observation plan-quality · observation plan-trust · value show
-- Enterprise capture metadata: sessions status --tier1-loss / --tier2-coverage
+- Enterprise capture metadata: sessions status --tier2-coverage
 
 The UI and CLI connect to the same HiRoute service and share configuration and execution records. Inspect and reuse existing state. Get exact parameters from the installed command’s --help and hiroute schema show --command-id COMMAND_ID --include-schema. Follow the built-in Skill for the required preview, apply and verification, then report the result.
 ```
@@ -251,7 +251,6 @@ hiroute sessions list --include-unlinked --limit 50 --output json
 hiroute sessions show <SESSION_ID> --output json
 hiroute sessions receipt <RECEIPT_ID> --output json
 hiroute sessions status --output json
-hiroute sessions status --tier1-loss --output json
 hiroute sessions status --tier2-coverage --output json
 hiroute value show --routing <PLAN_ID> --session <SESSION_ID> --output json
 hiroute observation plan-quality samples --plan-id <PLAN_ID> --output json
@@ -260,9 +259,12 @@ hiroute observation plan-quality samples --session-id <SESSION_ID> --limit 50 --
 
 Session queries return facts and a timeline by default, not conversation bodies. A receipt reports the actual route, model, and upstream-reported tokens. When no trustworthy price evidence exists, monetary value remains unknown instead of being fabricated as zero.
 
-Enterprise management exposes retained Tier 1 loss alerts with `sessions status --tier1-loss`. Each stream identifies its original producer epoch and PVC and includes its durable watermark, declarations and current alerts. An `exact` alert gives missing stream sequence ranges and their total count. A `possible_tail` alert records an uncertain tail with an unknown count and upper bound. Recovered ordinary records can shrink or clear exact alerts while the original declarations remain available for audit. Supplier usage and fees need independent upstream evidence.
-
-When `data.next` is present, save `{"view":"tier1_loss_alerts","after":<data.next>}` as `tier1-loss-page.json` and run `hiroute sessions status --request-file tier1-loss-page.json --output json` to continue. Read every page and retain its `control_epoch`. A stream with `detail` continues across pages. Append its declarations and ranges at the returned offsets. Its `exact.count` is the total for the stream and can repeat on later pages. Restart the read if the producer's alert projection or accounting epoch changes during that continuation. The same request can be supplied with `--request-stdin`. `hiroute schema show --command-id sessions.status --include-schema --output json` describes the status views.
+Enterprise Gateway delivers usage through a bounded in-memory Direct buffer.
+Committed request facts and receipts remain in PostgreSQL. Private Gateway metrics
+show pending batches and bytes, retries, rejected reports and dropped observations.
+A crash or prolonged outage can lose unacknowledged observations; an unobserved tail
+has no exact count. Reconcile missing supplier usage and fees with independent
+upstream evidence.
 
 Enterprise management's `sessions status --tier2-coverage` reads Tier 2
 `accounted_prefix` coverage metadata for the service's current workspace and

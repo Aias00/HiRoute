@@ -46,7 +46,7 @@ pub(in crate::observation_query) async fn edge_retained(
 }
 
 /// Redaction and ingress share the same retained suffix calculation. Full cuts
-/// remain authoritative even while unrelated old WAL pages are being replayed.
+/// remain authoritative even while unrelated old receipt pages are being replayed.
 pub(in crate::observation_query) async fn retained(
     tx: &Transaction<'_>,
     workspace: &str,

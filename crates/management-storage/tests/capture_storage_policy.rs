@@ -2,12 +2,12 @@
 #[allow(dead_code)]
 #[path = "repository/common.rs"]
 mod common;
+#[path = "support/capture_storage_direct.rs"]
+mod direct;
 #[path = "support/capture_storage_expiry.rs"]
 mod expiry;
 #[path = "support/upstream_wire_receive.rs"]
 mod upstream_wire_receive;
-#[path = "support/capture_storage_wal.rs"]
-mod wal;
 
 use hiroute_domain::*;
 use hiroute_management_storage::{PgPool, observation_query::PgObservationStore};

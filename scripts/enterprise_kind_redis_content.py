@@ -17,9 +17,7 @@ from management_pg_recovery.redis_transport import private_bytes
 
 
 SCRIPTS = Path(__file__).resolve().parent
-PROFILE = SCRIPTS.parent / "deploy/kubernetes/local-kind/wal-registration.json"
-STATEFULSET = "hiroute-gateway"
-PODS = tuple(f"{STATEFULSET}-{ordinal}" for ordinal in range(2))
+DEPLOYMENT = "hiroute-gateway"
 FLAG = "--redis-content-key-file"
 VOLUME = "redis-content-key"
 SECRET = "hiroute-redis-content-key"
@@ -116,7 +114,7 @@ class Kubectl:
         return result[0]
 
     def patch(self, operations):
-        self.run("patch", "statefulset", STATEFULSET, "--type=json",
+        self.run("patch", "deployment", DEPLOYMENT, "--type=json",
                  "--patch-file=/dev/stdin", payload=canonical(operations).encode())
 
 
@@ -165,13 +163,9 @@ def gateway(spec):
             require(option.startswith("--") and "$" not in option.split("=", 1)[0]
                     and (("=" in option) == arg.startswith("--")),
                     "Gateway flag names must be literal")
-    require(flag(args, "--role")[2] == "gateway"
-            and flag(args, "--wal-directory")[2] == "/var/lib/hiroute/wal/records",
-            "Gateway role or WAL directory differs from the local profile")
-    _, mount = one(container["volumeMounts"], "wal")
-    require(mount.get("mountPath") == "/var/lib/hiroute/wal"
-            and not any(mount.get(key) for key in ("readOnly", "subPath", "subPathExpr")),
-            "expected the original whole WAL mount")
+    require(flag(args, "--role")[2] == "gateway", "expected the Direct Gateway role")
+    require(not any(v.get("persistentVolumeClaim") for v in spec.get("volumes", [])),
+            "Direct Gateway must not mount persistent volumes")
     return index, container
 
 
@@ -246,13 +240,12 @@ def plain_spec(spec, mode):
 
 
 def pod_launch(spec):
-    # Exclude API/scheduler additions unrelated to launch. The generated WAL volume
-    # is compared separately with the Pod's ordinal and its original Bound claim.
+    # Exclude API/scheduler additions unrelated to the reviewed launch.
     return {
         "containers": spec["containers"],
         "initContainers": spec.get("initContainers", []),
         "ephemeralContainers": spec.get("ephemeralContainers", []),
-        "volumes": [vol for vol in spec.get("volumes", []) if vol["name"] != "wal"],
+        "volumes": spec.get("volumes", []),
         "securityContext": spec.get("securityContext", {}),
         "serviceAccountName": spec.get("serviceAccountName", "default"),
     }
@@ -262,13 +255,13 @@ def reviewed_launch(review, sts, template_sha256, target, container, stage):
     command = container.get("command")
     if review is None:
         require(command and stage != "enable",
-                "supply the reviewed permissions, image and original Redis baseline")
+                "supply the reviewed launch, image and original Redis baseline")
         return None
     require(review.keys() == {"controller_uid", "template_sha256", "target_sha256", "launch"}
             and review["controller_uid"] == identity(sts)
             and review["template_sha256"] == template_sha256
             and review["target_sha256"] == digest(target),
-            "post-permissions template or original Redis binding differs from the reviewed baseline")
+            "reviewed Deployment template or original Redis binding differs from the reviewed baseline")
     launch = review["launch"]
     require(launch.keys() == {"image", "image_id", "entrypoint", "executable", "argv0", "tier2_args"}
             and launch["image"] == container["image"] and IMAGE_ID.fullmatch(launch["image_id"])
@@ -434,61 +427,50 @@ def process(pod):
 
 
 def read_workload(kube):
-    sts = kube.get("statefulset", STATEFULSET)
-    controller = identity(sts)
-    spec = sts["spec"]
-    retention = spec.get("persistentVolumeClaimRetentionPolicy", {})
-    require(not sts["metadata"].get("deletionTimestamp") and spec["replicas"] == 2
-            and spec.get("ordinals", {}).get("start", 0) == 0
-            and spec["updateStrategy"]["type"] == "OnDelete"
-            and all(retention.get(key, "Retain") == "Retain" for key in ("whenScaled", "whenDeleted")),
-            "requires the existing two-ordinal OnDelete StatefulSet and retained claims")
-    one([v["metadata"] for v in spec["volumeClaimTemplates"]], "wal")
-    all_pods = kube.get("pods")["items"]
+    deployment = kube.get("deployment", DEPLOYMENT)
+    controller = identity(deployment)
+    spec = deployment["spec"]
+    require(not deployment["metadata"].get("deletionTimestamp") and spec["replicas"] == 2
+            and not spec.get("paused"), "requires an active two-replica Direct Deployment")
+    selector = spec["selector"].get("matchLabels", {})
+    require(selector and not spec["selector"].get("matchExpressions"),
+            "requires an explicit Gateway label selector")
+    replicasets = set()
+    for resource in kube.get("replicasets")["items"]:
+        if any(ref.get("controller") is True and ref.get("kind") == "Deployment"
+               and ref.get("name") == DEPLOYMENT and ref.get("uid") == controller
+               for ref in resource["metadata"].get("ownerReferences", [])):
+            replicasets.add(identity(resource))
     pods = {}
-    for pod in all_pods:
-        name = pod["metadata"]["name"]
-        owners = pod["metadata"].get("ownerReferences", [])
-        owned = any(ref.get("controller") is True and ref.get("kind") == "StatefulSet"
-                    and ref.get("name") == STATEFULSET and ref.get("uid") == controller for ref in owners)
-        if name in PODS or owned:
-            require(owned and name in PODS and name not in pods,
-                    "a Gateway Pod or controller has unexpected ownership")
+    for pod in kube.get("pods")["items"]:
+        if pod.get("status", {}).get("phase") in ("Failed", "Succeeded"):
+            continue
+        owned = any(ref.get("controller") is True and ref.get("kind") == "ReplicaSet"
+                    and ref.get("uid") in replicasets
+                    for ref in pod["metadata"].get("ownerReferences", []))
+        selected = all(pod["metadata"].get("labels", {}).get(key) == value
+                       for key, value in selector.items())
+        if owned or selected:
+            name = pod["metadata"]["name"]
+            require(owned and selected and name not in pods,
+                    "a Gateway Pod has unexpected Deployment ownership")
             pods[name] = pod
-
-    claims = {}
-    for name in PODS:
-        claim_name = f"wal-{name}"
-        claim = kube.get("pvc", claim_name)
-        require(claim["status"]["phase"] == "Bound" and not claim["metadata"].get("deletionTimestamp"),
-                "both original WAL claims must remain Bound")
-        claims[name] = identity(claim)
-        for other in all_pods:
-            if other.get("status", {}).get("phase") in ("Failed", "Succeeded"):
-                continue
-            attached = [v for v in other["spec"].get("volumes", [])
-                        if v.get("persistentVolumeClaim", {}).get("claimName") == claim_name]
-            if attached or other["metadata"]["name"] == name:
-                require(other["metadata"]["name"] == name and len(attached) == 1
-                        and attached[0]["name"] == "wal" and not attached[0]["persistentVolumeClaim"].get("readOnly"),
-                        "a live Pod has an unexpected WAL attachment")
-    require(len(set(claims.values())) == 2, "the Gateway ordinals must have separate WAL claims")
-    return sts, pods, claims
+    return deployment, pods
 
 
-def recorded_cutover(sts, mode, claims, target, template_sha256, review):
+def recorded_cutover(sts, mode, target, template_sha256, review):
     raw = sts["metadata"].get("annotations", {}).get(MARKER)
     if raw is None:
         require(mode == "plain", "encrypted template is outside this cutover; retain its key")
         return None
     marker = json.loads(raw, object_pairs_hook=unique_object)
     require(isinstance(marker, dict) and marker.keys() ==
-            {"phase", "secret_uid", "claims", "target", "template", "review"}
+            {"phase", "secret_uid", "target", "template", "review"}
             and marker["phase"] in ("pending", "active") and mode == "encrypted"
-            and UID.fullmatch(marker["secret_uid"]) and marker["claims"] == claims
+            and UID.fullmatch(marker["secret_uid"])
             and marker["target"] == digest(target) and marker["template"] == template_sha256
             and review is not None and marker["review"] == digest(review),
-            "cutover marker, Redis binding, reviewed template or original WAL claim identities differ")
+            "cutover marker, Redis binding, reviewed template or Deployment identities differ")
     return marker
 
 
@@ -526,25 +508,24 @@ def patch_for(stage, sts, index, container, marker):
     return patch
 
 
-def workload_binding(sts, pods, claims):
+def workload_binding(sts, pods):
     fingerprints = {name: process(pod) for name, pod in pods.items()}
     pod_uids = [value["uid"] for value in fingerprints.values()]
     containers = [value["container_id"] for value in fingerprints.values() if value["container_id"]]
     require(len(set(pod_uids)) == len(pod_uids) and len(set(containers)) == len(containers),
-            "Gateway ordinals must have separate Pod and container identities")
+            "Gateway replicas must have separate Pod and container identities")
     return {
         "controller_uid": identity(sts),
         "generation": sts["metadata"]["generation"],
         "spec": digest(sts["spec"]),
         "marker": sts["metadata"].get("annotations", {}).get(MARKER),
-        "claims": claims,
         "processes": fingerprints,
     }
 
 
 def inspect(kube, profile, access, stage, apply, confirmation, writers_fenced, connect=redis_client, review=None):
-    sts, pods, claims = read_workload(kube)
-    bound = workload_binding(sts, pods, claims)
+    sts, pods = read_workload(kube)
+    bound = workload_binding(sts, pods)
     template = sts["spec"]["template"]
     spec = template["spec"]
     index, container = gateway(spec)
@@ -556,8 +537,8 @@ def inspect(kube, profile, access, stage, apply, confirmation, writers_fenced, c
     target = literal_target(kube, container)
     endpoint, prefix, workspace = target
     require(workspace == profile["workspace"] and target[:2] == (access["endpoint"], access["prefix"]),
-            "StatefulSet belongs to a different workspace, Redis endpoint or prefix")
-    marker = recorded_cutover(sts, mode, claims, target, template_sha256, review)
+            "Deployment belongs to a different workspace, Redis endpoint or prefix")
+    marker = recorded_cutover(sts, mode, target, template_sha256, review)
     launch = reviewed_launch(review, sts, template_sha256, target, container, stage)
     pod_modes = {}
     images = set()
@@ -568,7 +549,7 @@ def inspect(kube, profile, access, stage, apply, confirmation, writers_fenced, c
         pod_modes[name] = pod_mode
         require(pod["metadata"]["namespace"] == profile["namespace"]
                 and pod_launch(plain_spec(pod_spec, pod_mode)) == expected_pod,
-                "Gateway Pod launch differs from the reviewed StatefulSet template")
+                "Gateway Pod launch differs from the reviewed Deployment template")
         require(pod_mode == mode or marker is not None or stage in ("preview", "verify"),
                 "Gateway Pod content mode differs from the cutover stage")
         image = bound["processes"][name]["image_id"]
@@ -579,7 +560,7 @@ def inspect(kube, profile, access, stage, apply, confirmation, writers_fenced, c
         if ready(pod):
             attest_pid1(kube, pod, running, attest_nonroot(pod_spec, running), launch, target,
                         pod_mode == "encrypted" and stage in ("verify", "complete"))
-    require(len(images) <= 1, "Gateway ordinals have different runtime image digests")
+    require(len(images) <= 1, "Gateway replicas have different runtime image digests")
 
     with connect(access, endpoint, prefix) as redis:
         counts = inventory(redis, prefix)
@@ -588,8 +569,7 @@ def inspect(kube, profile, access, stage, apply, confirmation, writers_fenced, c
         "phase": marker["phase"] if marker else "unconfigured",
         "template": mode,
         "template_sha256": template_sha256,
-        "pods": {name: pod_modes.get(name, "absent") for name in PODS},
-        "wal_claim_uids": claims,
+        "pods": pod_modes,
         "history": counts,
     }
     if stage != "verify" and counts["unexpected"]:
@@ -597,10 +577,10 @@ def inspect(kube, profile, access, stage, apply, confirmation, writers_fenced, c
     if stage in ("enable", "rollback", "complete") and counts["main"] + counts["prepared"]:
         return dict(report, decision="stop_live_history_preserve_current_mode")
 
-    all_ready = all(name in pods and ready(pods[name]) and pod_modes[name] == mode for name in PODS)
+    all_ready = len(pods) == 2 and all(ready(pod) and pod_modes[name] == mode for name, pod in pods.items())
     if stage == "enable":
         require(mode == "plain" and all_ready, "enable needs both original plaintext Pods Ready")
-        marker = {"phase": "pending", "secret_uid": kube.secret_uid(), "claims": claims,
+        marker = {"phase": "pending", "secret_uid": kube.secret_uid(),
                   "target": digest(target), "template": template_sha256, "review": digest(review)}
     elif stage == "rollback":
         require(marker and marker["phase"] == "pending",
@@ -611,15 +591,15 @@ def inspect(kube, profile, access, stage, apply, confirmation, writers_fenced, c
             require(marker and marker["phase"] == "pending", "complete requires a pending encrypted cutover")
         if marker:
             require(kube.secret_uid() == marker["secret_uid"], "the pinned immutable content Secret changed")
-        for name in PODS:
+        for name in pods:
             diagnostics = json.loads(kube.exec(name, "curl", "-fsS", "--max-time", "3",
                                               "http://127.0.0.1:8317/_hiroute/redis"))
             require(diagnostics.get("status") == "healthy", "Gateway Redis diagnostics are not healthy")
 
-    current, current_pods, current_claims = read_workload(kube)
-    require(workload_binding(current, current_pods, current_claims) == bound
+    current, current_pods = read_workload(kube)
+    require(workload_binding(current, current_pods) == bound
             and literal_target(kube, container) == target,
-            "Gateway controller, process, Redis target or WAL claim changed during this operation")
+            "Gateway controller, process, Redis target or replica set changed during this operation")
     if marker and stage in ("enable", "verify", "complete"):
         require(kube.secret_uid() == marker["secret_uid"], "the pinned immutable content Secret changed")
     if stage == "preview":
@@ -641,8 +621,11 @@ def inspect(kube, profile, access, stage, apply, confirmation, writers_fenced, c
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--context", required=True)
+    parser.add_argument("--namespace", required=True)
+    parser.add_argument("--workspace", required=True)
     parser.add_argument("--redis-access", required=True, type=Path, help="private Redis operator TLS configuration file")
-    parser.add_argument("--launch-review", type=Path, help="private post-permissions launch and original Redis baseline")
+    parser.add_argument("--launch-review", type=Path, help="private reviewed Deployment launch and original Redis baseline")
     parser.add_argument("stage", choices=("preview", "enable", "verify", "rollback", "complete"))
     parser.add_argument("--apply", action="store_true", help="apply a previously previewed stage")
     parser.add_argument("--confirm", help="confirmation value from the current stage preview")
@@ -651,7 +634,7 @@ def main():
     try:
         require(not args.apply or args.stage in ("enable", "rollback", "complete"),
                 "this stage is read-only")
-        profile = json.loads(PROFILE.read_bytes(), object_pairs_hook=unique_object)
+        profile = {key: getattr(args, key) for key in ("context", "namespace", "workspace")}
         access = json.loads(private_bytes(args.redis_access), object_pairs_hook=unique_object)
         review = json.loads(private_bytes(args.launch_review), object_pairs_hook=unique_object) if args.launch_review else None
         report = inspect(Kubectl(profile), profile, access, args.stage,

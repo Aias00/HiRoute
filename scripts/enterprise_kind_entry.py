@@ -18,7 +18,7 @@ import threading
 import time
 
 
-PODS = {'a': 'hiroute-gateway-0', 'b': 'hiroute-gateway-1'}
+LABELS = ('a', 'b')
 GATEWAY_PORT = 8317
 FRESH_SECONDS = 8
 CLIENT_IDLE_SECONDS = 180
@@ -50,7 +50,7 @@ def ready_endpoints(slices, service_uid, namespace):
             ref = endpoint.get('targetRef', {})
             name = ref.get('name')
             if (ref.get('kind') != 'Pod' or ref.get('namespace', namespace) != namespace
-                    or name not in PODS.values() or not ref.get('uid')):
+                    or not isinstance(name, str) or not name or not ref.get('uid')):
                 raise EntryError('Service contains an unexpected Gateway endpoint')
             conditions = endpoint.get('conditions', {})
             ready = (conditions.get('ready') is True
@@ -59,8 +59,7 @@ def ready_endpoints(slices, service_uid, namespace):
             entry = found.setdefault(name, (ref['uid'], ready))
             if entry != (ref['uid'], ready):
                 raise EntryError('EndpointSlices disagree about a Gateway Pod')
-    return {label: found[name][0] for label, name in PODS.items()
-            if name in found and found[name][1]}
+    return {name: uid for name, (uid, ready) in found.items() if ready}
 
 
 class Kubernetes:
@@ -80,6 +79,7 @@ class Kubernetes:
         self.service_uid = service['metadata']['uid']
         self.headless = spec.get('clusterIP') == 'None'
         self.selector = spec['selector']
+        self.pods = {}
 
     def read(self, *args):
         try:
@@ -92,13 +92,21 @@ class Kubernetes:
     def endpoints(self):
         listing = json.loads(self.read('endpointslices.discovery.k8s.io', '-l',
                             'kubernetes.io/service-name=' + self.service, '-o', 'json'))
-        return ready_endpoints(listing, self.service_uid, self.namespace)
+        ready = ready_endpoints(listing, self.service_uid, self.namespace)
+        # Preserve labels for surviving Pods across Deployment rollouts. New
+        # incarnations fill free slots; a surge Pod never displaces a live slot.
+        self.pods = {label: name for label, name in self.pods.items() if name in ready}
+        remaining = sorted(set(ready) - set(self.pods.values()))
+        for label in LABELS:
+            if label not in self.pods and remaining:
+                self.pods[label] = remaining.pop(0)
+        return {label: ready[name] for label, name in self.pods.items()}
 
     def pod_uid(self, label):
-        return self.read('pod', PODS[label], '-o', 'jsonpath={.metadata.uid}').decode()
+        return self.read('pod', self.pods[label], '-o', 'jsonpath={.metadata.uid}').decode()
 
     def forward(self, label, address, port):
-        return self.prefix + ['port-forward', '--address', address, 'pod/' + PODS[label],
+        return self.prefix + ['port-forward', '--address', address, 'pod/' + self.pods[label],
                               f'{port}:{GATEWAY_PORT}']
 
 
@@ -151,7 +159,7 @@ class Tunnel:
 
 def allowed_labels(path):
     if path is None:
-        return set(PODS)
+        return set(LABELS)
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     with os.fdopen(fd, 'rb') as stream:
         info = os.fstat(stream.fileno())
@@ -161,7 +169,7 @@ def allowed_labels(path):
         if len(data) > 16:
             raise EntryError('pool file is too large')
         selector = data.strip()
-    choices = {b'both': set(PODS), b'a': {'a'}, b'b': {'b'}, b'none': set()}
+    choices = {b'both': set(LABELS), b'a': {'a'}, b'b': {'b'}, b'none': set()}
     if selector not in choices:
         raise EntryError('pool file must contain both, a, b or none')
     return choices[selector]
@@ -579,7 +587,7 @@ def main():
     run.add_argument('--drain-seconds', type=int, choices=range(1, 601), metavar='1..600', default=130)
     legacy = sub.add_parser('legacy', help='restore a foreground loopback forward to one Ready Pod')
     legacy.add_argument('--port', type=port_number, default=18317)
-    legacy.add_argument('--backend', choices=PODS, default='a')
+    legacy.add_argument('--backend', choices=LABELS, default='a')
     legacy.add_argument('--ipv4-only', action='store_true')
     args = parser.parse_args()
     try:
@@ -589,7 +597,7 @@ def main():
         else:
             ready = kube.endpoints()
             if args.action == 'preview':
-                print(json.dumps({'headless': kube.headless, 'endpoint_ready': list(ready),
+                print(json.dumps({'headless': kube.headless, 'endpoint_ready': list(ready), 'pods': kube.pods,
                                   'gateway_pdb': {'apiVersion': 'policy/v1', 'kind': 'PodDisruptionBudget',
                                       'metadata': {'name': 'hiroute-gateway', 'namespace': args.namespace},
                                       'spec': {'minAvailable': 1,

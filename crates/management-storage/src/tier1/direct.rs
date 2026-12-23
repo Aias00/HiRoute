@@ -1,4 +1,4 @@
-//! Loss-tolerant Tier 1 ingestion for stateless Gateway delivery.
+//! PostgreSQL receipt ingestion for direct Gateway delivery.
 use super::{ReportError, UsageRecord, UsageStream};
 use crate::{PgPool, observation_projection::validate_record};
 use hiroute_control_protocol::v1::{
@@ -30,7 +30,7 @@ pub fn content_addressed_batch_id(
 }
 
 impl PgPool {
-    /// Commit records independently of the contiguous WAL watermark. Retries are
+    /// Commit every received record, including out-of-order records. Retries are
     /// safe because event IDs are scoped and the complete encoded record is checked.
     pub async fn commit_direct_tier1_batch(
         &self,
@@ -72,10 +72,8 @@ impl PgPool {
             let key: &[&(dyn tokio_postgres::types::ToSql + Sync)] =
                 &[&workspace, &control_epoch, &producer_epoch, &stream];
             tx.execute(
-                "INSERT INTO tier1_stream(workspace,control_epoch,producer_epoch,stream,loss_tolerant)
-                 VALUES($1,$2,$3,$4,true)
-                 ON CONFLICT (workspace,control_epoch,producer_epoch,stream)
-                 DO UPDATE SET loss_tolerant=true",
+                "INSERT INTO tier1_stream(workspace,control_epoch,producer_epoch,stream)
+                 VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",
                 key,
             )
             .await?;

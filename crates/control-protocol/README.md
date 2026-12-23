@@ -2,9 +2,7 @@
 
 The Gateway and management service share [one schema](proto/hiroute/control/v1/control.proto). The generated client and server use
 `hiroute.control.v1.GatewayControl` with exactly the frozen `SyncConfig` and
-`ReportUsageBatch` unary RPCs. The optional internal loss evidence service uses
-[a separate schema](proto/hiroute/loss/v1/loss.proto), package `hiroute.loss.v1`
-and `GatewayLossReport` service on the same authenticated management listener. This crate
+`ReportUsageBatch` unary RPCs. This crate
 contains the wire contract and interoperability samples. Business installation,
 PostgreSQL commit, TokenReview and certificate lifecycle remain with their
 production owners.
@@ -30,9 +28,7 @@ cargo test --locked --offline -p hiroute-control-protocol --test wire_roundtrip
 ```
 
 The build emits Rust client/server code and `control.bin` in Cargo OUT_DIR.
-`FILE_DESCRIPTOR_SET` exposes that generated descriptor. Internal loss types
-are exposed through `loss::v1` and a separate `LOSS_FILE_DESCRIPTOR_SET`; imported
-instance identity is the original `v1::InstanceIdentity`. Preserve the compiler version,
+`FILE_DESCRIPTOR_SET` exposes that generated descriptor. Preserve the compiler version,
 SHA-256 of its binary, descriptor and generated Rust with the run evidence.
 The wire messages omit derived Debug because they can contain secret values.
 Do not log Protobuf payloads or serialize full configuration into evidence.
@@ -64,8 +60,7 @@ its concurrency permit. A late successful review performs no side effects.
 `process_epoch` is a newly generated random identifier with at least 128 bits of
 entropy for every process start. It scopes configuration confirmation and local
 mirror ACKs together with the authenticated Pod UID. It grants no additional
-identity authority. Reusing the Pod UID or attaching an old WAL volume does not
-reuse configuration confirmation. Historical WAL retains its own producer epoch.
+identity authority. Reusing the Pod UID does not reuse configuration confirmation or unsent events.
 
 | Authenticated identity and request | Expected result |
 | --- | --- |
@@ -75,28 +70,6 @@ reuse configuration confirmation. Historical WAL retains its own producer epoch.
 | Expired token, wrong audience or invalid issuer | UNAUTHENTICATED |
 | Review API unreachable, deadline elapsed or caller cancelled | UNAVAILABLE, DEADLINE_EXCEEDED or CANCELLED, no side effects |
 | New process epoch under the same Pod UID | New unconfirmed configuration session |
-
-## ReportLossEvidence and producer loss
-
-The optional `hiroute.loss.v1.GatewayLossReport/ReportLossEvidence` carries one original persisted WAL startup registration and
-its gap WalRecord JSON objects. The registration includes the complete producer
-and stream identities for all three Tier 1 channels. The gap retains its original
-checksum-verified envelope, reason and declared sequence interval. These inputs
-have producer attribution independent of request BundleVersion.
-
-Management resolves every identity against the trusted original workspace,
-accounting epoch and PVC assignment, and requires the authenticated caller to hold
-that PVC. The request's workspace and epoch are guards against this registry.
-An unresolved generation stays isolated with its original evidence. A startup
-registration can yield a possible-tail alert before the first ordinary durable
-record, with quantity and sequence upper bound unknown.
-
-A matching `ReportLossEvidenceResponse` confirms evidence durability for that
-batch. Retries preserve the original registration and declaration bytes. The
-reply contains no ordinary record watermark. Exact loss alerts count declared
-stream sequences after subtracting recovered ordinary records for the full
-producer identity. The current projection retains original declarations as exact
-alerts shrink or disappear.
 
 ## Optional upstream wire capture
 
@@ -114,7 +87,7 @@ The request identifies one workspace. `confirmed_version` is absent on every
 cold start. It is populated only after this process validates and atomically
 installs a complete BundleManifest in memory. `rejected_version` and its enum
 carry a bounded failure reason, with no payload or credential detail. Receiving
-V2, acknowledging transport delivery or writing WAL does not confirm installation.
+V2 or acknowledging transport delivery does not confirm installation.
 
 The response's `target_version` names the committed PG active head. `full_bundle`
 is required for unconfirmed processes and whenever the exact installed version
@@ -146,8 +119,7 @@ control epoch requires a full manifest and a recovery transition whose previous
 and next epochs match the installed and target epochs. The recovery ID identifies
 the management service's committed backup-recovery operation. Its production
 acceptance must use that operation's fencing state. A cold process still receives
-a full manifest in the current epoch. Old-epoch WAL is quarantined for explicit
-recovery handling.
+a full manifest in the current epoch. Old-epoch usage cannot be relabeled with a new epoch.
 
 `unchanged` requires a nonempty confirmed version for this process and exact
 workspace/epoch/revision/digest equality with the active PG head. It can renew
@@ -175,9 +147,9 @@ its actual V1 call. An attempt blocked before send adds no upstream usage/cost.
 | Same process confirms V1, PG active V2 | Full V2, no V2 confirmation before installation |
 | V2 missing a referenced credential or hash mismatch | Reject V2, retain valid V1 and report bounded reason |
 | Timeout or PG unavailable | No TTL extension, serve only within existing valid bounds |
-| Same Pod UID, new process epoch, old WAL volume | Full snapshot required, NotReady while unavailable |
+| Same Pod UID, new process epoch | Full snapshot required, NotReady while unavailable |
 | Confirmed V2 receives same-epoch V1 | Reject rollback and retain V2 |
-| Full restored epoch with valid recovery fence | Install full current epoch, isolate old WAL |
+| Full restored epoch with valid recovery fence | Install full current epoch, isolate prior usage |
 | V1 Unchanged arrives after V2 installation | Reject response as stale, retain V2 expiry |
 
 ## Deletion pages and ACKs
@@ -217,42 +189,19 @@ Restoring a backup uses its tombstones and outbox under a new control epoch.
 
 ## ReportUsageBatch and durable ACK
 
-The Gateway owns WAL durability and producer loss reporting. The deployment operator establishes exclusive volume ownership. A local fsync alone never authorizes reclamation of unacknowledged records.
+Gateway stages execution facts, run relations and native continuation records in
+a bounded in-memory queue. Each batch seals the original producer epochs,
+sequences, event IDs, request IDs, bundle versions, envelope bytes and digests.
+Credentials and configuration secrets are excluded. After a timeout, retry the
+same batch with its original content-derived ID while it remains in memory.
 
-Only durable WAL records enter a batch. Preserve producer epoch, stream,
-sequence, event ID, request ID and original bundle version. The three Tier 1
-streams are execution_fact, run_relation and native_continuation. Reuse their
-existing envelope schemas. Snapshot materials, credentials and HMAC keys never
-enter the WAL or report payload.
-
-PG deduplicates by `(control_epoch, producer_epoch, stream, sequence)` and checks
-event ID and envelope hash equality. Replaying identical facts is idempotent.
-Conflicting content for an existing identity is rejected with DATA_LOSS and
-no duplicate accounting. A batch's PG transaction includes observations,
-relations, billing deduplication and its durable high watermarks. Commit failure,
-timeout before commit or PG outage returns no durable ACK. Lost replies after
-commit allow identical retransmission. The response echoes batch ID and control
-epoch. Only a matching durable contiguous watermark advances WAL reclamation.
-An unknown hole is never implicitly acknowledged. Precisely known loss requires
-the production stream's explicit admitted loss declaration.
-
-The management service verifies the caller's ownership of the reporting producer
-and WAL lineage before accepting historical records from a replacement Pod.
-A new process may resend old producer epochs after authorized PVC takeover.
-`request.control_epoch` and every record's bundle epoch must match the current
-accepted accounting epoch. Old-epoch reports after PG recovery return
-FAILED_PRECONDITION and are retained in the recovery quarantine, without ACK.
-The normal RPC does not silently migrate them into the restored ledger.
-
-| Vector | Expected result |
-| --- | --- |
-| Fresh durable batch, PG commit succeeds | Matching persistent watermark returned |
-| Commit succeeds but reply is lost | Identical retry returns the same committed prefix, one charge |
-| PG commit fails or is cancelled before commit | No ACK, retain WAL |
-| Same record identity with different event/hash | DATA_LOSS, no new accounting |
-| Sequence 3 received while sequence 2 is unknown | ACK cannot pass the hole |
-| New Pod owns prior PVC and resends old producer epoch | Validate ownership, then idempotent current-epoch ingest |
-| Prior control epoch after backup recovery | FAILED_PRECONDITION, WAL remains quarantined |
+Management authenticates each RPC, checks the workload and accounting epoch,
+validates the batch identity and deduplicates events in PostgreSQL. Conflicting
+replays fail. A successful commit returns the exact batch ID and control epoch.
+Only that matching response releases this batch. Stream maxima can cross holes
+and do not acknowledge unreceived events. A process crash, buffer saturation
+or an expired shutdown deadline can lose unacknowledged records. A request
+can succeed without a complete usage history.
 
 ## Certificate signing and rotation contract
 
@@ -389,12 +338,9 @@ exactly its two existing methods and its descriptor is unchanged.
 The carrier preserves exact existing content v3, lifecycle v2 and gap v1 bytes
 plus each record's original full `BundleVersion`. Feedback carries existing
 AckV2/NackV1 JSON as a committed processed prefix, with no accounting watermark.
-Announcements identify a stream pair within an explicit management holder grant
-or an exact static tuple assignment, plus possible unknown volatile evidence.
-A holder grant must join trusted WAL volume ownership; its first process/tuple
-binding commits with the live Gateway session check. Changes require revocation and
-a new authorization ID. Announcements never declare measured loss counts or
-create execution authority. Every call uses the same projected token, bounded-freshness bound-Pod review,
+Management derives stream grants from the authenticated Pod and process.
+The first binding checks the live Gateway session. Announcements cannot
+grant execution authority. Each RPC shares the control listener's Pod review,
 arrival deadline and rotating TLS connection as control RPCs. A missing optional
 service is unimplemented, never a fallback into the usage/accounting service.
 

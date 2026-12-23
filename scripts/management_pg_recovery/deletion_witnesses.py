@@ -76,7 +76,7 @@ def stage(db, schema, workspace, checkpoint, target, rows):
     if len(installed) != int(expected):
         raise RuntimeError("checkpoint pending deletion lacks original outcome/tombstone closure")
     # This is an explicitly verified recovery projection, not a second local
-    # deletion or an outcome relabel. New-epoch late WAL/content needs the same
+    # deletion or an outcome relabel. New-epoch late usage/content needs the same
     # through/policy fence before the recovered consumer can become ready.
     db.query(f"""INSERT INTO {namespace}.observation_query_session_tombstone
         (workspace,control_epoch,session_id,content_only,delete_rollups,deleted_at_ms,through_ms)

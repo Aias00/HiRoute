@@ -83,7 +83,7 @@ pub struct ObservationLossWatermark {
 pub struct ObservationSequenceStamp {
     pub identity: ObservationProducerIdentity,
     pub sequence: u64,
-    pub bundle_version: Option<Arc<super::super::wal::WalBundleVersion>>,
+    pub bundle_version: Option<Arc<super::super::RequestBundleVersion>>,
     pub loss_watermark: Option<ObservationLossWatermark>,
 }
 
@@ -324,7 +324,7 @@ impl ByteBoundedObservationProducer {
 
     pub(super) fn declare_work_loss(
         &self,
-        bundle_version: Option<Arc<super::super::wal::WalBundleVersion>>,
+        bundle_version: Option<Arc<super::super::RequestBundleVersion>>,
     ) {
         let sequence = self.reserve_sequence(bundle_version.as_deref());
         self.restore_and_drop(
@@ -479,7 +479,7 @@ impl ByteBoundedObservationProducer {
         timing: Option<super::super::latency::RequestLatency>,
         credit_deadline: Option<Instant>,
         credit_bytes: usize,
-        bundle_version: Option<Arc<super::super::wal::WalBundleVersion>>,
+        bundle_version: Option<Arc<super::super::RequestBundleVersion>>,
         build: F,
     ) -> ObservationPublishOutcome
     where
@@ -716,7 +716,7 @@ impl ByteBoundedObservationProducer {
         &self,
         sequence: u64,
         reason: ObservationLossReason,
-        bundle_version: Option<Arc<super::super::wal::WalBundleVersion>>,
+        bundle_version: Option<Arc<super::super::RequestBundleVersion>>,
     ) {
         if let Some(lifecycle) = self.shared.bound_lifecycle() {
             lifecycle.publish_dropped.fetch_add(1, Ordering::Relaxed);

@@ -8,8 +8,8 @@ use tokio::sync::watch;
 
 use crate::server::core_runtime::observation::{
     ObservationFeedbackIdentityV1,
+    direct_usage::{DirectUsageBuffer, ReportGeneration},
     tier2::{Tier2Feedback, Tier2ProducerRun, Tier2ReportPort, Tier2Unavailable},
-    wal::{Tier1Wal, reporter::ReportGeneration},
 };
 use crate::server::remote::{RemoteSyncOptions, Tier2SenderOptions};
 use crate::server::{GatewayLaunchIdentity, GatewayLauncher};
@@ -108,7 +108,7 @@ async fn managed_tier2_retries_announcement_without_capture_and_stops_with_liste
         channel: connection.channel.clone(),
     });
     *connection.expected_token.lock().unwrap() = Some("Bearer projected-v1".into());
-    let wal = Tier1Wal::open(&directory.0.join("wal")).unwrap();
+    let usage_buffer = Arc::new(DirectUsageBuffer::default());
     let supplied = InstanceIdentity {
         namespace: "default".into(),
         service_account: "gateway".into(),
@@ -131,7 +131,7 @@ async fn managed_tier2_retries_announcement_without_capture_and_stops_with_liste
             instance: supplied.clone(),
             interval: Duration::from_secs(30),
         },
-        wal.clone(),
+        usage_buffer,
         None,
         Tier2SenderOptions {
             content_directory: directory.0.join("content"),
@@ -186,28 +186,10 @@ async fn managed_tier2_retries_announcement_without_capture_and_stops_with_liste
     assert!(run.possible_tail_gap);
     assert_eq!(port.announces.load(Ordering::SeqCst), 2);
     assert_eq!(port.sends.load(Ordering::SeqCst), 0);
-    // The independent WAL reporter registers the producer even without a
-    // loss declaration. Its RPC can race with the Tier2 announcement.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while connection.loss_reports.lock().unwrap().is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("WAL producer registration did not reach management");
-    {
-        let reports = connection.loss_reports.lock().unwrap();
-        assert_eq!(reports.len(), 1);
-        assert!(reports[0].instance.as_ref() == Some(&run.instance));
-        assert_eq!(reports[0].workspace_id, run.generation.workspace_id);
-        assert_eq!(reports[0].control_epoch, run.generation.control_epoch);
-        assert!(!reports[0].registration.is_empty());
-        assert!(reports[0].declarations.is_empty());
-    }
     assert!(connection.reports.lock().unwrap().is_empty());
     {
         let receipts = connection.token_receipts.lock().unwrap();
-        assert_eq!(receipts.len(), 2);
+        assert_eq!(receipts.len(), 1);
         assert!(receipts.iter().all(|(_, accepted)| *accepted));
     }
     assert_eq!(connection.connections.load(Ordering::SeqCst), 1);
@@ -225,7 +207,7 @@ async fn managed_tier2_retries_announcement_without_capture_and_stops_with_liste
     })
     .await
     .expect("assembled management tasks did not stop with listener shutdown");
-    drop((launcher, observation, wal));
+    drop((launcher, observation));
     assert!(monitor.content_resources().is_none());
     assert!(monitor.lifecycle_queue().is_none());
 }

@@ -67,11 +67,11 @@ pub(super) struct ChannelProducer {
     component: Arc<str>,
     revision: Arc<str>,
     inner: Option<ByteBoundedObservationProducer>,
-    bundle_version: Option<Arc<super::wal::WalBundleVersion>>,
+    bundle_version: Option<Arc<super::RequestBundleVersion>>,
 }
 
 impl ChannelProducer {
-    pub(super) fn in_bundle(&self, bundle: Option<Arc<super::wal::WalBundleVersion>>) -> Self {
+    pub(super) fn in_bundle(&self, bundle: Option<Arc<super::RequestBundleVersion>>) -> Self {
         Self {
             bundle_version: bundle,
             ..self.clone()
