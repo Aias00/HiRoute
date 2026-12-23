@@ -34,9 +34,9 @@ struct Cli {
     role: String,
     #[arg(long, default_value = "127.0.0.1:8317")]
     listen: SocketAddr,
-    /// Number of HTTP listener workers, independent of background reporting.
-    #[arg(long, default_value_t = hiroute_gateway::server::DEFAULT_LISTENER_WORKER_THREADS)]
-    listener_worker_threads: NonZeroU8,
+    /// Override HTTP workers (1-255). Authenticated sync uses available CPUs, other modes use 2.
+    #[arg(long)]
+    listener_worker_threads: Option<NonZeroU8>,
     /// Optional PROCESS-22002 Oracle fixture compatibility mode.
     #[arg(long)]
     fixture: Option<PathBuf>,
@@ -149,6 +149,15 @@ struct Cli {
 }
 
 impl Cli {
+    fn listener_workers(&self, authenticated: bool, cpus: Option<usize>) -> NonZeroU8 {
+        self.listener_worker_threads
+            .or_else(|| {
+                cpus.filter(|_| authenticated)
+                    .and_then(|n| NonZeroU8::new(n.min(u8::MAX as usize) as u8))
+            })
+            .unwrap_or(hiroute_gateway::server::DEFAULT_LISTENER_WORKER_THREADS)
+    }
+
     fn sync_options(
         &self,
     ) -> Result<Option<RemoteSyncOptions>, Box<dyn std::error::Error + Send + Sync>> {
@@ -229,6 +238,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         return Err(GatewayLauncherError::UnsupportedRole(cli.role).into());
     }
     let sync = cli.sync_options()?;
+    let workers = cli.listener_workers(
+        sync.is_some(),
+        std::thread::available_parallelism().ok().map(|n| n.get()),
+    );
     let redis = cli.shared_redis()?;
     let direct = sync
         .as_ref()
@@ -350,9 +363,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Some(runtime) => launcher.with_diagnostics(runtime.port()),
         None => launcher,
     };
-    launcher
-        .with_listener_worker_threads(cli.listener_worker_threads)
-        .serve()?;
+    launcher.with_listener_worker_threads(workers).serve()?;
     Ok(())
 }
 
@@ -363,18 +374,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn authenticated_listener_uses_available_cpus_and_preserves_local_defaults() {
+        let cli = Cli::try_parse_from(["hirouted"]).unwrap();
+        assert_eq!(cli.listener_workers(false, Some(8)).get(), 2);
+        assert_eq!(cli.listener_workers(true, None).get(), 2);
+        for (cpus, expected) in [(1, 1), (2, 2), (8, 8), (256, 255)] {
+            assert_eq!(cli.listener_workers(true, Some(cpus)).get(), expected);
+        }
+    }
+
+    #[test]
     fn listener_worker_threads_have_a_bounded_explicit_override() {
-        let default = Cli::try_parse_from(["hirouted"]).unwrap();
-        assert_eq!(default.listener_worker_threads.get(), 2);
         let parse = |s: &str| Cli::try_parse_from(["hirouted", "--listener-worker-threads", s]);
         for workers in [1, 4, 255] {
-            assert_eq!(
-                parse(&workers.to_string())
-                    .unwrap()
-                    .listener_worker_threads
-                    .get(),
-                workers
-            );
+            let cli = parse(&workers.to_string()).unwrap();
+            for authenticated in [true, false] {
+                assert_eq!(cli.listener_workers(authenticated, Some(8)).get(), workers);
+            }
         }
         for invalid in ["0", "-1", "256", "1.5"] {
             assert!(parse(invalid).is_err());
