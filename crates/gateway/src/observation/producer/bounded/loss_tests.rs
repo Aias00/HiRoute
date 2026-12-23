@@ -151,6 +151,79 @@ fn tier1_gap_keeps_its_existing_unversioned_semantics() {
 }
 
 #[test]
+fn tier1_replayed_and_overlapping_gap_receipts_do_not_count_as_records() {
+    use super::super::super::super::direct_usage::DirectUsageBuffer;
+
+    struct LoseFirstAck {
+        direct: Arc<DirectUsageBuffer>,
+        attempts: AtomicUsize,
+    }
+
+    impl ObservationRecordSink for LoseFirstAck {
+        fn deliver(&self, record: &ObservationRecord) -> Result<ObservationAck, ObservationNack> {
+            assert!(record.is_gap_heartbeat());
+            let ack = self.direct.deliver(record)?;
+            if self.attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Err(receiver_unavailable_nack(record, true));
+            }
+            Ok(ack)
+        }
+    }
+
+    let direct = Arc::new(DirectUsageBuffer::default());
+    let sink = Arc::new(LoseFirstAck {
+        direct: direct.clone(),
+        attempts: AtomicUsize::new(0),
+    });
+    let identity = identity("execution_fact");
+    let producer = ByteBoundedObservationProducer::new_with_drop_counter(
+        identity.clone(),
+        4096,
+        8,
+        sink.clone(),
+        direct
+            .metrics()
+            .producer_drop_counter("execution_fact")
+            .unwrap(),
+    )
+    .unwrap();
+    for sequence in 1..=2 {
+        assert_eq!(
+            producer.try_publish(|_| vec![0; 8192]),
+            ObservationPublishOutcome::Dropped { sequence }
+        );
+    }
+    producer.drain(Duration::from_secs(3)).unwrap();
+    let stats = producer.stats();
+    assert_eq!(stats.gap_heartbeat_failures, 1);
+    assert!(sink.attempts.load(Ordering::Relaxed) >= 2);
+    assert_eq!(stats.delivered, 0);
+    assert_eq!(stats.dropped, 2);
+
+    for (first_sequence, last_sequence) in [(1, 2), (1, 2), (2, 3)] {
+        let gap = gap_heartbeat_record(
+            &identity,
+            ObservationLossWatermark {
+                first_sequence,
+                last_sequence,
+                reason: ObservationLossReason::Compacted,
+            },
+        );
+        let ack = direct.deliver(&gap).unwrap();
+        assert_eq!(ack.highest_accounted_sequence, last_sequence);
+        assert_eq!(ack.highest_contiguous_sequence, 0);
+    }
+    let metrics = direct.metrics();
+    assert_eq!(metrics.queue_batches(), 0);
+    assert_eq!(metrics.queue_bytes(), 0);
+    assert_eq!(metrics.rejected_total(), 0);
+    assert_eq!(metrics.dropped_total(), 0);
+    assert!(metrics.render_prometheus().lines().any(|line| {
+        line == "hiroute_usage_producer_dropped_total{channel=\"execution_fact\"} 2"
+    }));
+}
+
+#[test]
 fn compaction_retains_source_only_for_a_fully_covered_interval() {
     for spacing in [1, 2] {
         let producer = ByteBoundedObservationProducer::new(

@@ -1,6 +1,9 @@
+use std::fmt::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+const PRODUCER_CHANNELS: [&str; 3] = ["execution_fact", "run_relation", "native_continuation"];
 
 /// In-memory counters and gauges. Scraping performs no filesystem operations.
 pub struct DirectUsageMetrics {
@@ -13,10 +16,18 @@ pub struct DirectUsageMetrics {
     rejected: AtomicU64,
     dropped_records: AtomicU64,
     dropped_batches: AtomicU64,
+    producer_dropped_records: [Arc<AtomicU64>; PRODUCER_CHANNELS.len()],
     last_ack: AtomicU64,
 }
 
 impl DirectUsageMetrics {
+    /// Share the producer's source counter at assembly. Gap delivery and its
+    /// ACK never change this counter, even if the range is replayed or compacted.
+    pub(in super::super) fn producer_drop_counter(&self, channel: &str) -> Option<Arc<AtomicU64>> {
+        let index = PRODUCER_CHANNELS.iter().position(|name| *name == channel)?;
+        Some(self.producer_dropped_records[index].clone())
+    }
+
     pub fn render_prometheus(&self) -> String {
         let stamp = self.oldest.load(Ordering::Relaxed);
         let oldest = if stamp == 0 || self.queue_bytes() == 0 {
@@ -25,7 +36,7 @@ impl DirectUsageMetrics {
             self.origin.elapsed().as_secs_f64() - (stamp - 1) as f64 / 1_000_000_000.0
         }
         .max(0.0);
-        format!(
+        let mut rendered = format!(
             "# TYPE hiroute_usage_queue_batches gauge\nhiroute_usage_queue_batches {}\n\
 # TYPE hiroute_usage_queue_bytes gauge\nhiroute_usage_queue_bytes {}\n\
 # TYPE hiroute_usage_oldest_batch_age_seconds gauge\nhiroute_usage_oldest_batch_age_seconds {}\n\
@@ -41,7 +52,17 @@ impl DirectUsageMetrics {
             self.dropped_total(),
             self.dropped_batches_total(),
             self.last_ack.load(Ordering::Relaxed),
-        )
+        );
+        rendered.push_str("# TYPE hiroute_usage_producer_dropped_total counter\n");
+        for (channel, count) in PRODUCER_CHANNELS.iter().zip(&self.producer_dropped_records) {
+            writeln!(
+                rendered,
+                "hiroute_usage_producer_dropped_total{{channel=\"{channel}\"}} {}",
+                count.load(Ordering::Relaxed),
+            )
+            .expect("writing to String cannot fail");
+        }
+        rendered
     }
     pub fn queue_batches(&self) -> usize {
         self.batches.load(Ordering::Relaxed)
@@ -128,6 +149,7 @@ impl Default for DirectUsageMetrics {
             rejected: AtomicU64::new(0),
             dropped_records: AtomicU64::new(0),
             dropped_batches: AtomicU64::new(0),
+            producer_dropped_records: std::array::from_fn(|_| Arc::default()),
             last_ack: AtomicU64::new(0),
         }
     }

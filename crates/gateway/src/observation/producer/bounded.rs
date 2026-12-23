@@ -203,7 +203,7 @@ struct ProducerShared {
     queue_high_water_bytes: AtomicUsize,
     enqueued: AtomicUsize,
     delivered: AtomicUsize,
-    dropped: AtomicUsize,
+    dropped: Arc<AtomicU64>,
     sink_failures: AtomicUsize,
     sink_panics: AtomicUsize,
     sink_nacks: AtomicUsize,
@@ -325,13 +325,37 @@ impl ByteBoundedObservationProducer {
         );
     }
 
+    #[cfg(test)]
     pub fn new(
         identity: ObservationProducerIdentity,
         capacity_bytes: usize,
         capacity_events: usize,
         sink: Arc<dyn ObservationRecordSink>,
     ) -> Result<Self, ObservationError> {
-        Self::new_inner(identity, capacity_bytes, capacity_events, sink, None)
+        Self::new_with_drop_counter(
+            identity,
+            capacity_bytes,
+            capacity_events,
+            sink,
+            Arc::default(),
+        )
+    }
+
+    pub(super) fn new_with_drop_counter(
+        identity: ObservationProducerIdentity,
+        capacity_bytes: usize,
+        capacity_events: usize,
+        sink: Arc<dyn ObservationRecordSink>,
+        dropped: Arc<AtomicU64>,
+    ) -> Result<Self, ObservationError> {
+        Self::new_inner(
+            identity,
+            capacity_bytes,
+            capacity_events,
+            sink,
+            None,
+            dropped,
+        )
     }
 
     #[cfg(test)]
@@ -359,6 +383,7 @@ impl ByteBoundedObservationProducer {
             limits.slots() + 3,
             sink,
             Some(resources),
+            Arc::default(),
         )
     }
 
@@ -368,6 +393,7 @@ impl ByteBoundedObservationProducer {
         capacity_events: usize,
         sink: Arc<dyn ObservationRecordSink>,
         content: Option<Arc<ContentResources>>,
+        dropped: Arc<AtomicU64>,
     ) -> Result<Self, ObservationError> {
         if capacity_bytes == 0 || capacity_events == 0 {
             return Err(ObservationError::InvalidCapacity);
@@ -388,7 +414,7 @@ impl ByteBoundedObservationProducer {
             queue_high_water_bytes: AtomicUsize::new(0),
             enqueued: AtomicUsize::new(0),
             delivered: AtomicUsize::new(0),
-            dropped: AtomicUsize::new(0),
+            dropped,
             sink_failures: AtomicUsize::new(0),
             sink_panics: AtomicUsize::new(0),
             sink_nacks: AtomicUsize::new(0),
@@ -688,7 +714,7 @@ impl ByteBoundedObservationProducer {
             queue_high_water_bytes: self.shared.queue_high_water_bytes.load(Ordering::Acquire),
             enqueued: self.shared.enqueued.load(Ordering::Acquire),
             delivered: self.shared.delivered.load(Ordering::Acquire),
-            dropped: self.shared.dropped.load(Ordering::Acquire),
+            dropped: self.shared.dropped.load(Ordering::Acquire) as usize,
             sink_failures: self.shared.sink_failures.load(Ordering::Acquire),
             sink_panics: self.shared.sink_panics.load(Ordering::Acquire),
             sink_nacks: self.shared.sink_nacks.load(Ordering::Acquire),
@@ -706,6 +732,7 @@ impl ByteBoundedObservationProducer {
         if let Some(lifecycle) = self.shared.bound_lifecycle() {
             lifecycle.publish_dropped.fetch_add(1, Ordering::Relaxed);
         }
+        self.shared.dropped.fetch_add(1, Ordering::Relaxed);
         record_loss_in_bundle(
             &self.shared,
             ObservationLossWatermark {
@@ -715,7 +742,6 @@ impl ByteBoundedObservationProducer {
             },
             bundle_version,
         );
-        self.shared.dropped.fetch_add(1, Ordering::Relaxed);
         self.wake_for_loss();
     }
 }

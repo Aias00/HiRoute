@@ -98,6 +98,7 @@ impl Tier2Scopes {
                     self.diagnostics.clone(),
                     kind,
                     self.factory.quota(),
+                    None,
                 )
             };
             (
@@ -182,16 +183,9 @@ impl GatewayObservation {
         sink: Arc<dyn super::ObservationRecordSink>,
         spill: super::tier2::spill::Tier2ContentSpill,
     ) -> Self {
-        Self::with_enterprise_tier2(512 * 1024, 128 * 1024 * 1024, buffer.sinks(), sink, spill)
-    }
-
-    pub(super) fn with_enterprise_tier2(
-        queue_bytes: usize,
-        content_queue_bytes: usize,
-        mut sinks: super::GatewayObservationSinks,
-        sink: Arc<dyn super::ObservationRecordSink>,
-        spill: super::tier2::spill::Tier2ContentSpill,
-    ) -> Self {
+        let queue_bytes = 512 * 1024;
+        let content_queue_bytes = 128 * 1024 * 1024;
+        let mut sinks = buffer.sinks();
         sinks.lifecycle = sink.clone();
         sinks.conversation_content = sink.clone();
         let mut observation = Self::build_with_capacities(
@@ -205,6 +199,7 @@ impl GatewayObservation {
             super::OtelContentPolicy::Disabled,
             super::crypto::random_key(),
             Some(spill.factory()),
+            Some(&buffer.metrics()),
         );
         observation.report_tier1_capture = true;
         observation.prepare_content_worker();

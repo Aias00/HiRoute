@@ -391,7 +391,14 @@ impl GatewayObservation {
     }
 
     pub(crate) fn with_direct_usage(buffer: Arc<direct_usage::DirectUsageBuffer>) -> Self {
-        let mut observation = Self::with_sinks(512 * 1024, buffer.sinks());
+        let mut observation = Self::build(
+            true,
+            512 * 1024,
+            buffer.sinks(),
+            OtelContentPolicy::Disabled,
+            random_key(),
+            Some(&buffer.metrics()),
+        );
         observation.report_tier1_capture = true;
         observation
     }
@@ -406,7 +413,14 @@ impl GatewayObservation {
         sinks: GatewayObservationSinks,
         content_policy: OtelContentPolicy,
     ) -> Self {
-        Self::build(enabled, queue_bytes, sinks, content_policy, random_key())
+        Self::build(
+            enabled,
+            queue_bytes,
+            sinks,
+            content_policy,
+            random_key(),
+            None,
+        )
     }
 
     /// Binds producer identity and transcript digests to caller-owned,
@@ -426,6 +440,7 @@ impl GatewayObservation {
             sinks,
             content_policy,
             Some(workspace_hmac_key),
+            None,
         )
     }
 
@@ -447,6 +462,7 @@ impl GatewayObservation {
             content_policy,
             Some(workspace_hmac_key),
             None,
+            None,
         );
         observation.prepare_content_worker();
         observation
@@ -464,6 +480,7 @@ impl GatewayObservation {
         sinks: GatewayObservationSinks,
         content_policy: OtelContentPolicy,
         key: Option<[u8; 32]>,
+        direct_metrics: Option<&direct_usage::DirectUsageMetrics>,
     ) -> Self {
         Self::build_with_capacities(
             enabled,
@@ -476,6 +493,7 @@ impl GatewayObservation {
             content_policy,
             key,
             None,
+            direct_metrics,
         )
     }
 
@@ -486,6 +504,7 @@ impl GatewayObservation {
         content_policy: OtelContentPolicy,
         key: Option<[u8; 32]>,
         content_overflow: Option<crate::replay::OverflowFactory>,
+        direct_metrics: Option<&direct_usage::DirectUsageMetrics>,
     ) -> Self {
         let key_is_valid = key
             .as_ref()
@@ -538,6 +557,7 @@ impl GatewayObservation {
                 content_overflow
                     .as_ref()
                     .and_then(crate::replay::OverflowFactory::quota),
+                direct_metrics.and_then(|metrics| metrics.producer_drop_counter(name)),
             )
         };
         Self {

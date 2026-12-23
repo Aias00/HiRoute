@@ -1,7 +1,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -209,7 +209,15 @@ impl ChannelProducer {
         diagnostics: Arc<Mutex<DiagnosticsPort>>,
         channel: ObservationChannel,
     ) -> Self {
-        Self::new_with_content_quota(identity, queue_bytes, sink, diagnostics, channel, None)
+        Self::new_with_content_quota(
+            identity,
+            queue_bytes,
+            sink,
+            diagnostics,
+            channel,
+            None,
+            None,
+        )
     }
 
     pub(super) fn new_with_content_quota(
@@ -219,6 +227,7 @@ impl ChannelProducer {
         diagnostics: Arc<Mutex<DiagnosticsPort>>,
         channel: ObservationChannel,
         content_quota: Option<Arc<crate::replay::OverflowQuota>>,
+        dropped: Option<Arc<AtomicU64>>,
     ) -> Self {
         let component = Arc::clone(&identity.component);
         let revision = Arc::clone(&identity.revision);
@@ -242,7 +251,14 @@ impl ChannelProducer {
             )
             .ok()
         } else {
-            ByteBoundedObservationProducer::new(identity, queue_bytes, queue_events, sink).ok()
+            ByteBoundedObservationProducer::new_with_drop_counter(
+                identity,
+                queue_bytes,
+                queue_events,
+                sink,
+                dropped.unwrap_or_default(),
+            )
+            .ok()
         };
         Self {
             component,

@@ -550,6 +550,109 @@ fn production_sink_preserves_request_frozen_bundle_and_event_id() {
 }
 
 #[tokio::test]
+async fn producer_queue_loss_is_visible_before_gap_and_direct_reporting_recovers() {
+    use super::super::{GatewayObservation, RequestBundleVersion, schema::ProducerDescriptorV1};
+
+    let buffer = Arc::new(DirectUsageBuffer::default());
+    let observation = GatewayObservation::with_direct_usage(buffer.clone());
+    let bundle = Arc::new(RequestBundleVersion {
+        workspace_id: "w".into(),
+        control_epoch: "c".into(),
+        bundle_revision: 1,
+        bundle_sha256: vec![1; 32],
+    });
+    let native = observation
+        .channels
+        .native_continuation
+        .in_bundle(Some(bundle.clone()));
+    let envelope = |descriptor: ProducerDescriptorV1, sequence| {
+        serde_json::json!({
+            "schema_version": hiroute_domain::NATIVE_CONTINUATION_SCHEMA_V1,
+            "workspace_id": "w", "request_id": "r", "current_session_id": "session-1", "ids": ["session-1"],
+            "complete": false, "proof_observation": null, "current_state": null, "invalid_edges": null,
+            "ingress_at_ms": 1000, "producer_id": descriptor.producer_id,
+            "producer_epoch": descriptor.producer_epoch, "stream_id": descriptor.stream_id,
+            "sequence": sequence, "event_id": format!("native-{sequence}")
+        })
+    };
+    let oversized = || "x".repeat(512 * 1024);
+    let metrics = buffer.metrics();
+    let assert_loss = |channel, count| {
+        let sample =
+            format!("hiroute_usage_producer_dropped_total{{channel=\"{channel}\"}} {count}");
+        let rendered = metrics.render_prometheus();
+        assert!(
+            rendered.lines().any(|line| line == sample),
+            "missing {sample}"
+        );
+    };
+    for channel in ["execution_fact", "run_relation", "native_continuation"] {
+        assert_loss(channel, 0);
+    }
+    let (generation, mut calls, task) = start(buffer.clone(), Arc::default(), true);
+    let mut retained = 0;
+    assert!(!native.publish_with_credit(None, None, 0, |_, _, _| {
+        // The earlier record is still building, so later records retain their
+        // producer byte credit while the Direct buffer stays empty.
+        while native.publish_with_credit(None, None, 0, |producer, sequence, _| {
+            envelope(producer, sequence)
+        }) {
+            retained += 1;
+            assert!(retained < 2048, "producer byte limit did not reject input");
+        }
+        assert!(retained > 0);
+        assert_eq!(buffer.pending_records(), 0);
+        assert_loss("native_continuation", 1);
+        oversized()
+    }));
+    for producer in [
+        &observation.channels.execution,
+        &observation.channels.run_relation,
+    ] {
+        assert!(
+            !producer
+                .in_bundle(Some(bundle.clone()))
+                .publish_with_credit(None, None, 0, |_, _, _| oversized())
+        );
+    }
+    observation
+        .drain_execution_facts(Duration::from_secs(3))
+        .unwrap();
+    assert_eq!(buffer.pending_records(), retained);
+    let mut delivered = 0;
+    while delivered < retained {
+        let call = next(&mut calls).await;
+        for record in &call.request.records {
+            assert_eq!(record.sequence, delivered as u64 + 2);
+            delivered += 1;
+        }
+        acknowledge(call);
+    }
+    assert_eq!(delivered, retained);
+    empty(&buffer).await;
+
+    assert!(
+        native.publish_with_credit(None, None, 0, |producer, sequence, _| {
+            envelope(producer, sequence)
+        })
+    );
+    let recovered = next(&mut calls).await;
+    assert_eq!(recovered.request.records.len(), 1);
+    assert_eq!(recovered.request.records[0].sequence, retained as u64 + 3);
+    acknowledge(recovered);
+    empty(&buffer).await;
+    assert_loss("execution_fact", 1);
+    assert_loss("run_relation", 1);
+    assert_loss("native_continuation", 2);
+    assert_eq!(metrics.dropped_total(), 0);
+    assert_eq!(metrics.dropped_batches_total(), 0);
+    assert_eq!(metrics.rejected_total(), 0);
+    assert_eq!(metrics.retries_total(), 0);
+    drop(generation);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn retries_back_off_exponentially_then_recover() {
     let buffer = Arc::new(DirectUsageBuffer::default());
     buffer.enqueue_usage(usage(1, 10));

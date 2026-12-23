@@ -78,6 +78,13 @@ data:
             annotations:
               summary: Gateway discarded usage records
               description: Inspect the instance backlog and upstream evidence. Discarded memory cannot be replayed after restart.
+          - alert: HiRouteUsageProducerDropped
+            expr: increase(hiroute_usage_producer_dropped_total{job={{ $job | quote }}}[5m]) > 0
+            labels:
+              severity: critical
+            annotations:
+              summary: Gateway lost usage records before Direct delivery
+              description: Inspect producer queue pressure on this channel and reconcile with upstream evidence. Direct delivery can remain healthy.
           - alert: HiRouteUsageRejected
             expr: increase(hiroute_usage_rejected_total{job={{ $job | quote }}}[5m]) > 0
             labels:

@@ -8,10 +8,10 @@ Gateway has no local accounting journal or configuration-recovery store.
 ## Direct Tier 1 delivery
 
 The existing `execution_fact`, `run_relation` and `native_continuation` producers
-feed a nonblocking in-memory delivery buffer. Each record retains its original
-producer, event, request and sequence coordinates and the complete BundleVersion
-pinned for its request. Content, lifecycle and raw upstream bodies use separate
-optional senders.
+each have a 512 KiB local queue that feeds the nonblocking in-memory Direct
+delivery buffer. Each record retains its original producer, event, request and
+sequence coordinates and the complete BundleVersion pinned for its request.
+Content, lifecycle and raw upstream bodies use separate optional senders.
 
 The buffer retains at most **32 MiB** of accounted memory and **4096 batches**.
 Accounting includes queued and in-flight records and their retained allocations;
@@ -67,12 +67,19 @@ counters/gauges, without request identities, credentials or body content:
 | `hiroute_usage_oldest_batch_age_seconds` | Age of the oldest retained observation |
 | `hiroute_usage_retries_total` | Retryable delivery attempts |
 | `hiroute_usage_rejected_total` | Rejected observations or reports |
-| `hiroute_usage_dropped_total{unit="records"}` | Dropped records |
-| `hiroute_usage_dropped_total{unit="batches"}` | Dropped batches |
-| `hiroute_usage_last_ack_timestamp_seconds` | Last acknowledged delivery time |
+| `hiroute_usage_dropped_total{unit="records"}` | Records discarded by the Direct buffer |
+| `hiroute_usage_dropped_total{unit="batches"}` | Batches discarded by the Direct buffer |
+| `hiroute_usage_producer_dropped_total{channel="…"}` | Known record losses before Direct admission, counted by the local producer |
+| `hiroute_usage_last_ack_timestamp_seconds` | Last Management acknowledgement of a Direct batch |
 
-Scraping reads in-memory counters without filesystem work. Alert on sustained
-backlog growth, old pending data, rejected delivery and increases in drops.
+The producer counter exposes three series per process, labeled `execution_fact`,
+`run_relation` and `native_continuation`. Records dropped by a producer are
+counted at the point of loss, including records discarded when settling a
+compacted range. Acknowledging a gap settles the producer's missing sequence
+range. Direct reports carry only data records. Repeated or overlapping gap
+declarations leave the record counter unchanged. Scraping reads in-memory
+counters without filesystem work. Alert on sustained backlog growth, old
+pending data, rejected delivery and increases in either drop counter.
 Readiness and Redis health are separate from accounting delivery progress.
 
 The optional top-level Helm `monitoring` configuration creates a
@@ -85,12 +92,16 @@ Setting `monitoring.enabled` to false omits discovery resources without changing
 the listener or reporting. Load the configuration and rules into Prometheus.
 Connect Alertmanager separately to deliver notifications.
 
-The supplied rules alert on record drops, receiver rejections, a nonempty backlog
-older than 30 seconds for two minutes, and unavailable or missing scrape targets.
-Counter resets do not count as new losses. A process lost between scrapes can
-still have an unobserved tail. An external monitor must detect collector failure.
+`HiRouteUsageProducerDropped` alerts on a five-minute increase for any producer
+channel even if Direct delivery is healthy. `HiRouteUsageDropped` continues to
+track Direct buffer discards. The other rules alert on receiver rejections, a
+nonempty backlog older than 30 seconds for two minutes, and unavailable or
+missing scrape targets. Counter resets do not count as new losses. A process
+lost between scrapes can still have an unobserved tail. An external monitor must
+detect collector failure.
 The [rule scenarios](../deploy/helm/hiroute/tests/usage-rules.test.yaml) cover idle
-queues, backlog duration, drops, rejections, counter reset and missing targets.
+queues, backlog duration, producer loss with healthy Direct delivery, Direct
+discards, rejections, counter reset and missing targets.
 
 ## Configuration and optional capture
 

@@ -183,6 +183,8 @@ impl DirectUsageBuffer {
 
     fn enqueue(&self, observation: &ObservationRecord) {
         if observation.is_gap_heartbeat() {
+            // The producer counted the data loss before reporting this gap.
+            // Its local ACK only settles the gap, without staging a usage record.
             return;
         }
         let Some(usage) = record::capture(observation) else {
