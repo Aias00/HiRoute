@@ -161,7 +161,7 @@ gateway:
 
 认证控制面模式下，每个 Gateway Pod 自动在 `0.0.0.0:9317` 提供 `GET /metrics`。该端口名为 `usage-metrics`，业务 Service 只开放 8317。指标端口无需认证，部署前应通过有效的网络策略限制访问来源，只允许可信采集端连接。即使未启用下方的采集配置，也要保护 9317。按 Pod 发现时保留 `namespace`、`pod`、`pod_uid` 和 `instance` 标签。
 
-观察 `hiroute_usage_queue_batches`、`hiroute_usage_queue_bytes`、`hiroute_usage_oldest_batch_age_seconds`、`hiroute_usage_retries_total`、`hiroute_usage_rejected_total`、`hiroute_usage_dropped_total` 和 `hiroute_usage_last_ack_timestamp_seconds`。这些指标与同 ID 的 PG 记录共同用于确认投递情况，不能将空队列单独解释为没有丢失。
+观察 `hiroute_usage_queue_batches`、`hiroute_usage_queue_bytes`、`hiroute_usage_oldest_batch_age_seconds`、`hiroute_usage_retries_total`、`hiroute_usage_rejected_total`、`hiroute_usage_producer_dropped_total`、`hiroute_usage_dropped_total` 和 `hiroute_usage_last_ack_timestamp_seconds`。这些指标与同 ID 的 PG 记录共同用于确认投递情况，不能将空队列单独解释为没有丢失。
 
 可选的顶层 `monitoring` 默认关闭。启用后，Chart 在 `gateway` 和 `serving` 阶段生成 `hiroute-usage-monitor` ConfigMap 和限当前 namespace 的 Pod 发现权限，供已有 Prometheus 使用。这个开关只控制采集配置和授权，用量上报及指标监听始终运行。
 
@@ -174,11 +174,12 @@ monitoring:
 
 **从旧版配置迁移到 Chart 0.3.0**　将原 `gateway.directUsage.monitoring` 的三个值移到顶层 `monitoring`。删除整个 `gateway.directUsage`，包括 `metricsPort`、`maxBufferBytes` 和 `maxBufferBatches`。原来未配置采集时可省略顶层 `monitoring`。旧分组会被 schema 拒绝。升级时传入完整的更新后 values 文件，避免 `--reuse-values` 带回旧字段。同步更新镜像和清单，调整写死端口的采集任务及网络策略。使用具名端口发现的任务可在滚动期间跟随每个 Pod 的实际端口。回滚时一并恢复匹配的旧版配置及镜像。
 
-将 ConfigMap 的 `prometheus.yaml` 中的 `scrape_configs` 合并到采集端的现有配置，并加载 `rules.yaml`。同 namespace 的独立采集端也可以把 ConfigMap 挂到 `/etc/hiroute-usage`，使用 `--config.file=/etc/hiroute-usage/prometheus.yaml`。跨 namespace 的采集端需要通过原有配置管理流程复制这两份配置，不能跨 namespace 直接挂载 ConfigMap。Chart 不安装采集进程，也不修改已有 Prometheus／Alertmanager。配置完成后检查 `/targets` 中每个 Gateway 对应的 target 均为 UP，规则页已加载四条告警，并验证告警渠道能实际送达。
+将 ConfigMap 的 `prometheus.yaml` 中的 `scrape_configs` 合并到采集端的现有配置，并加载 `rules.yaml`。同 namespace 的独立采集端也可以把 ConfigMap 挂到 `/etc/hiroute-usage`，使用 `--config.file=/etc/hiroute-usage/prometheus.yaml`。跨 namespace 的采集端需要通过原有配置管理流程复制这两份配置，不能跨 namespace 直接挂载 ConfigMap。Chart 不安装采集进程，也不修改已有 Prometheus／Alertmanager。配置完成后检查 `/targets` 中每个 Gateway 对应的 target 均为 UP，规则页已加载五条告警，并验证告警渠道能实际送达。
 
 | 告警 | 判据 | 处理方向 |
 | --- | --- | --- |
-| `HiRouteUsageDropped` | 过去 5 分钟丢弃记录增加 | 查积压、内存上限和退出记录，按上游凭证对账 |
+| `HiRouteUsageProducerDropped` | 过去 5 分钟生产者队列出现新丢失 | 按通道检查执行、关联或原生续接的生产者队列，结合供应商记录核对缺口 |
+| `HiRouteUsageDropped` | 过去 5 分钟 Direct 队列丢弃记录增加 | 查积压、内存上限和退出记录，按上游凭证对账 |
 | `HiRouteUsageRejected` | 过去 5 分钟接收拒绝增加 | 查工作区、进程／配置确认及管理端日志 |
 | `HiRouteUsageBacklog` | 最旧记录超过 30 秒且队列非空，持续 2 分钟 | 查 Management／PG，替换 Pod 前先排空 |
 | `HiRouteUsageScrapeUnavailable` | 抓取失败、指标缺失或发现不到 target，持续 2 分钟 | 查监听、发现权限、网络和采集进程 |

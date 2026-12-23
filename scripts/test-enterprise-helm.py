@@ -370,10 +370,13 @@ class ChartTest(unittest.TestCase):
                                    "namespace": "monitoring"})
         rules = self.decode_yaml(config["rules.yaml"])["groups"][0]["rules"]
         self.assertEqual({rule["alert"] for rule in rules},
-                         {"HiRouteUsageDropped", "HiRouteUsageRejected",
+                         {"HiRouteUsageDropped", "HiRouteUsageProducerDropped", "HiRouteUsageRejected",
                           "HiRouteUsageBacklog", "HiRouteUsageScrapeUnavailable"})
         for rule in rules:
             self.assertIn(f'job="hiroute-usage-{NAMESPACE}"', rule["expr"])
+        producer = next(rule for rule in rules if rule["alert"] == "HiRouteUsageProducerDropped")
+        self.assertIn("increase(hiroute_usage_producer_dropped_total{", producer["expr"])
+        self.assertEqual(producer["labels"]["severity"], "critical")
         unavailable = next(rule for rule in rules if rule["alert"] == "HiRouteUsageScrapeUnavailable")
         self.assertIn("absent(up", unavailable["expr"])
         self.assertIn("unless on(job,instance)", unavailable["expr"])
