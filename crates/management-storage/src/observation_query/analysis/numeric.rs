@@ -14,6 +14,7 @@ use hiroute_domain::{
     ObservationReaderContext,
 };
 
+pub(in crate::observation_query) use write::reconcile_locked;
 pub(crate) use write::{reconcile, release};
 
 use hiroute_domain::{AnalysisModelV1, ObservationMetricCoverageV2, PriceValuationKindV1};

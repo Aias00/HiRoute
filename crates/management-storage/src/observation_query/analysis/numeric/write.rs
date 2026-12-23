@@ -45,6 +45,18 @@ pub(crate) async fn reconcile(
         return Err(Error::InvalidQuery);
     }
     ingest::lock(tx, workspace, epoch).await.map_err(storage)?;
+    reconcile_locked(tx, workspace, epoch, limit, now).await
+}
+
+/// Caller holds the metadata row FOR UPDATE (maintenance) or FOR NO KEY
+/// UPDATE (Direct projection) through the same commit as the source writes.
+pub(in crate::observation_query) async fn reconcile_locked(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    epoch: &str,
+    limit: u32,
+    now: i64,
+) -> Result<usize, Error> {
     let limit = limit.min(200);
     if limit == 0 {
         return Ok(0);

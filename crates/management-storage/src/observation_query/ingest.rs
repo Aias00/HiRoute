@@ -1,4 +1,4 @@
-//! Query indexes advance with the already-durable contiguous Tier 1 prefix.
+//! Query indexes and Direct events become visible at the same transaction commit.
 use super::*;
 use hiroute_control_protocol::v1::{UsageRecord, UsageStream};
 use hiroute_domain::*;
@@ -23,12 +23,33 @@ pub(crate) async fn enabled(
         .get::<_, Option<String>>(0)
         .is_some())
 }
-pub(crate) async fn lock(
+/// Writers share a deletion fence until commit. Retention and other owners
+/// still use FOR UPDATE, so erasure cannot interleave with event insertion.
+pub(crate) async fn begin_direct(
+    tx: &Transaction<'_>,
+    ws: &str,
+    epoch: &str,
+) -> Result<(), tokio_postgres::Error> {
+    ensure_meta(tx, ws, epoch).await?;
+    tx.query_one("SELECT revision FROM observation_query_meta WHERE workspace=$1 AND control_epoch=$2 FOR KEY SHARE",&[&ws,&epoch]).await?;
+    Ok(())
+}
+
+async fn ensure_meta(
     tx: &Transaction<'_>,
     ws: &str,
     epoch: &str,
 ) -> Result<(), tokio_postgres::Error> {
     tx.execute("INSERT INTO observation_query_meta(workspace,control_epoch) VALUES($1,$2) ON CONFLICT DO NOTHING",&[&ws,&epoch]).await?;
+    Ok(())
+}
+
+pub(crate) async fn lock(
+    tx: &Transaction<'_>,
+    ws: &str,
+    epoch: &str,
+) -> Result<(), tokio_postgres::Error> {
+    ensure_meta(tx, ws, epoch).await?;
     tx.query_one("SELECT revision FROM observation_query_meta WHERE workspace=$1 AND control_epoch=$2 FOR UPDATE",&[&ws,&epoch]).await?;
     Ok(())
 }
@@ -49,6 +70,11 @@ pub(crate) async fn refresh(
     if requests.is_empty() {
         return Ok(());
     }
+    // Only the projection tail needs a single commit order: sessions, turns,
+    // quality, numeric generations and native graphs span multiple requests.
+    // NO KEY UPDATE is compatible with the other writers' deletion fences.
+    // Never upgrade to FOR UPDATE here, including in nested maintenance.
+    tx.query_one("SELECT revision FROM observation_query_meta WHERE workspace=$1 AND control_epoch=$2 FOR NO KEY UPDATE",&[&ws,&epoch]).await?;
     let mut memberships = Vec::new();
     for request in requests {
         if retired(tx, ws, epoch, request).await? {
@@ -317,7 +343,7 @@ pub(crate) async fn refresh(
             .as_millis(),
     )
     .map_err(|_| crate::tier1::ReportError::DataLoss)?;
-    super::analysis::numeric::reconcile(tx, ws, epoch, 200, now)
+    super::analysis::numeric::reconcile_locked(tx, ws, epoch, 200, now)
         .await
         .map_err(|e| match e {
             Error::Corrupt => crate::tier1::ReportError::DataLoss,
