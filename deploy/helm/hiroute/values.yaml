@@ -1,5 +1,4 @@
-# One release per namespace. Start at database and enable serving only after Direct usage acceptance.
-phase: database
+# Fresh install: scripts/enterprise_helm_install.py manages phases and initialization.
 workspace: enterprise/main
 imagePullSecrets: []
 
@@ -20,14 +19,7 @@ postgresql:
   runtimeSecret: "" # password
   caConfigMap: "" # ca.pem
   poolMaxSize: 8
-  acquireTimeoutMs: 1000
-  connectTimeoutMs: 2000
   statementTimeoutMs: 10000
-
-bootstrap:
-  # Set a new run ID after any prerequisite stage has completed. Clear it after success.
-  runId: ""
-  activeDeadlineSeconds: 600
 
 management:
   image: ""
@@ -43,20 +35,11 @@ management:
   resources:
     requests: {cpu: 100m, memory: 256Mi}
     limits: {cpu: "2", memory: 1Gi}
-  tokenReviewCache:
-    # 0 disables positive TokenReview caching.
-    positiveTtlMs: 5000
-    capacity: 1024
-    # 0 disables reuse of the projected bearer token.
-    bearerRefreshMs: 1000
 
 gateway:
   image: ""
   imagePullPolicy: IfNotPresent
-  listenerWorkerThreads: 2 # HTTP listener workers per Gateway (1–255)
   replicas: 2
-  replaySizeLimit: 512Mi
-  contentSizeLimit: 512Mi
   resources:
     requests: {cpu: 100m, memory: 128Mi}
     limits: {cpu: "2", memory: 1Gi}

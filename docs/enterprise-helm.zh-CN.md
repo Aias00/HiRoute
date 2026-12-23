@@ -4,7 +4,7 @@
 
 ## 环境与输入
 
-- 使用 Helm 3.16+、Kubernetes 1.32+ 和支持同版本 API 的 kubectl。使用专用 namespace，每个 namespace 安装一个 release。部署身份需要创建 namespace 内对象及只允许 Management SA 执行 TokenReview 的 ClusterRole 和绑定。Gateway 仅获得显式投射的 Pod 绑定 Token。
+- 自动安装入口使用 Python 3.10+、Helm 3.16+、Kubernetes 1.32+ 和支持同版本 API 的 kubectl。使用专用 namespace，每个 namespace 安装一个 release。部署身份需要创建 namespace 内对象及只允许 Management SA 执行 TokenReview 的 ClusterRole 和绑定。Gateway 仅获得显式投射的 Pod 绑定 Token。
 - 按[镜像准备与核验](enterprise-container-images.zh-CN.md)提供同一候选提交的 Management、CLI、数据库工具、Console 和 Gateway。默认以 UID/GID 10001 运行 HiRoute 工作负载。确认该用户可读 Console 首页和所有静态资源，且层内包含清单使用的命令。用实际 registry digest 或已经核验并载入各节点的标签。可在 values 设置 `imagePullSecrets` 名称及镜像拉取策略。
 - 两个可调度 worker 用于验收双副本分布，调度器优先将 Gateway 分散到不同节点，部署后核对实际节点。PG 与 Management 使用支持 `ReadWriteOnce` 和 `fsGroup` 的独立专用卷。Gateway 的 replay 和 Content 使用相互隔离且有界的 `emptyDir`，不创建 Gateway PVC。
 - 随包示例使用仓库[锁定的 PostgreSQL 16.16 镜像](../contracts/management-postgres.v1.json)，平台为 Linux ARM64、发行版为 Alpine，设置 `postgresql.bundled.distribution: alpine`，PostgreSQL UID/GID 为 `70:70`。使用经核验的官方 Debian PostgreSQL 16.16 或更高 16.x 补丁镜像 digest 时，明确改为 `distribution: debian`，对应 `999:999`。Chart 不猜测镜像发行版；初始化容器在访问 TLS 材料和原数据目录前校验实际发行版、镜像内 postgres 账户及进程 UID/GID，任一不符就停止。镜像 digest、发行版与账户检查和实际初始化、重启验证都须通过。随包 PG 为单实例，跨节点存储恢复、备份与高可用需运维验收。
@@ -26,7 +26,7 @@
 
 Management 只挂载 PG 运行身份。迁移 Job 在引导后通过运行身份执行 probe。随包 PG 初始化容器以选定发行版的 PostgreSQL UID/GID 使用已有密码文件设置两种角色，通过私有 Unix socket 使用本地 peer 管理身份。在线 PG 的 HBA 将数据库与角色作为双引号字面标识符，仅允许专库的两个应用角色通过 TLS/SCRAM 登录。即使专库命名为 `all`，也不会扩展为所有数据库。Gateway 的容器既无 PG 配置也无 PG 密钥。
 
-以[随包 PG](../deploy/helm/hiroute/examples/bundled.yaml)或[外接 PG](../deploy/helm/hiroute/examples/external.yaml)之一为基础，加上[工作负载示例](../deploy/helm/hiroute/examples/workloads.yaml)和实际镜像、Secret 引用、endpoint 的部署 values。禁止同时填写两种 PG 配置。初次分配卷时设置 `postgresql.bundled.storage` 和 `management.storage` 的 `size` 及可选 `storageClassName`；外接 PG 的持久化由 DBA 管理。各服务的 `resources` 以及 Gateway 的 `replaySizeLimit`、`contentSizeLimit` 可按容量调整。已创建的持久卷由支持扩容的存储方逐卷扩容并核对绑定，不能通过更换 claim 名称代替数据迁移。
+以[随包 PG](../deploy/helm/hiroute/examples/bundled.yaml)或[外接 PG](../deploy/helm/hiroute/examples/external.yaml)之一为基础，加上[工作负载示例](../deploy/helm/hiroute/examples/workloads.yaml)和实际镜像、Secret 引用、endpoint 的部署 values。禁止同时填写两种 PG 配置。初次分配卷时设置 `postgresql.bundled.storage` 和 `management.storage` 的 `size` 及可选 `storageClassName`；外接 PG 的持久化由 DBA 管理。各服务的 `resources` 可按容量调整。Gateway 的 Replay 和 Content 临时目录各有 512 MiB 独立上限。已创建的持久卷由支持扩容的存储方逐卷扩容并核对绑定，不能通过更换 claim 名称代替数据迁移。
 
 ## 运行身份与 Redis 内容加密
 
@@ -51,60 +51,38 @@ redis:
 
 **已有数据的环境**先检查 Management 卷属主、共享 Redis 缓存与密钥。改变 UID 可能使管理卷不可读，变更加密模式或密钥会使旧缓存无法复用。在维护窗口先排空请求，按实际部署约束更新身份与密钥，并确认全部 Gateway 使用相同配置后再开放流量。Gateway 使用滚动更新，新模板在替换 Pod 后生效。
 
-## 一、先安装数据库，再运行引导 Job
+## 一、安装并初始化
 
-明确设置 `KUBE_CONTEXT`、`NS`、`PG_VALUES`、`SITE_VALUES` 和 `WORKSPACE`。先通过平台创建目标 namespace 和上述对象。下例从仓库根目录执行。部署 values 中保存工作区及两种实际镜像，默认 `phase: database`，且 `bootstrap.runId` 为空。整个过程由一个 Helm 部署执行器操作，保留每次的非机密 values 与 revision。
+在仓库根目录执行[新装脚本](../scripts/enterprise_helm_install.py)。使用一个预先准备好的专用 namespace，release 固定为 `hiroute`。将工作区 `workspace`、两份镜像引用和环境差异写入 `SITE_VALUES`。工作区默认为 `enterprise/main`。用 `PG_VALUES` 选择随包或外接 PG。下例按顺序合并三个文件，已合并成一份完整配置时只需一次 `-f`。
 
 ```sh
 set -eu
 umask 077
-: "${KUBE_CONTEXT:?}" "${NS:?}" "${WORKSPACE:?}" "${PG_VALUES:?}" "${SITE_VALUES:?}"
-export KUBE_CONTEXT NS WORKSPACE
+: "${KUBE_CONTEXT:?}" "${NS:?}" "${PG_VALUES:?}" "${SITE_VALUES:?}"
 CHART=deploy/helm/hiroute
 RELEASE=hiroute
 k() { kubectl --context "$KUBE_CONTEXT" -n "$NS" "$@"; }
 h() { helm --kube-context "$KUBE_CONTEXT" --namespace "$NS" "$@"; }
-with_values() { "$@" -f "$PG_VALUES" -f "$CHART/examples/workloads.yaml" -f "$SITE_VALUES" --set-string "workspace=$WORKSPACE"; }
-apply_phase() { with_values h upgrade "$RELEASE" "$CHART" "$@"; }
-
-with_values h install "$RELEASE" "$CHART" --set phase=database
-# 随包模式才执行这一条。应等待初始建库及主 PG 监听就绪。
-k rollout status deployment/hiroute-postgres --timeout=5m
-
-apply_phase --set phase=database --set-string bootstrap.runId=first
-k wait --for=condition=complete job/hiroute-bootstrap-first --timeout=10m
+deploy_hiroute() { python3 scripts/enterprise_helm_install.py --context "$KUBE_CONTEXT" -n "$NS" "$@"; }
+deploy_hiroute install -f "$PG_VALUES" -f "$CHART/examples/workloads.yaml" -f "$SITE_VALUES"
 ```
 
-外接模式首阶段只有连接配置。运行 Job 前确认目标库及 TLS 已就绪。Job 依次运行 `bootstrap-control`、`bootstrap-observation` 和运行身份 `probe`。保留 Job 状态与脱敏结果后再进入下一阶段。修复可重试错误后，用全新 `bootstrap.runId` 重跑相同引导。Job 有重试上限与截止时间。已成功的事务可重复执行，失败或不兼容标记需诊断。随包 PG 的初始化在同一卷的私有临时目录完成后才发布正式数据目录。若已有目录与建库标记不匹配，停止并保留原卷供检查。
+`install` 先离线渲染完整配置，检查最终服务所需的字段，不创建资源。随后安装数据库阶段并等待就绪，外接 PG 需由 DBA 事先准备好。引导 Job 依次执行 `bootstrap-control`、`bootstrap-observation` 和运行身份 `probe`。Helm 等待 Job 成功后才启动 Management。Job 名为 `hiroute-bootstrap-r<修订号>`，成功后下一次升级移除 Job 及其临时配置。默认执行时限为 600 秒。
 
-## 二、启动管理端并发布
+每个阶段失败都会停止后续操作。已创建的 release 和卷保留现场。用 `h history "$RELEASE"`、`k get jobs` 和 `k get pods` 定位失败阶段。不要重复安装或删卷重试。首次引导失败且已确认可以重试时，修复原因后按下方维护步骤重跑数据库引导。仅由一个执行者推进同一 release。后两步复用此次安装保存的 values，必须使用同一 Chart 版本。
 
-```sh
-apply_phase --set phase=management --set-string bootstrap.runId=""
-k rollout status deployment/hiroute-management --timeout=5m
-```
+## 二、发布模型和授权
 
 Management 的 Console 只在 Pod loopback 上监听。通过 [Console 转发、首次发布与员工授权](enterprise-kubernetes.zh-CN.md#首次启动顺序)操作，或使用同一容器内的 `hiroute` 与 `hiroute-management-db`。容器名为 `management`，CLI 工作目录为 `/state/project`，数据库运行配置为 `/run/pg-config/runtime.json`。真实打开 Console、验证登录和静态资源、保存 Native 来源与价格、发布 Plan，并为两次验收请求签发最小权限员工授权。TCP 探针只检查监听，实际 TLS、TokenReview 及发布在下一阶段验证。
 
-### TokenReview 缓存
-
-Management 默认缓存成功的 TokenReview 5 秒，最多保存 1024 个身份，并在 1 秒内复用投射的管理端令牌。可在 values 中调整 `management.tokenReviewCache`，其中 `positiveTtlMs` 和 `bearerRefreshMs` 设为 `0` 分别关闭成功结果缓存和令牌复用。允许范围为 `positiveTtlMs` 0–10000、`capacity` 1–65536、`bearerRefreshMs` 0–5000。
-
-```yaml
-management:
-  tokenReviewCache:
-    positiveTtlMs: 5000
-    capacity: 1024
-    bearerRefreshMs: 1000
-```
+Management 内置 TokenReview 正向缓存 5 秒，最多 1024 个身份，管理端投射令牌读取间隔 1 秒。拒绝和失败不缓存。PG 连接池获取超时固定为 1 秒，连接超时 2 秒。`postgresql.statementTimeoutMs` 仍可按数据库负载调整，默认 10000 毫秒。
 
 ## 三、启动 Gateway 并验证 Direct 用量
 
 保持客户端业务入口关闭，只允许受信运维逐 Pod 验收。`gateway` 阶段的 `hiroute-gateway` ClusterIP 使用关闭状态的流量 selector，此时没有匹配的 Pod。Gateway 是普通 Deployment，默认两个副本，使用滚动更新；可通过 `gateway.replicas` 调整副本数。
 
 ```sh
-apply_phase --set phase=gateway --set-string bootstrap.runId=""
-k rollout status deployment/hiroute-gateway --timeout=5m
+deploy_hiroute gateway
 k get pods -l app.kubernetes.io/name=hiroute-gateway -o wide
 ```
 
@@ -112,19 +90,30 @@ k get pods -l app.kubernetes.io/name=hiroute-gateway -o wide
 
 Gateway 自动异步上报用量，内存队列上限固定为 32 MiB、4096 批，无需在[部署配置](../deploy/helm/hiroute/examples/stateless.yaml)中设置。进程崩溃、缓冲耗尽以及关闭期间管理端不可达都可能丢失待投递用量。已经提交到 PG 的记录保持持久化和幂等语义；进程内队列不能提供跨进程重放保证。
 
-验收通过后切换到 `serving`。该阶段在 Pod 模板上设置 `hiroute.io/traffic: accepted`，Deployment 滚动替换后由 Service 自动选择 Ready Pod，后续正常替换也会继承该标签，无需手工修改 Pod。
+只有逐 Pod 的模型调用和账务验收通过后才能运行 `serve --accepted`。该参数是操作人对验收结果的确认。脚本会复核 release、两个 Deployment 的就绪状态和关闭中的 Service，但无法代替业务验收。该阶段在 Pod 模板上设置 `hiroute.io/traffic: accepted`，Deployment 滚动替换后由 Service 自动选择 Ready Pod，后续正常替换也会继承该标签，无需手工修改 Pod。
 
 ```sh
-apply_phase --set phase=serving
-k rollout status deployment/hiroute-gateway --timeout=5m
+deploy_hiroute serve --accepted
 k get endpointslices -l kubernetes.io/service-name=hiroute-gateway -o wide
 ```
 
 确认客户端 ClusterIP 指向预期 Ready 副本后开放外部入口。Service selector 只控制普通入口，集群访问策略还需限制绕过入口的 Pod 直连。
 
-### Gateway 监听线程
+### Gateway 资源
 
-`gateway.listenerWorkerThreads` 设置每个 Gateway 的 HTTP 监听线程数。默认 2，允许 1–255 的整数。默认值不增加启动参数，其他值传给 `--listener-worker-threads`，需使用支持该参数的镜像。修改 CPU limit 不会自动调整线程数；结合 CPU 占用和请求延迟调优。新值在滚动更新后的进程启动时生效。
+常规配置只需镜像、拉取策略、副本数和资源。此例沿用默认资源，可省略除镜像之外的字段。
+
+```yaml
+gateway:
+  image: registry.example.com/hiroute/gateway:qualified
+  imagePullPolicy: IfNotPresent
+  replicas: 2
+  resources:
+    requests: {cpu: 100m, memory: 128Mi}
+    limits: {cpu: "2", memory: 1Gi}
+```
+
+认证控制面模式在启动时用 Rust `available_parallelism()` 读取进程可用并行度，考虑操作系统可见的 CPU 限制，最多 255 个 HTTP 监听线程。探测失败回退到 2。CPU request 不是线程数。未设置 CPU limit 时可能使用节点可见并行度。资源变化后重启进程重新计算。
 
 ### 用量指标与 Prometheus 采集
 
@@ -156,9 +145,20 @@ monitoring:
 
 ## 升级、回滚与凭据轮换
 
+**从 Chart 0.3.x 迁移到 0.4.0** 时先检查自定义值。移除 `gateway.listenerWorkerThreads`、`gateway.replaySizeLimit`、`gateway.contentSizeLimit`、`management.tokenReviewCache`、`postgresql.acquireTimeoutMs`、`postgresql.connectTimeoutMs` 和 `bootstrap.runId`。旧字段会被 schema 拒绝。旧环境如果关闭了认证缓存或自定义过容量，请先评估新默认值。跨版本升级请传入核对后的完整 values 和明确的阶段，不要复用包含旧字段的 values。此次配置精简本身不需要迁移 PG 表。
+
+新装脚本自动管理阶段。直接使用 Helm 时，初装默认只准备数据库，升级须保留或明确传入 `phase`，以免意外撤下在用的服务。维护可使用 `phase=database|management|gateway|serving`、`bootstrap.enabled` 和 `bootstrap.activeDeadlineSeconds`。只有数据库阶段或暂停的 Management 可以引导。首次安装不能直接开流。下例仅用于首次数据库阶段失败后的重试，须先确认没有运行中的 Management、Gateway 或上一个引导任务。
+
+```sh
+h upgrade "$RELEASE" "$CHART" --reuse-values --set phase=database,bootstrap.enabled=true --wait --wait-for-jobs --timeout 15m
+h upgrade "$RELEASE" "$CHART" --reuse-values --set phase=management,bootstrap.enabled=false --wait --timeout 15m
+```
+
+已有工作区升级时按下列顺序操作。
+
 1. 保存匹配的旧镜像 digest、部署 values、PG 备份和 Management 持久卷信息。停止外部入流，切回 `phase=gateway` 并确认客户端 Service 无 endpoint。排空在途请求和 Direct 队列，核对 PG 回执；管理端不可达时不得把队列清空或 Pod 退出当作投递成功。
-2. 需要迁移时，先用一次独立 Helm upgrade 设置 `phase=gateway,management.paused=true`，且保持 `bootstrap.runId` 为空。等旧 Management Pod 和数据库会话全部退出，再用新候选 Management 镜像及全新的 `bootstrap.runId` 发起另一轮 upgrade。等 Job Complete 并复核运行身份 probe，以 Job 状态作为迁移关卡。
-3. 清空 runId 并恢复 Management，核对配置、TLS、发布和用量接收，再滚动更新 Gateway。重验新请求、对应 PG 事实和计费及 Ready 副本后切回 `serving`。变更阶段时继续使用经核对的其他配置。
+2. 需要迁移时，先用一次独立 Helm upgrade 设置 `phase=gateway,management.paused=true`，且保持 `bootstrap.enabled=false`。等旧 Management Pod 和数据库会话全部退出，再用新候选 Management 镜像及 `bootstrap.enabled=true` 发起另一轮 upgrade。等 Job Complete 并复核运行身份 probe，以 Job 状态作为迁移关卡。
+3. 设置 `bootstrap.enabled=false` 并恢复 Management，核对配置、TLS、发布和用量接收，再滚动更新 Gateway。重验新请求、对应 PG 事实和计费及 Ready 副本后切回 `serving`。变更阶段时继续使用经核对的其他配置。
 4. 回退镜像前，以运行身份执行[目标版本检查](management-postgres.md#roles-and-schema-bootstrap)，使用目标二进制的实际控制 schema 版本。Helm revision 不会回退 PG 或 Redis 数据。兼容性检查失败时维持停流，按[备份恢复手册](management-pg-recovery.md)协调恢复和重新授权。避免 Helm 自动回滚跨过迁移和开流步骤。
 
 已保留的 PG 卷不能只修改 `distribution` 来切换 Alpine 与 Debian。改变运行 UID/GID 前，先由数据库和存储所有者完成停写、备份与恢复核验，并明确迁移卷内属主及匹配镜像。发行版或账户校验失败时保留卷，不能删库重建。
@@ -177,10 +177,11 @@ PG 密码轮换须由 DBA/受控 PG 管理身份更新真实角色，并同步�
 
 ```sh
 python3 scripts/test-enterprise-helm.py
+python3 scripts/test-enterprise-helm-install.py
 helm lint deploy/helm/hiroute --strict --kube-version 1.32.0 \
   -f deploy/helm/hiroute/examples/bundled.yaml
 helm template hiroute deploy/helm/hiroute --namespace helm-review --kube-version 1.32.0 \
   -f deploy/helm/hiroute/examples/external.yaml
 ```
 
-正式验收需绑定候选源码 SHA、镜像 digest、Kubernetes/Helm 版本及目标架构。在独立新装环境分别覆盖随包及外接模式。记录两次不同 runId 的 bootstrap、非 root Console、错误 CA/同一角色等拒绝、Management/PG 持久卷与 Gateway 工作节点分布、TokenReview、gateway 阶段无客户端 endpoint、正常来源与额度、两台真实请求及对应 PG 用量与计费。另验收 Direct 队列上限、管理端短时不可达、优雅排空和进程替换后的丢失边界。随包模式另核对 PG 无明文或远程管理员访问，重启后保留数据库并探测运行身份。以升级和卸载留卷辅助验收。成功渲染不能替代这些产品证据。
+正式验收需绑定候选源码 SHA、镜像 digest、Kubernetes/Helm 版本及目标架构。在独立新装环境分别覆盖随包及外接模式。记录两个不同修订号的 bootstrap、非 root Console、错误 CA/同一角色等拒绝、Management/PG 持久卷与 Gateway 工作节点分布、TokenReview、gateway 阶段无客户端 endpoint、正常来源与额度、两台真实请求及对应 PG 用量与计费。另验收 Direct 队列上限、管理端短时不可达、优雅排空和进程替换后的丢失边界。随包模式另核对 PG 无明文或远程管理员访问，重启后保留数据库并探测运行身份。以升级和卸载留卷辅助验收。成功渲染不能替代这些产品证据。

@@ -1,4 +1,5 @@
-{{- if has .Values.phase (list "gateway" "serving") }}
+{{- $phase := .Values.phase | default "database" -}}
+{{- if has $phase (list "gateway" "serving") }}
 {{- $contentSecret := include "hiroute.redisContentSecret" . }}
 apiVersion: v1
 kind: ServiceAccount
@@ -16,7 +17,7 @@ spec:
   type: ClusterIP
   selector:
     app.kubernetes.io/name: hiroute-gateway
-    hiroute.io/traffic: {{ ternary "accepted" "closed" (eq .Values.phase "serving") }}
+    hiroute.io/traffic: {{ ternary "accepted" "closed" (eq $phase "serving") }}
   ports:
     - {name: http, port: 8317, targetPort: http}
 ---
@@ -35,7 +36,7 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: hiroute-gateway
-        {{- if eq .Values.phase "serving" }}
+        {{- if eq $phase "serving" }}
         hiroute.io/traffic: accepted
         {{- end }}
     spec:
@@ -66,10 +67,6 @@ spec:
             - gateway
             - --listen
             - 0.0.0.0:8317
-            {{- if ne (int (.Values.gateway.listenerWorkerThreads | default 2)) 2 }}
-            - --listener-worker-threads
-            - {{ .Values.gateway.listenerWorkerThreads | quote }}
-            {{- end }}
             - --control-plane
             - {{ printf "https://management.%s.svc:7443" .Release.Namespace | quote }}
             - --control-plane-ca-file
@@ -151,9 +148,9 @@ spec:
         - name: tmp
           emptyDir: {sizeLimit: 64Mi}
         - name: replay
-          emptyDir: {sizeLimit: {{ .Values.gateway.replaySizeLimit | quote }}}
+          emptyDir: {sizeLimit: 512Mi}
         - name: content
-          emptyDir: {sizeLimit: {{ .Values.gateway.contentSizeLimit | quote }}}
+          emptyDir: {sizeLimit: 512Mi}
         - name: control-identity
           projected:
             defaultMode: 0440

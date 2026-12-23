@@ -1,6 +1,10 @@
 {{- define "hiroute.validate" -}}
 {{- $pg := .Values.postgresql -}}
-{{- $phase := .Values.phase -}}
+{{- if and .Release.IsUpgrade (not .Values.phase) -}}
+  {{- fail "set an explicit phase on upgrade to avoid removing active workloads" -}}
+{{- end -}}
+{{- $phase := .Values.phase | default "database" -}}
+{{- $bootstrap := .Values.bootstrap | default dict -}}
 {{- $management := ne $phase "database" -}}
 {{- $gateway := has $phase (list "gateway" "serving") -}}
 {{- $monitoring := .Values.monitoring | default dict -}}
@@ -30,10 +34,10 @@
     {{- fail "set storageClassName only when creating a PostgreSQL PVC" -}}
   {{- end -}}
 {{- end -}}
-{{- if and .Values.bootstrap.runId $management (not .Values.management.paused) -}}
+{{- if and $bootstrap.enabled $management (not .Values.management.paused) -}}
   {{- fail "bootstrap requires the database phase or a paused Management deployment" -}}
 {{- end -}}
-{{- if or .Values.bootstrap.runId $management -}}
+{{- if or $bootstrap.enabled $management -}}
   {{- $_ := required "set management.image to the qualified management build" .Values.management.image -}}
 {{- end -}}
 {{- if $management -}}
@@ -125,8 +129,8 @@ resources:
 {{- $user := ternary $pg.migrationRole $pg.runtimeRole (eq .role "migration") -}}
 {{- dict "host" $host "port" $port "database" $pg.database "username" $user "schema" $pg.schema
     "password_file" (printf "/run/pg-%s/password" .role) "ca_file" "/run/pg-ca/ca.pem"
-    "pool_max_size" $pg.poolMaxSize "acquire_timeout_ms" $pg.acquireTimeoutMs
-    "connect_timeout_ms" $pg.connectTimeoutMs "statement_timeout_ms" $pg.statementTimeoutMs | mustToPrettyJson -}}
+    "pool_max_size" $pg.poolMaxSize "acquire_timeout_ms" 1000
+    "connect_timeout_ms" 2000 "statement_timeout_ms" $pg.statementTimeoutMs | mustToPrettyJson -}}
 {{- end -}}
 
 {{- define "hiroute.pgRuntimeVolumes" -}}

@@ -2,9 +2,9 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "type": "object",
   "additionalProperties": false,
-  "required": ["phase", "workspace", "imagePullSecrets", "postgresql", "bootstrap", "management", "gateway", "redis"],
+  "required": ["workspace", "imagePullSecrets", "postgresql", "management", "gateway", "redis"],
   "properties": {
-    "phase": {"enum": ["database", "management", "gateway", "serving"]},
+    "phase": {"enum": [null, "database", "management", "gateway", "serving"]},
     "workspace": {"type": "string", "maxLength": 128, "pattern": "^[A-Za-z0-9._][A-Za-z0-9._-]*(/[A-Za-z0-9._-]+)*$"},
     "imagePullSecrets": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/definitions/name"}},
     "securityContext": {
@@ -17,7 +17,7 @@
     "postgresql": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["mode", "external", "bundled", "database", "schema", "migrationRole", "runtimeRole", "migrationSecret", "runtimeSecret", "caConfigMap", "poolMaxSize", "acquireTimeoutMs", "connectTimeoutMs", "statementTimeoutMs"],
+      "required": ["mode", "external", "bundled", "database", "schema", "migrationRole", "runtimeRole", "migrationSecret", "runtimeSecret", "caConfigMap", "poolMaxSize", "statementTimeoutMs"],
       "properties": {
         "mode": {"enum": ["bundled", "external"]},
         "external": {
@@ -70,18 +70,15 @@
         "runtimeSecret": {"$ref": "#/definitions/optionalName"},
         "caConfigMap": {"$ref": "#/definitions/optionalName"},
         "poolMaxSize": {"type": "integer", "minimum": 1, "maximum": 2147483647},
-        "acquireTimeoutMs": {"type": "integer", "minimum": 1, "maximum": 2147483647},
-        "connectTimeoutMs": {"type": "integer", "minimum": 1, "maximum": 2147483647},
         "statementTimeoutMs": {"type": "integer", "minimum": 1, "maximum": 2147483647}
       }
     },
     "bootstrap": {
-      "type": "object",
+      "type": ["object", "null"],
       "additionalProperties": false,
-      "required": ["runId", "activeDeadlineSeconds"],
       "properties": {
-        "runId": {"type": "string", "maxLength": 40, "pattern": "^([a-z0-9]([a-z0-9-]*[a-z0-9])?)?$"},
-        "activeDeadlineSeconds": {"type": "integer", "minimum": 1, "maximum": 2147483647}
+        "enabled": {"type": ["boolean", "null"]},
+        "activeDeadlineSeconds": {"type": ["integer", "null"], "minimum": 1, "maximum": 2147483647}
       }
     },
     "management": {
@@ -96,29 +93,17 @@
         "caConfigMap": {"$ref": "#/definitions/optionalName"},
         "rootsSecret": {"$ref": "#/definitions/optionalName"},
         "storage": {"$ref": "#/definitions/storage"},
-        "resources": {"$ref": "#/definitions/resources"},
-        "tokenReviewCache": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "positiveTtlMs": {"type": "integer", "minimum": 0, "maximum": 10000},
-            "capacity": {"type": "integer", "minimum": 1, "maximum": 65536},
-            "bearerRefreshMs": {"type": "integer", "minimum": 0, "maximum": 5000}
-          }
-        }
+        "resources": {"$ref": "#/definitions/resources"}
       }
     },
     "gateway": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["image", "imagePullPolicy", "replaySizeLimit", "contentSizeLimit", "resources"],
+      "required": ["image", "imagePullPolicy", "resources"],
       "properties": {
         "image": {"$ref": "#/definitions/appImage"},
         "imagePullPolicy": {"$ref": "#/definitions/pullPolicy"},
-        "listenerWorkerThreads": {"type": "integer", "minimum": 1, "maximum": 255},
         "replicas": {"type": "integer", "minimum": 1, "maximum": 2147483647},
-        "replaySizeLimit": {"$ref": "#/definitions/capacity"},
-        "contentSizeLimit": {"$ref": "#/definitions/capacity"},
         "resources": {"$ref": "#/definitions/resources"}
       }
     },

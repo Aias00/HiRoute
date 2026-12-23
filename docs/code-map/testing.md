@@ -870,6 +870,9 @@ passwords/DSNs outside public diagnostics. See [commands and evidence limits](..
 [Management Tier 1 commit cases](../../crates/management-storage/tests/tier1_postgres.rs)
 use isolated PostgreSQL to test overlapping event writes, atomic projection
 visibility, a queued eraser, tombstone fencing, sparse receipts and replay.
+[Helm rendering](../../scripts/test-enterprise-helm.py) covers revision-scoped bootstrap,
+fixed runtime defaults and staged traffic. [Install flow tests](../../scripts/test-enterprise-helm-install.py)
+check command ordering and refusal paths without cluster writes.
 [Prometheus rule cases](../../deploy/helm/hiroute/tests/usage-rules.test.yaml)
 exercise the [optional Direct monitor](../../deploy/helm/hiroute/templates/usage-monitoring.yaml).
 Check discovery against actual Pod UIDs separately from these synthetic samples.

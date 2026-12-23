@@ -733,9 +733,10 @@ Build this entry with `cargo build --locked -p hiroute-gateway --bin hirouted`.
 The Gateway package and the product daemon both produce a binary named
 `hirouted`, so identify the package when preparing a deployment. This entry
 accepts `--role gateway` and defaults to `--listen 127.0.0.1:8317`.
-`--listener-worker-threads N` selects 1–255 HTTP listener workers at startup
-(default 2). The count does not change automatically with CPU limits or cap
-the number of concurrent requests. Tune it against measured CPU and latency.
+Authenticated control-plane startup sizes HTTP workers from the CPU parallelism
+visible to the process, capped at 255. File mode and failed CPU discovery use
+two workers. The standalone CLI still accepts `--listener-worker-threads N`
+(1–255) as an explicit override. Restart after changing CPU limits.
 [main.rs](src/main.rs) selects one configuration source before starting the
 listener and prints `gateway configuration source: files`, `fixture` or
 `control-plane` to stderr.
@@ -858,6 +859,7 @@ The integrated management process supplies TokenReview and PG-backed renewal.
 使用 `cargo build --locked -p hiroute-gateway --bin hirouted` 构建此入口。
 Gateway 包与产品 daemon 都生成名为 `hirouted` 的二进制，部署时须核对构建包。
 此入口接受 `--role gateway`，监听默认值为 `127.0.0.1:8317`。
+认证控制面模式启动时按可用 CPU 并行度选择监听线程数，最多 255。文件模式或探测失败时使用 2 个线程。独立 CLI 仍允许通过 `--listener-worker-threads N` 显式覆盖（1–255）。
 `main.rs` 在监听前选定配置来源，并向 stderr 输出
 `gateway configuration source: files`、`fixture` 或 `control-plane`。
 

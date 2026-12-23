@@ -217,33 +217,98 @@ class ChartTest(unittest.TestCase):
         self.assertIn('GRANT CONNECT ON DATABASE :"db" TO :"migration", :"runtime";',
                       provision["postgres-roles.sql"])
 
+    def render_bootstrap_revision(self, revision, *args):
+        # helm template fixes Release.Revision at 1. Inject a later revision into
+        # a disposable copy to exercise Helm upgrade naming and volume references.
+        with tempfile.TemporaryDirectory(prefix="hiroute-revision-") as directory:
+            chart = Path(directory) / "chart"
+            shutil.copytree(CHART, chart)
+            bootstrap = chart / "templates/bootstrap.yaml"
+            bootstrap.write_text('{{- $_ := set .Release "Revision" ' + str(revision) + ' -}}\n' +
+                                 bootstrap.read_text())
+            manifest = self.success(self.helm("template", "hiroute", chart, "--is-upgrade",
+                                             "--namespace", NAMESPACE, *args))
+            return self.decode(manifest, NAMESPACE)
+
     def test_repeatable_bootstrap_and_external_routing(self):
         for mode, host in (("bundled", f"hiroute-postgres.{NAMESPACE}.svc"),
                            ("external", "postgres.example.internal")):
             with self.subTest(mode=mode):
                 phases = self.values(mode, "workloads") + list(IMAGES)
-                first = self.render(*phases, "--set-string", "bootstrap.runId=first")
-                repeat = self.render(*phases, "--is-upgrade", "--set-string", "bootstrap.runId=retry")
-                spec = pod(first["Job", "hiroute-bootstrap-first"])
+                first = self.render(*phases, "--set", "bootstrap.enabled=true")
+                repeat = self.render_bootstrap_revision(2, *phases, "--set", "phase=database,bootstrap.enabled=true")
+                again = self.render_bootstrap_revision(3, *phases, "--set", "phase=database,bootstrap.enabled=true")
+                self.assertEqual(first, self.render(*phases, "--set", "bootstrap.enabled=true"))
+                for revision, rendered in ((1, first), (2, repeat), (3, again)):
+                    name = f"hiroute-bootstrap-r{revision}"
+                    migration_name = f"hiroute-pg-migration-config-r{revision}"
+                    self.assertIn(("Job", name), rendered)
+                    self.assertIn(("ConfigMap", migration_name), rendered)
+                    self.assertEqual(sum(kind == "Job" for kind, _ in rendered), 1)
+                    self.assertEqual(by_name(pod(rendered["Job", name])["volumes"])
+                                     ["pg-migration-config"]["configMap"]["name"], migration_name)
+                spec = pod(first["Job", "hiroute-bootstrap-r1"])
+                self.assertEqual(first["Job", "hiroute-bootstrap-r1"]["spec"]["activeDeadlineSeconds"], 600)
                 self.assert_hardened(spec, 10001)
                 self.assertFalse(spec["automountServiceAccountToken"])
-                self.assertIn(("Job", "hiroute-bootstrap-retry"), repeat)
-                self.assertNotIn(("Job", "hiroute-bootstrap-first"), repeat)
                 self.assertNotIn(("Deployment", "hiroute-management"), first)
                 steps = spec["containers"][0]["command"][-1]
                 self.assertLess(steps.index("bootstrap-control"), steps.index("bootstrap-observation"))
                 self.assertLess(steps.index("bootstrap-observation"), steps.index("runtime.json probe"))
                 runtime = json.loads(first["ConfigMap", "hiroute-pg-runtime-config"]["data"]["runtime.json"])
-                migration = json.loads(first["ConfigMap", "hiroute-pg-migration-config-first"]["data"]["migration.json"])
+                migration = json.loads(first["ConfigMap", "hiroute-pg-migration-config-r1"]["data"]["migration.json"])
                 for config, role in [(runtime, "runtime"), (migration, "migration")]:
                     self.assertEqual(config["host"], host)
                     self.assertEqual(config["port"], 5432)
                     self.assertEqual(config["username"], f"hiroute_{role}")
                     self.assertEqual(config["password_file"], f"/run/pg-{role}/password")
                     self.assertEqual(config["ca_file"], "/run/pg-ca/ca.pem")
+                    self.assertEqual(config["acquire_timeout_ms"], 1000)
+                    self.assertEqual(config["connect_timeout_ms"], 2000)
                 if mode == "external":
                     self.assertTrue(all("hiroute-postgres" not in name for _, name in first))
                 self.assert_no_secret_documents(first)
+
+    def test_phase_and_bootstrap_advanced_defaults_and_nulls(self):
+        base = self.values("external", "workloads") + list(IMAGES)
+        source = CHART.joinpath("values.yaml").read_text()
+        self.assertNotIn("\nphase:", source)
+        self.assertNotIn("\nbootstrap:", source)
+        default = self.render(*base)
+        self.assertNotIn(("Deployment", "hiroute-management"), default)
+        self.assertFalse(any(kind == "Job" or name.startswith("hiroute-pg-migration-config-")
+                             for kind, name in default))
+        for setting in ("phase=null", "bootstrap=null", "bootstrap.enabled=false",
+                        "bootstrap.enabled=null", "phase=database"):
+            with self.subTest(setting=setting):
+                self.assertEqual(default, self.render(*base, "--set", setting))
+        self.assertEqual(default, self.render(*base, "--set-json", "bootstrap={}"))
+        self.assertEqual(default, self.render(*base, "--is-upgrade", "--set", "phase=database"))
+        for extra in ([], ["--set", "phase=null"]):
+            self.assert_chart_error(self.template(*base, "--is-upgrade", *extra),
+                                    "explicit phase on upgrade")
+        self.assert_chart_error(self.template(*base, "--set", "bootstrap.runId=old"),
+                                "Additional property runId")
+        for setting in ("bootstrap.enabled=true,bootstrap.activeDeadlineSeconds=null",
+                        "bootstrap.enabled=true"):
+            enabled = self.render(*base, "--set", setting)
+            self.assertEqual(enabled["Job", "hiroute-bootstrap-r1"]["spec"]["activeDeadlineSeconds"], 600)
+        custom = self.render(*base, "--set", "bootstrap.enabled=true,bootstrap.activeDeadlineSeconds=900")
+        self.assertEqual(custom["Job", "hiroute-bootstrap-r1"]["spec"]["activeDeadlineSeconds"], 900)
+        for phase in ("management", "gateway", "serving"):
+            with self.subTest(phase=phase):
+                self.assert_chart_error(self.template(*base, "--is-upgrade", "--set",
+                                        f"phase={phase},bootstrap.enabled=true"), "paused Management")
+        self.assert_chart_error(self.template(*base, "--is-upgrade", "--set",
+                                "phase=serving,management.paused=true,bootstrap.enabled=true"),
+                                "serving requires active Management")
+        paused = self.render(*base, "--is-upgrade", "--set",
+                             "phase=management,management.paused=true,bootstrap.enabled=true")
+        self.assertEqual(paused["Deployment", "hiroute-management"]["spec"]["replicas"], 0)
+        self.assertIn(("Job", "hiroute-bootstrap-r1"), paused)
+        for setting in ("bootstrap.activeDeadlineSeconds=0",
+                        "bootstrap.enabled=invalid", "phase=unknown", "phase="):
+            self.assertNotEqual(self.template(*base, "--set", setting).returncode, 0)
 
     def test_usage_scrape_port_is_automatic_and_never_changes_service_routing(self):
         base = self.values("external", "workloads") + list(IMAGES) + [
@@ -390,65 +455,31 @@ class ChartTest(unittest.TestCase):
                          [{"apiGroups": ["authentication.k8s.io"], "resources": ["tokenreviews"],
                            "verbs": ["create"]}])
 
-    def test_management_token_review_cache_defaults_zero_and_bounds(self):
+    def test_internal_runtime_settings_are_owned_by_the_binaries(self):
         base = self.values("external", "workloads") + list(IMAGES) + [
             "--is-upgrade", "--set", "phase=gateway"]
-        config = ("ConfigMap", "hiroute-management-config")
-
-        default = json.loads(self.render(*base)[config]["data"]["sync.json"])
-        self.assertEqual(default["token_review_cache"], {
-            "positive_ttl_ms": 5000, "capacity": 1024, "bearer_refresh_ms": 1000,
-        })
-
-        zero = json.loads(self.render(
-            *base, "--set",
-            "management.tokenReviewCache.positiveTtlMs=0,"
-            "management.tokenReviewCache.bearerRefreshMs=0")[config]["data"]["sync.json"])
-        self.assertEqual(zero["token_review_cache"], {
-            "positive_ttl_ms": 0, "capacity": 1024, "bearer_refresh_ms": 0,
-        })
-
-        custom = json.loads(self.render(
-            *base, "--set",
-            "management.tokenReviewCache.positiveTtlMs=10000,"
-            "management.tokenReviewCache.capacity=65536,"
-            "management.tokenReviewCache.bearerRefreshMs=5000")[config]["data"]["sync.json"])
-        self.assertEqual(custom["token_review_cache"], {
-            "positive_ttl_ms": 10000, "capacity": 65536, "bearer_refresh_ms": 5000,
-        })
-
-        missing_object = json.loads(self.render(
-            *base, "--set", "management.tokenReviewCache=null")[config]["data"]["sync.json"])
-        self.assertEqual(missing_object["token_review_cache"], default["token_review_cache"])
-
-        missing_fields = json.loads(self.render(
-            *base, "--set-json", "management.tokenReviewCache={}")[config]["data"]["sync.json"])
-        self.assertEqual(missing_fields["token_review_cache"], default["token_review_cache"])
-
-        invalid = [
-            ("positiveTtlMs", 10001), ("positiveTtlMs", -1),
-            ("capacity", 0), ("capacity", 65537), ("capacity", -1),
-            ("bearerRefreshMs", 5001), ("bearerRefreshMs", -1),
-        ]
-        for key, value in invalid:
-            with self.subTest(key=key, value=value):
-                result = self.template(*base, "--set", f"management.tokenReviewCache.{key}={value}")
-                self.assert_chart_error(result, f"management.tokenReviewCache.{key}")
-        unknown = self.template(*base, "--set", "management.tokenReviewCache.unknown=true")
-        self.assert_chart_error(unknown, "Additional property unknown")
-
-    def test_gateway_listener_worker_threads(self):
-        for values, kind in [(("external", "workloads"), "Deployment"), (("external", "stateless"), "Deployment")]:
-            base = self.values(*values) + list(IMAGES) + ["--is-upgrade", "--set", "phase=gateway"]
-            original = self.render(*base)[kind, "hiroute-gateway"]
-            self.assertNotIn("--listener-worker-threads", pod(original)["containers"][0]["args"])
-            custom = self.render(*base, "--set", "gateway.listenerWorkerThreads=4")[kind, "hiroute-gateway"]
-            args = pod(custom)["containers"][0]["args"]
-            self.assertEqual(args[args.index("--listener-worker-threads") + 1], "4")
-            for invalid in ("0", "256", "0.5"):
-                result = self.template(*base, "--set", f"gateway.listenerWorkerThreads={invalid}")
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("listenerWorkerThreads", result.stderr)
+        rendered = self.render(*base)
+        config = json.loads(rendered["ConfigMap", "hiroute-management-config"]["data"]["sync.json"])
+        self.assertNotIn("token_review_cache", config)
+        gateway = pod(rendered["Deployment", "hiroute-gateway"])
+        self.assertNotIn("--listener-worker-threads", gateway["containers"][0]["args"])
+        for volume in ("replay", "content"):
+            self.assertEqual(by_name(gateway["volumes"])[volume]["emptyDir"]["sizeLimit"], "512Mi")
+        for removed, value in (("gateway.listenerWorkerThreads", "4"),
+                               ("gateway.replaySizeLimit", "1Gi"),
+                               ("gateway.contentSizeLimit", "1Gi"),
+                               ("management.tokenReviewCache.positiveTtlMs", "5000"),
+                               ("management.tokenReviewCache", "{}"),
+                               ("postgresql.acquireTimeoutMs", "1000"),
+                               ("postgresql.connectTimeoutMs", "2000")):
+            with self.subTest(removed=removed):
+                self.assert_chart_error(self.template(*base, "--set", f"{removed}={value}"),
+                                        f"Additional property {removed.split('.')[1]}")
+        configured = self.render(*base, "--set", "postgresql.statementTimeoutMs=30000")
+        pg = json.loads(configured["ConfigMap", "hiroute-pg-runtime-config"]["data"]["runtime.json"])
+        self.assertEqual(pg["statement_timeout_ms"], 30000)
+        self.assertEqual(pg["acquire_timeout_ms"], 1000)
+        self.assertEqual(pg["connect_timeout_ms"], 2000)
 
     def test_stateless_direct_usage_deployment(self):
         base = self.values("external", "stateless") + list(IMAGES) + [
@@ -488,8 +519,8 @@ class ChartTest(unittest.TestCase):
             base = self.values(mode, "workloads") + list(IMAGES)
             for nonroot in (True, False):
                 identity = f"securityContext.runAsNonRoot={str(nonroot).lower()}"
-                job = self.render(*base, "--set", f"bootstrap.runId=identity,{identity}")
-                bootstrap = pod(job["Job", "hiroute-bootstrap-identity"])
+                job = self.render(*base, "--set", f"bootstrap.enabled=true,{identity}")
+                bootstrap = pod(job["Job", "hiroute-bootstrap-r1"])
                 for encrypted in (False, True):
                     with self.subTest(pg=mode, nonroot=nonroot, encrypted=encrypted):
                         # A stored new-style Secret name alone must never enable history encryption.
@@ -552,14 +583,14 @@ class ChartTest(unittest.TestCase):
         base = self.values("bundled", "workloads") + list(IMAGES)
         stage = self.render(*base, "--is-upgrade", "--set",
                             "phase=gateway,management.paused=true",
-                            "--set-string", "bootstrap.runId=upgrade-1",
+                            "--set", "bootstrap.enabled=true",
                             "--set", "postgresql.bundled.storage.existingClaim=held-db,"
                                      "management.storage.existingClaim=held-management",
                             namespace="other-namespace")
         self.assertFalse(any(kind == "PersistentVolumeClaim" for kind, _ in stage))
         self.assertEqual(stage["Deployment", "hiroute-management"]["spec"]["replicas"], 0)
         self.assertEqual(stage["Deployment", "hiroute-gateway"]["spec"]["replicas"], 2)
-        self.assertIn(("Job", "hiroute-bootstrap-upgrade-1"), stage)
+        self.assertIn(("Job", "hiroute-bootstrap-r1"), stage)
         for deploy, volume, claim in [("hiroute-postgres", "data", "held-db"),
                                       ("hiroute-management", "state", "held-management")]:
             volumes = by_name(pod(stage["Deployment", deploy])["volumes"])
@@ -598,7 +629,7 @@ class ChartTest(unittest.TestCase):
              "postgresql.external"),
             ("inline password", base + ["--set", "postgresql.password=forbidden-inline-input"],
              "Additional property password"),
-            ("bootstrap beside Management", base + ["--set", "phase=management,bootstrap.runId=next"],
+            ("bootstrap beside Management", base + ["--set", "phase=management,bootstrap.enabled=true"],
              "paused Management"),
             ("serving on fresh install", base + ["--set", "phase=serving"],
              "upgrade after staged acceptance"),

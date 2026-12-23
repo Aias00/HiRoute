@@ -1,3 +1,4 @@
+{{- $bootstrap := .Values.bootstrap | default dict -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -6,12 +7,12 @@ metadata:
 data:
   runtime.json: |
     {{- include "hiroute.pgConfig" (dict "root" . "role" "runtime") | nindent 4 }}
-{{- with .Values.bootstrap.runId }}
+{{- if $bootstrap.enabled }}
 ---
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: hiroute-pg-migration-config-{{ . }}
+  name: hiroute-pg-migration-config-r{{ $.Release.Revision }}
   namespace: {{ $.Release.Namespace | quote }}
 data:
   migration.json: |
@@ -20,11 +21,11 @@ data:
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: hiroute-bootstrap-{{ . }}
+  name: hiroute-bootstrap-r{{ $.Release.Revision }}
   namespace: {{ $.Release.Namespace | quote }}
 spec:
   backoffLimit: 3
-  activeDeadlineSeconds: {{ $.Values.bootstrap.activeDeadlineSeconds }}
+  activeDeadlineSeconds: {{ $bootstrap.activeDeadlineSeconds | default 600 }}
   template:
     spec:
       restartPolicy: Never
@@ -62,5 +63,5 @@ spec:
             defaultMode: 0440
             items: [{key: password, path: password}]
         - name: pg-migration-config
-          configMap: {name: hiroute-pg-migration-config-{{ . }}}
+          configMap: {name: hiroute-pg-migration-config-r{{ $.Release.Revision }}}
 {{- end }}
