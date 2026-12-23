@@ -110,7 +110,7 @@ k get pods -l app.kubernetes.io/name=hiroute-gateway -o wide
 
 核对两个实际 Ready Pod 及其节点分布。分别对这两个 Pod 端口转发并发送受控授权模型请求，按同一 request ID 核对实际发布 digest、上游结果和管理端 PostgreSQL 事实、计费及回执。验收会产生真实供应商费用；缺少价格时保留未知费用。HTTP 成功、TCP 探针和 Ready 状态均不能代替这些记录。管理端同时启用 managed Tier 2 接收，正文采集仍由工作区策略决定，新工作区默认为 OFF。
 
-每个 Gateway 使用有界内存队列异步投递用量，默认上限为 32 MiB 和 4096 个批次。可通过 `gateway.directUsage.maxBufferBytes` 和 `gateway.directUsage.maxBufferBatches` 按预期突发量调整；[无状态示例](../deploy/helm/hiroute/examples/stateless.yaml)展示这些参数。进程崩溃、缓冲耗尽以及关闭期间管理端不可达都可能丢失待投递用量。已经提交到 PG 的记录保持持久化和幂等语义；进程内队列不能提供跨进程重放保证。
+Gateway 自动异步上报用量，内存队列上限固定为 32 MiB、4096 批，无需在[部署配置](../deploy/helm/hiroute/examples/stateless.yaml)中设置。进程崩溃、缓冲耗尽以及关闭期间管理端不可达都可能丢失待投递用量。已经提交到 PG 的记录保持持久化和幂等语义；进程内队列不能提供跨进程重放保证。
 
 验收通过后切换到 `serving`。该阶段在 Pod 模板上设置 `hiroute.io/traffic: accepted`，Deployment 滚动替换后由 Service 自动选择 Ready Pod，后续正常替换也会继承该标签，无需手工修改 Pod。
 
@@ -126,23 +126,22 @@ k get endpointslices -l kubernetes.io/service-name=hiroute-gateway -o wide
 
 `gateway.listenerWorkerThreads` 设置每个 Gateway 的 HTTP 监听线程数。默认 2，允许 1–255 的整数。默认值不增加启动参数，其他值传给 `--listener-worker-threads`，需使用支持该参数的镜像。修改 CPU limit 不会自动调整线程数；结合 CPU 占用和请求延迟调优。新值在滚动更新后的进程启动时生效。
 
-### 可选的 Direct 用量指标
+### 用量指标与 Prometheus 采集
 
-`gateway.directUsage.metricsPort` 默认值为 `0`，不会创建监听。启用前核实网络策略实际生效，只允许可信采集端连接。设置为 `9090` 时，Gateway 通过独立的 `0.0.0.0:9090` 提供无认证的 `GET /metrics`。可选择 1024–65535 中除业务端口 8317 外的端口。Chart 增加名为 `usage-metrics` 的容器端口，业务 Service 保持原端口。采集端按 Pod 发现该端口，保留 `namespace`、`pod`、`pod_uid` 和 `instance` 标签。
+认证控制面模式下，每个 Gateway Pod 自动在 `0.0.0.0:9317` 提供 `GET /metrics`。该端口名为 `usage-metrics`，业务 Service 只开放 8317。指标端口无需认证，部署前应通过有效的网络策略限制访问来源，只允许可信采集端连接。即使未启用下方的采集配置，也要保护 9317。按 Pod 发现时保留 `namespace`、`pod`、`pod_uid` 和 `instance` 标签。
 
 观察 `hiroute_usage_queue_batches`、`hiroute_usage_queue_bytes`、`hiroute_usage_oldest_batch_age_seconds`、`hiroute_usage_retries_total`、`hiroute_usage_rejected_total`、`hiroute_usage_dropped_total` 和 `hiroute_usage_last_ack_timestamp_seconds`。这些指标与同 ID 的 PG 记录共同用于确认投递情况，不能将空队列单独解释为没有丢失。
 
-启用 `gateway.directUsage.monitoring.enabled` 后，Chart 生成 `hiroute-usage-monitor` ConfigMap 和仅允许读取本 namespace Pod 的 Role／RoleBinding。指定已有 Prometheus 的 ServiceAccount 与 namespace，无需安装额外 CRD。
+可选的顶层 `monitoring` 默认关闭。启用后，Chart 在 `gateway` 和 `serving` 阶段生成 `hiroute-usage-monitor` ConfigMap 和限当前 namespace 的 Pod 发现权限，供已有 Prometheus 使用。这个开关只控制采集配置和授权，用量上报及指标监听始终运行。
 
 ```yaml
-gateway:
-  directUsage:
-    metricsPort: 9090
-    monitoring:
-      enabled: true
-      serviceAccount: prometheus
-      namespace: monitoring
+monitoring:
+  enabled: true
+  serviceAccount: prometheus
+  namespace: monitoring
 ```
+
+**从旧版配置迁移到 Chart 0.3.0**　将原 `gateway.directUsage.monitoring` 的三个值移到顶层 `monitoring`。删除整个 `gateway.directUsage`，包括 `metricsPort`、`maxBufferBytes` 和 `maxBufferBatches`。原来未配置采集时可省略顶层 `monitoring`。旧分组会被 schema 拒绝。升级时传入完整的更新后 values 文件，避免 `--reuse-values` 带回旧字段。同步更新镜像和清单，调整写死端口的采集任务及网络策略。使用具名端口发现的任务可在滚动期间跟随每个 Pod 的实际端口。回滚时一并恢复匹配的旧版配置及镜像。
 
 将 ConfigMap 的 `prometheus.yaml` 中的 `scrape_configs` 合并到采集端的现有配置，并加载 `rules.yaml`。同 namespace 的独立采集端也可以把 ConfigMap 挂到 `/etc/hiroute-usage`，使用 `--config.file=/etc/hiroute-usage/prometheus.yaml`。跨 namespace 的采集端需要通过原有配置管理流程复制这两份配置，不能跨 namespace 直接挂载 ConfigMap。Chart 不安装采集进程，也不修改已有 Prometheus／Alertmanager。配置完成后检查 `/targets` 中每个 Gateway 对应的 target 均为 UP，规则页已加载四条告警，并验证告警渠道能实际送达。
 

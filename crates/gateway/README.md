@@ -1200,15 +1200,19 @@ its existing identity defaults.
 
 Authenticated Gateways send Tier 1 execution facts,
 run relations, and native continuation evidence to Management over the same gRPC
-channel as SyncConfig. Set `--usage-buffer-max-bytes` (default 33,554,432) and
-`--usage-buffer-max-batches` (default 4,096) to tune the volatile backlog.
+channel as SyncConfig. The built-in queue holds up to 32 MiB and 4,096 batches.
 An extended outage can evict queued batches. Process termination can lose
 unacknowledged batches. The optional Tier 2 Content directory still requires
 its own private mount disjoint from Replay.
 
-Add `--usage-metrics-listen 127.0.0.1:9090` for a dedicated private `GET /metrics`
-endpoint with queue size, oldest batch age, retries, rejections, drops, and the
-last ACK time. Restrict access before binding a Pod address. On SIGTERM or
+Authenticated control-plane startup also binds `GET /metrics` on the model
+listener's IP address at fixed port 9317. It exposes queue size, oldest batch
+age, retries, rejections, drops and last ACK time. Restrict this unauthenticated
+port to trusted collectors. A bind conflict fails startup. File mode leaves
+the port alone. Remove the former usage buffer and metrics flags before
+upgrading. See [deployment migration](../../docs/enterprise-helm.zh-CN.md#用量指标与-prometheus-采集).
+
+On SIGTERM or
 Ctrl-C the Gateway finishes admitted requests, then gives direct reports five
 seconds to drain. Stderr records `direct_usage=flushed` or
 `direct_usage=dropped:<record count>`.
@@ -1223,12 +1227,14 @@ seconds to drain. Stderr records `direct_usage=flushed` or
 ### 企业 Tier 1 用量直报
 
 认证控制面通过 SyncConfig 共用的 gRPC 通道发送
-执行事实、运行关系和原生续接证据。可用 `--usage-buffer-max-bytes`（默认
-33,554,432 字节）与 `--usage-buffer-max-batches`（默认 4,096 批）调节内存上限。
+执行事实、运行关系和原生续接证据。队列上限固定为 32 MiB 和 4096 批。
 持续故障可能导致排队批次被逐出，进程终止可能丢失尚未确认的批次。可选的 Tier 2
 Content 仍须使用与 Replay 隔离的私有挂载。
 
-`--usage-metrics-listen 127.0.0.1:9090` 提供独立的私有 `GET /metrics` 端点，
-包含积压大小、最早批次年龄、重试、拒绝、丢弃及最后确认时间。绑定 Pod 地址前须限制访问。
+认证控制面模式自动在业务监听地址的 9317 端口提供独立的 `GET /metrics`，
+包含积压大小、最早批次年龄、重试、拒绝、丢弃及最后确认时间。该端口无需认证，
+应限制为可信采集端可访问。端口占用会导致启动失败。文件模式不占用该端口。
+升级前删除旧的用量队列与指标参数，参见[部署迁移](../../docs/enterprise-helm.zh-CN.md#用量指标与-prometheus-采集)。
+
 收到 SIGTERM 或 Ctrl-C 时，先等待已接收请求结束，再为直报留出五秒排空窗口。
 stderr 记录 `direct_usage=flushed` 或 `direct_usage=dropped:<记录数>`。

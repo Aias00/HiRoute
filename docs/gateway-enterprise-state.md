@@ -52,7 +52,11 @@ eviction; it does not make pending observations durable.
 
 ## Private delivery metrics
 
-Configure `--usage-metrics-listen` on a private interface and scrape `GET /metrics`.
+The authenticated Gateway automatically serves `GET /metrics` on port 9317
+on the same bind address as its model listener. A loopback bind stays local.
+In Kubernetes, allow only trusted scrapers to reach this unauthenticated Pod
+port. Reserve it before rollout. A port conflict fails startup. File mode
+does not open the listener. The 32 MiB and 4096-batch limits are built in.
 The listener is separate from the model listener and exposes only delivery
 counters/gauges, without request identities, credentials or body content:
 
@@ -71,14 +75,15 @@ Scraping reads in-memory counters without filesystem work. Alert on sustained
 backlog growth, old pending data, rejected delivery and increases in drops.
 Readiness and Redis health are separate from accounting delivery progress.
 
-The optional Helm `gateway.directUsage.monitoring` configuration creates a
+The optional top-level Helm `monitoring` configuration creates a
 namespace-scoped Pod-discovery Role/RoleBinding and a ConfigMap for an existing
 Prometheus collector. It discovers the named `usage-metrics` container port on
 each running Gateway and retains Pod UID and instance labels. The model Service
 never exposes the metrics port. The [standalone example](../deploy/kubernetes/usage-monitoring.yaml)
 contains the same discovery configuration and rules without requiring a monitoring CRD.
-Load the configuration and rules into the collector and connect its Alertmanager
-before treating monitoring as active. A ConfigMap alone does not collect samples.
+Setting `monitoring.enabled` to false omits discovery resources without changing
+the listener or reporting. Load the configuration and rules into Prometheus.
+Connect Alertmanager separately to deliver notifications.
 
 The supplied rules alert on record drops, receiver rejections, a nonempty backlog
 older than 30 seconds for two minutes, and unavailable or missing scrape targets.

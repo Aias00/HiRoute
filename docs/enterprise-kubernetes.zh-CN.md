@@ -190,9 +190,11 @@ Gateway 清单使用匹配构建的 `--tier2-managed-content`、`--tier2-content
 
 ## Direct 投递监控
 
-在受控内网中，给 Gateway 容器的 `args` 添加 `--usage-metrics-listen` 和 `0.0.0.0:9090`，并在 `ports` 添加 `{name: usage-metrics, containerPort: 9090}`。将修改保存在原部署清单后滚动更新。指标无需加入 8317 的业务 Service 或对外入口。监听无认证，应先通过实际生效的网络策略限制可信采集端。
+Gateway 随认证控制面自动启用用量上报，队列固定为 32 MiB、4096 批。每个 Pod 通过 `usage-metrics` 端口 9317 提供 `GET /metrics`，业务 Service 仅开放 8317。指标端口无需认证，先限制可信采集端的访问范围，再部署 Pod。勿将 9317 发布到外部入口。
 
-[独立监控清单](../deploy/kubernetes/usage-monitoring.yaml)提供 Pod 发现 RBAC、Prometheus 配置和四条告警。该文件默认目标 namespace 为 `hiroute-system`，采集端为 `monitoring` namespace 下的 `prometheus` ServiceAccount。按实际部署修改 namespace、RoleBinding subject 及配置中的发现 namespace 和 job 标签后应用。该清单不启动 Prometheus，已有采集端需要导入配置并加载规则。加载及验证方法见 [Helm 的 Direct 用量指标](enterprise-helm.zh-CN.md#可选的-direct-用量指标)。
+升级时将 Gateway 镜像和 [Deployment 清单](../deploy/kubernetes/gateway.yaml) 一起更新。移除旧的 `--usage-metrics-listen`、`--usage-buffer-max-bytes`、`--usage-buffer-max-batches` 及其参数值，残留参数将导致启动失败。旧采集任务如指定了其他端口，应改用具名端口发现或切换到 9317。
+
+[独立监控清单](../deploy/kubernetes/usage-monitoring.yaml)提供 Pod 发现 RBAC、Prometheus 配置和四条告警。该文件默认目标 namespace 为 `hiroute-system`，采集端为 `monitoring` namespace 下的 `prometheus` ServiceAccount。按实际部署修改 namespace、RoleBinding subject 及配置中的发现 namespace 和 job 标签后应用。该清单不启动 Prometheus，已有采集端需要导入配置并加载规则。加载及验证方法见 [Helm 的用量指标与 Prometheus 采集](enterprise-helm.zh-CN.md#用量指标与-prometheus-采集)。
 
 ```bash
 k apply -f "$MANIFEST_DIR/usage-monitoring.yaml"

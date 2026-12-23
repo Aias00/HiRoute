@@ -51,7 +51,10 @@ previous-read epochs, and cover first-user inference for observation with isolat
 ACKs while Tokio tasks progress and checks quota cancellation/Drop dispositions.
 [Direct usage cases](../../crates/gateway/src/observation/direct_usage/tests.rs)
 cover the 32 MiB / 4096-batch buffer, immutable retry payloads, oldest-batch
-capacity loss and graceful deadline handling. The
+capacity loss and graceful deadline handling. [Source process checks](../../crates/gateway/tests/config_source.rs)
+cover the fixed 9317 listener, startup conflicts, removed flags and file-mode isolation.
+[Process delivery checks](../../crates/gateway/tests/sync_config_process/metrics.rs)
+scrape retries and rejections while a controlled upstream serves requests. The
 [state contract](../gateway-enterprise-state.md) distinguishes local volatile
 acceptance from committed PostgreSQL acknowledgement. The
 [real receiver scenarios](../../crates/management-rpc/tests/usage_postgres.rs)
