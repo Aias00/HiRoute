@@ -86,6 +86,18 @@ k rollout status deployment/hiroute-management --timeout=5m
 
 Management 的 Console 只在 Pod loopback 上监听。通过 [Console 转发、首次发布与员工授权](enterprise-kubernetes.zh-CN.md#首次启动顺序)操作，或使用同一容器内的 `hiroute` 与 `hiroute-management-db`。容器名为 `management`，CLI 工作目录为 `/state/project`，数据库运行配置为 `/run/pg-config/runtime.json`。真实打开 Console、验证登录和静态资源、保存 Native 来源与价格、发布 Plan，并为两次验收请求签发最小权限员工授权。TCP 探针只检查监听，实际 TLS、TokenReview 及发布在下一阶段验证。
 
+### TokenReview 缓存
+
+Management 默认缓存成功的 TokenReview 5 秒，最多保存 1024 个身份，并在 1 秒内复用投射的管理端令牌。可在 values 中调整 `management.tokenReviewCache`，其中 `positiveTtlMs` 和 `bearerRefreshMs` 设为 `0` 分别关闭成功结果缓存和令牌复用。允许范围为 `positiveTtlMs` 0–10000、`capacity` 1–65536、`bearerRefreshMs` 0–5000。
+
+```yaml
+management:
+  tokenReviewCache:
+    positiveTtlMs: 5000
+    capacity: 1024
+    bearerRefreshMs: 1000
+```
+
 ## 三、启动两个 Gateway，安装 WAL 权限并核对 ACK
 
 保持上游和集群内客户端业务入口关闭，限制对 Pod 和 headless DNS 的访问，只允许受信运维执行点对点验收。Gateway 的 `hiroute-gateway` Service 此时没有匹配的 Pod。headless Service `hiroute-gateway-headless` 提供 StatefulSet 稳定身份，业务入口使用 8317 端口的独立 ClusterIP。

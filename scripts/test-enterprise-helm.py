@@ -301,6 +301,53 @@ class ChartTest(unittest.TestCase):
                          [{"apiGroups": ["authentication.k8s.io"], "resources": ["tokenreviews"],
                            "verbs": ["create"]}])
 
+    def test_management_token_review_cache_defaults_zero_and_bounds(self):
+        base = self.values("external", "workloads") + list(IMAGES) + [
+            "--is-upgrade", "--set", "phase=gateway"]
+        config = ("ConfigMap", "hiroute-management-config")
+
+        default = json.loads(self.render(*base)[config]["data"]["sync.json"])
+        self.assertEqual(default["token_review_cache"], {
+            "positive_ttl_ms": 5000, "capacity": 1024, "bearer_refresh_ms": 1000,
+        })
+
+        zero = json.loads(self.render(
+            *base, "--set",
+            "management.tokenReviewCache.positiveTtlMs=0,"
+            "management.tokenReviewCache.bearerRefreshMs=0")[config]["data"]["sync.json"])
+        self.assertEqual(zero["token_review_cache"], {
+            "positive_ttl_ms": 0, "capacity": 1024, "bearer_refresh_ms": 0,
+        })
+
+        custom = json.loads(self.render(
+            *base, "--set",
+            "management.tokenReviewCache.positiveTtlMs=10000,"
+            "management.tokenReviewCache.capacity=65536,"
+            "management.tokenReviewCache.bearerRefreshMs=5000")[config]["data"]["sync.json"])
+        self.assertEqual(custom["token_review_cache"], {
+            "positive_ttl_ms": 10000, "capacity": 65536, "bearer_refresh_ms": 5000,
+        })
+
+        missing_object = json.loads(self.render(
+            *base, "--set", "management.tokenReviewCache=null")[config]["data"]["sync.json"])
+        self.assertEqual(missing_object["token_review_cache"], default["token_review_cache"])
+
+        missing_fields = json.loads(self.render(
+            *base, "--set-json", "management.tokenReviewCache={}")[config]["data"]["sync.json"])
+        self.assertEqual(missing_fields["token_review_cache"], default["token_review_cache"])
+
+        invalid = [
+            ("positiveTtlMs", 10001), ("positiveTtlMs", -1),
+            ("capacity", 0), ("capacity", 65537), ("capacity", -1),
+            ("bearerRefreshMs", 5001), ("bearerRefreshMs", -1),
+        ]
+        for key, value in invalid:
+            with self.subTest(key=key, value=value):
+                result = self.template(*base, "--set", f"management.tokenReviewCache.{key}={value}")
+                self.assert_chart_error(result, f"management.tokenReviewCache.{key}")
+        unknown = self.template(*base, "--set", "management.tokenReviewCache.unknown=true")
+        self.assert_chart_error(unknown, "Additional property unknown")
+
     def test_gateway_listener_worker_threads(self):
         for values, kind in [(("external", "workloads"), "StatefulSet"), (("external", "stateless"), "Deployment")]:
             base = self.values(*values) + list(IMAGES) + ["--is-upgrade", "--set", "phase=gateway"]

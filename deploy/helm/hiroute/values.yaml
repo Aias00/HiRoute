@@ -43,6 +43,12 @@ management:
   resources:
     requests: {cpu: 100m, memory: 256Mi}
     limits: {cpu: "2", memory: 1Gi}
+  tokenReviewCache:
+    # 0 disables positive TokenReview caching.
+    positiveTtlMs: 5000
+    capacity: 1024
+    # 0 disables reuse of the projected bearer token.
+    bearerRefreshMs: 1000
   # The trusted WAL tool owns the external hiroute-wal-authority ConfigMap.
   walAuthority: sync-only # sync-only, static, reload, or direct
 
