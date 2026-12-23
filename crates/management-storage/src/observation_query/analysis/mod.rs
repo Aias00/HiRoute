@@ -10,6 +10,9 @@ mod read;
 pub(crate) mod reasons;
 pub(crate) mod recovery;
 pub(crate) mod scope;
+#[cfg(test)]
+#[path = "../../../tests/support/usage_records.rs"]
+mod usage_records;
 mod views;
 use crate::{
     observation_query::{decode, storage},

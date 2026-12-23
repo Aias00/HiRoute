@@ -12,8 +12,7 @@ use hiroute_observation::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-#[path = "../../../tests/support/usage_records.rs"]
-mod usage_records;
+use super::super::usage_records;
 
 fn captured() -> Vec<UsageRecord> {
     usage_records::captured()

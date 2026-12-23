@@ -235,8 +235,6 @@ async fn connect(
             token_receipts,
             reports,
             sync_requests,
-            loss_reports,
-            loss_response,
             server,
             _incoming: incoming,
         }),

@@ -12,8 +12,7 @@ use hiroute_observation::{
 use serde_json::Value;
 use std::sync::Arc;
 
-#[path = "../../../tests/support/usage_records.rs"]
-mod usage_records;
+use super::super::usage_records;
 
 fn config(role: &str) -> PgConfig {
     let manifest: Value = serde_json::from_slice(
