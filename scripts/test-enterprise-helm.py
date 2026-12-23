@@ -107,6 +107,11 @@ class ChartTest(unittest.TestCase):
         args = spec["containers"][0]["args"]
         self.assertNotIn("--wal-directory", args)
         self.assertNotIn("HIROUTE_WAL_REGISTRATION_FILE", json.dumps(spec))
+        self.assertEqual(by_name(spec["containers"][0]["ports"])["usage-metrics"]["containerPort"], 9317)
+        for flag in ("--usage-metrics-listen", "--usage-buffer-max-bytes", "--usage-buffer-max-batches"):
+            self.assertNotIn(flag, args)
+        self.assertEqual(objects["Service", "hiroute-gateway"]["spec"]["ports"],
+                         [{"name": "http", "port": 8317, "targetPort": "http"}])
         self.assertIn("--tier2-managed-content", args)
         self.assertIn(("PersistentVolumeClaim", "hiroute-management-state"), objects)
         sync = json.loads(objects["ConfigMap", "hiroute-management-config"]["data"]["sync.json"])
@@ -240,27 +245,25 @@ class ChartTest(unittest.TestCase):
                     self.assertTrue(all("hiroute-postgres" not in name for _, name in first))
                 self.assert_no_secret_documents(first)
 
-    def test_usage_scrape_port_is_optional_and_never_changes_service_routing(self):
+    def test_usage_scrape_port_is_automatic_and_never_changes_service_routing(self):
         base = self.values("external", "workloads") + list(IMAGES) + [
             "--is-upgrade", "--set", "phase=serving"]
         default = self.render(*base)
-        self.assertEqual(default, self.render(*base, "--set", "gateway.directUsage.metricsPort=null"))
-        enabled = self.render(*base, "--set", "gateway.directUsage.metricsPort=9090")
-        key = ("Deployment", "hiroute-gateway")
-        gateway = by_name(pod(default[key])["containers"])["gateway"]
-        self.assertNotIn("--usage-metrics-listen", gateway["args"])
-        self.assertNotIn("usage-metrics", by_name(gateway["ports"]))
-        observed = by_name(pod(enabled[key])["containers"])["gateway"]
-        index = observed["args"].index("--usage-metrics-listen")
-        self.assertEqual(observed["args"][index + 1], "0.0.0.0:9090")
-        self.assertEqual(by_name(observed["ports"])["usage-metrics"]["containerPort"], 9090)
-        for resource, obj in default.items():
-            if resource[0] == "Service":
-                self.assertEqual(enabled[resource], obj)
-        for port in ("-1", "80", "8317", "65536"):
-            with self.subTest(port=port):
-                result = self.template(*base, "--set", f"gateway.directUsage.metricsPort={port}")
-                self.assert_chart_error(result, "gateway.directUsage.metricsPort")
+        gateway = by_name(pod(default["Deployment", "hiroute-gateway"])["containers"])["gateway"]
+        self.assertEqual(by_name(gateway["ports"])["usage-metrics"]["containerPort"], 9317)
+        for flag in ("--usage-metrics-listen", "--usage-buffer-max-bytes", "--usage-buffer-max-batches"):
+            self.assertNotIn(flag, gateway["args"])
+        self.assertNotIn(("ConfigMap", "hiroute-usage-monitor"), default)
+        for (kind, _), resource in default.items():
+            if kind == "Service":
+                self.assertNotIn("usage-metrics", by_name(resource["spec"]["ports"]))
+                self.assertNotIn(9317, [port["port"] for port in resource["spec"]["ports"]])
+        for old in ("{}", "metricsPort=0", "metricsPort=9090", "maxBufferBytes=1024",
+                    "maxBufferBatches=16", "monitoring.enabled=true"):
+            with self.subTest(old=old):
+                path = f"gateway.directUsage={old}" if old == "{}" else f"gateway.directUsage.{old}"
+                self.assert_chart_error(self.template(*base, "--set", path),
+                                        "Additional property directUsage")
 
     def decode_yaml(self, document):
         self.decoder.joinpath("nested.yaml").write_text(document, encoding="utf-8")
@@ -270,10 +273,9 @@ class ChartTest(unittest.TestCase):
 
     def test_direct_monitoring_discovers_each_pod_and_alerts_without_public_service(self):
         base = self.values("external", "workloads") + list(IMAGES) + ["--is-upgrade"]
-        settings = ["--set", "gateway.directUsage.metricsPort=9090,"
-                    "gateway.directUsage.monitoring.enabled=true,"
-                    "gateway.directUsage.monitoring.serviceAccount=prometheus,"
-                    "gateway.directUsage.monitoring.namespace=monitoring"]
+        settings = ["--set", "monitoring.enabled=true,"
+                    "monitoring.serviceAccount=prometheus,"
+                    "monitoring.namespace=monitoring"]
         quiet = self.render(*base, "--set", "phase=serving")
         self.assertNotIn(("ConfigMap", "hiroute-usage-monitor"), quiet)
         for phase in ("database", "management"):
@@ -319,15 +321,15 @@ class ChartTest(unittest.TestCase):
         for resource, item in example.items():
             self.assertEqual(item, expected[resource])
 
-    def test_monitoring_requires_an_enabled_port_and_explicit_collector_identity(self):
+    def test_monitoring_requires_an_explicit_collector_identity(self):
         base = self.values("external", "workloads") + list(IMAGES) + [
-            "--set", "phase=serving,gateway.directUsage.monitoring.enabled=true"]
-        self.assert_chart_error(self.template(*base), "requires a nonzero metricsPort")
-        self.assert_chart_error(self.template(*base, "--set", "gateway.directUsage.metricsPort=9090"),
-                                "monitoring.serviceAccount")
-        self.assert_chart_error(self.template(*base, "--set", "gateway.directUsage.metricsPort=9090,"
-                                             "gateway.directUsage.monitoring.serviceAccount=prometheus"),
+            "--is-upgrade", "--set", "phase=serving,monitoring.enabled=true"]
+        self.assert_chart_error(self.template(*base), "monitoring.serviceAccount")
+        self.assert_chart_error(self.template(*base, "--set", "monitoring.serviceAccount=prometheus"),
                                 "monitoring.namespace")
+        for removed in ("metricsPort=9090", "maxBufferBytes=1024", "maxBufferBatches=16"):
+            self.assert_chart_error(self.template(*base, "--set", f"monitoring.{removed}"),
+                                    f"Additional property {removed.split('=')[0]}")
 
     def test_gateway_direct_staging_and_management_authority(self):
         base = self.values("external", "workloads") + list(IMAGES) + ["--is-upgrade"]
@@ -450,7 +452,7 @@ class ChartTest(unittest.TestCase):
 
     def test_stateless_direct_usage_deployment(self):
         base = self.values("external", "stateless") + list(IMAGES) + [
-            "--is-upgrade", "--set", "phase=serving,gateway.replicas=3,gateway.directUsage.metricsPort=9090,"
+            "--is-upgrade", "--set", "phase=serving,gateway.replicas=3,"
             "management.storage.existingClaim=held-management"
         ]
         objects = self.render(*base, namespace=NAMESPACE)
@@ -469,10 +471,9 @@ class ChartTest(unittest.TestCase):
         args = container["args"]
         self.assertNotIn("--wal-directory", args)
         self.assertNotIn("HIROUTE_WAL_REGISTRATION_FILE", json.dumps(container))
-        self.assertEqual(args[args.index("--usage-buffer-max-bytes") + 1], "33554432")
-        self.assertEqual(args[args.index("--usage-buffer-max-batches") + 1], "4096")
-        self.assertEqual(args[args.index("--usage-metrics-listen") + 1], "0.0.0.0:9090")
-        self.assertEqual(by_name(container["ports"])["usage-metrics"]["containerPort"], 9090)
+        for removed in ("--usage-buffer-max-bytes", "--usage-buffer-max-batches", "--usage-metrics-listen"):
+            self.assertNotIn(removed, args)
+        self.assertEqual(by_name(container["ports"])["usage-metrics"]["containerPort"], 9317)
 
         sync = json.loads(objects["ConfigMap", "hiroute-management-config"]["data"]["sync.json"])
         self.assertNotIn("direct_usage", sync)

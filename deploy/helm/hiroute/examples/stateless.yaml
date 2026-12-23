@@ -6,10 +6,6 @@ management:
   rootsSecret: hiroute-management-roots
 gateway:
   replicas: 2
-  directUsage:
-    metricsPort: 0
-    maxBufferBytes: 33554432
-    maxBufferBatches: 4096
 redis:
   url: rediss://redis.example.internal:6379/0
   username: hiroute-gateway

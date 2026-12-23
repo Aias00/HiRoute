@@ -1,5 +1,4 @@
-{{- $usage := .Values.gateway.directUsage | default dict -}}
-{{- $monitoring := $usage.monitoring | default dict -}}
+{{- $monitoring := .Values.monitoring | default dict -}}
 {{- if and (has .Values.phase (list "gateway" "serving")) $monitoring.enabled }}
 {{- $job := printf "hiroute-usage-%s" .Release.Namespace }}
 apiVersion: rbac.authorization.k8s.io/v1

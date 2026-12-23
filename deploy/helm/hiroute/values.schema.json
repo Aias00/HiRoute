@@ -117,27 +117,18 @@
         "imagePullPolicy": {"$ref": "#/definitions/pullPolicy"},
         "listenerWorkerThreads": {"type": "integer", "minimum": 1, "maximum": 255},
         "replicas": {"type": "integer", "minimum": 1, "maximum": 2147483647},
-        "directUsage": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "metricsPort": {"type": "integer", "anyOf": [{"const": 0}, {"minimum": 1024, "maximum": 65535, "not": {"const": 8317}}]},
-            "monitoring": {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "enabled": {"type": "boolean"},
-                "serviceAccount": {"$ref": "#/definitions/optionalName"},
-                "namespace": {"$ref": "#/definitions/optionalName"}
-              }
-            },
-            "maxBufferBytes": {"type": "integer", "minimum": 1, "maximum": 2147483647},
-            "maxBufferBatches": {"type": "integer", "minimum": 1, "maximum": 2147483647}
-          }
-        },
         "replaySizeLimit": {"$ref": "#/definitions/capacity"},
         "contentSizeLimit": {"$ref": "#/definitions/capacity"},
         "resources": {"$ref": "#/definitions/resources"}
+      }
+    },
+    "monitoring": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "serviceAccount": {"$ref": "#/definitions/optionalName"},
+        "namespace": {"$ref": "#/definitions/optionalName"}
       }
     },
     "redis": {

@@ -134,6 +134,7 @@ spec:
               valueFrom: {configMapKeyRef: {name: hiroute-gateway-config, key: redis-prefix}}
           ports:
             - {name: http, containerPort: 8317}
+            - {name: usage-metrics, containerPort: 9317}
           lifecycle:
             preStop:
               exec:

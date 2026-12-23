@@ -55,20 +55,17 @@ gateway:
   imagePullPolicy: IfNotPresent
   listenerWorkerThreads: 2 # HTTP listener workers per Gateway (1–255)
   replicas: 2
-  directUsage:
-    metricsPort: 0
-    monitoring:
-      enabled: false
-      # An existing Prometheus collector identity. The chart grants Pod discovery only.
-      serviceAccount: ""
-      namespace: ""
-    maxBufferBytes: 33554432
-    maxBufferBatches: 4096
   replaySizeLimit: 512Mi
   contentSizeLimit: 512Mi
   resources:
     requests: {cpu: 100m, memory: 128Mi}
     limits: {cpu: "2", memory: 1Gi}
+
+monitoring:
+  # Import the generated configuration into an existing Prometheus collector.
+  enabled: false
+  serviceAccount: ""
+  namespace: ""
 
 redis:
   url: "" # rediss://HOST:PORT/DB, without credentials

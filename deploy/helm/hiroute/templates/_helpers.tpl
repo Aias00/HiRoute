@@ -3,12 +3,10 @@
 {{- $phase := .Values.phase -}}
 {{- $management := ne $phase "database" -}}
 {{- $gateway := has $phase (list "gateway" "serving") -}}
-{{- $usage := .Values.gateway.directUsage | default dict -}}
-{{- $monitoring := $usage.monitoring | default dict -}}
+{{- $monitoring := .Values.monitoring | default dict -}}
 {{- if and $gateway $monitoring.enabled -}}
-  {{- if not $usage.metricsPort -}}{{ fail "gateway.directUsage.monitoring requires a nonzero metricsPort" }}{{- end -}}
-  {{- $_ := required "set gateway.directUsage.monitoring.serviceAccount to the collector identity" $monitoring.serviceAccount -}}
-  {{- $_ := required "set gateway.directUsage.monitoring.namespace to the collector namespace" $monitoring.namespace -}}
+  {{- $_ := required "set monitoring.serviceAccount to the collector identity" $monitoring.serviceAccount -}}
+  {{- $_ := required "set monitoring.namespace to the collector namespace" $monitoring.namespace -}}
 {{- end -}}
 {{- if eq $pg.mode "bundled" -}}
   {{- if or $pg.external (not $pg.bundled) -}}
