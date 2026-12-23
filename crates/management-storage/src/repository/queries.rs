@@ -53,7 +53,7 @@ pub(super) async fn finish_operation_in(
     super::decisions::finish(db, schema, operation).await?;
     plans::finish(db, schema, operation).await
 }
-pub(super) use plans::binding_references_in;
+pub(super) use plans::{binding_references_in, reference_blockers_in};
 #[cfg(feature = "offline-import")]
 pub(super) async fn validate_unfinished_draft(
     db: &Transaction<'_>,

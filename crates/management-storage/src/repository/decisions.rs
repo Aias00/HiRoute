@@ -100,6 +100,33 @@ impl PgControlRepository {
             row.map(|row|decode_record(&id,revision_value,&field::<String>(&row,0)?,&field::<String>(&row,1)?)).transpose()
         })
     }
+    /// Use the same workspace-fenced protection set as stage, activation and finish.
+    pub fn decision_removal_preview(
+        &self,
+        workspace: &WorkspaceId,
+        id: &str,
+        expected_revision: u64,
+    ) -> PortResult<(CanonicalDigest, Vec<PlanReferenceBlockerV1>)> {
+        self.check_workspace(workspace)?;
+        if id.is_empty() || id.len() > 256 || expected_revision == 0 {
+            return Err(invalid("decision.pg.identity"));
+        }
+        let schema = self.schema().to_owned();
+        let workspace = workspace.clone();
+        let id = id.to_owned();
+        self.run(move |pool| async move {
+            let mut db = pool.get().await.map_err(|_| unavailable("decision.pg.acquire"))?;
+            let tx = db.transaction().await.map_err(database)?;
+            super::records::share_workspace(&tx, &schema, workspace.as_str()).await?;
+            let row = tx.query_opt(&format!("SELECT d.service_json,d.service_digest FROM \"{schema}\".decision_service_heads h JOIN \"{schema}\".decision_services d USING(workspace_id,service_id,revision) WHERE h.workspace_id=$1 AND h.service_id=$2 AND h.revision=$3 AND NOT h.deleted"), &[&workspace.as_str(),&id,&revision(expected_revision)?]).await.map_err(database)?.ok_or_else(||conflict("decision.pg.revision"))?;
+            let current = decode_record(&id, expected_revision, &field::<String>(&row,0)?, &field::<String>(&row,1)?)?;
+            let digest = CanonicalDigest::of(&current).map_err(|_|corrupt("decision.pg.digest"))?;
+            let blockers = super::queries::reference_blockers_in(&tx, &schema, &workspace, |value| contains_service(value, &id)).await?;
+            tx.commit().await.map_err(database)?;
+            Ok((digest, blockers))
+        })
+    }
+
     pub fn saved_decision_services(&self) -> PortResult<Vec<DecisionServiceRecord>> {
         let schema = self.schema().to_owned();
         let workspace = self.workspace().to_string();
@@ -236,30 +263,14 @@ async fn referenced(
     workspace: &str,
     id: &str,
 ) -> PortResult<bool> {
-    // Match canonical typed records, never endpoint/display-name text.
-    for (table, column) in [
-        ("plan_versions", "version_json"),
-        ("plan_drafts", "draft_json"),
-    ] {
-        let rows = db
-            .query(
-                &format!("SELECT {column} FROM \"{schema}\".{table} WHERE workspace_id=$1"),
-                &[&workspace],
-            )
-            .await
-            .map_err(database)?;
-        for row in rows {
-            if contains_service(&decode::<Value>(&field::<String>(&row, 0)?)?, id) {
-                return Ok(true);
-            }
-        }
-    }
-    let workspace_id =
-        WorkspaceId::parse(workspace).map_err(|_| invalid("decision.pg.workspace"))?;
-    Ok(legacy::records(db, schema, &workspace_id)
+    let workspace = WorkspaceId::parse(workspace).map_err(|_| invalid("decision.pg.workspace"))?;
+    Ok(
+        !super::queries::reference_blockers_in(db, schema, &workspace, |value| {
+            contains_service(value, id)
+        })
         .await?
-        .iter()
-        .any(|s| s.id() == id))
+        .is_empty(),
+    )
 }
 
 pub(super) async fn stage(

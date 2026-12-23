@@ -163,3 +163,6 @@ fn real_pg_saved_decisions_commit_before_publication_exact_history_cas_and_delet
             .is_none()
     );
 }
+
+#[path = "decisions/removal.rs"]
+mod removal;

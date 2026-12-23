@@ -2,6 +2,8 @@ use super::*;
 use deadpool_postgres::GenericClient;
 use serde_json::Value;
 use std::collections::BTreeSet;
+mod references;
+pub(in crate::repository) use references::reference_blockers_in;
 
 async fn head<C: GenericClient + Sync>(
     db: &C,
@@ -239,85 +241,14 @@ pub(in super::super) async fn binding_references_in(
         return Ok(Vec::new());
     }
     let bindings = bindings.iter().map(String::as_str).collect::<BTreeSet<_>>();
-    let mut result = BTreeSet::new();
-    let recovery = db
-        .query_opt(
-            &format!("SELECT ready FROM \"{schema}\".plan_version_recovery WHERE workspace_id=$1"),
-            &[&workspace.as_str()],
-        )
-        .await
-        .map_err(database)?;
-    let has_versions = db
-        .query_one(
-            &format!(
-                "SELECT EXISTS(SELECT 1 FROM \"{schema}\".plan_versions WHERE workspace_id=$1)"
-            ),
-            &[&workspace.as_str()],
-        )
-        .await
-        .map_err(database)?;
-    if recovery
-        .as_ref()
-        .map(|row| field::<bool>(row, 0))
-        .transpose()?
-        == Some(false)
-        || (field::<bool>(&has_versions, 0)? && recovery.is_none())
-    {
-        return Err(conflict("plans.pg.recovery_required"));
-    }
-    let heads = db
-        .query(
-            &format!("SELECT plan_id FROM \"{schema}\".plan_heads WHERE workspace_id=$1"),
-            &[&workspace.as_str()],
-        )
-        .await
-        .map_err(database)?;
-    for row in heads {
-        let id = AgentPlanId::parse(field::<String>(&row, 0)?)
-            .map_err(|_| corrupt("plans.pg.head_identity"))?;
-        let h = head(db, schema, workspace, &id)
-            .await?
-            .ok_or_else(|| corrupt("plans.pg.head"))?;
-        if h.status != PlanLifecycleV1::Deleted {
-            version(db, schema, &h.reference, true)
-                .await
-                .map_err(|_| corrupt("plans.pg.head_version"))?;
-        }
-    }
-    // Fetch only protected bytes; immutable unheld history does not add decode work.
-    let rows = db.query(&format!("WITH protected AS (SELECT plan_id,content_revision FROM \"{schema}\".plan_versions WHERE workspace_id=$1 AND state='prepared' UNION SELECT plan_id,content_revision FROM \"{schema}\".plan_version_holds WHERE workspace_id=$1 UNION SELECT plan_id,(head_json::jsonb#>>'{{reference,content_revision}}')::bigint FROM \"{schema}\".plan_heads WHERE workspace_id=$1 AND head_json::jsonb->>'status'<>'deleted') SELECT v.plan_id,v.content_revision,v.content_digest,v.state,v.version_json FROM protected p JOIN \"{schema}\".plan_versions v ON v.workspace_id=$1 AND v.plan_id=p.plan_id AND v.content_revision=p.content_revision ORDER BY v.plan_id,v.content_revision"), &[&workspace.as_str()]).await.map_err(database)?;
-    for row in rows {
-        let value: PlanVersionV1 = decode(&field::<String>(&row, 4)?)?;
-        value.validate().map_err(|_| corrupt("plans.pg.version"))?;
-        let r = &value.reference;
-        if r.workspace_id != *workspace
-            || r.plan_id.as_str() != field::<String>(&row, 0)?
-            || r.content_revision != unsigned(field(&row, 1)?)?
-            || r.content_digest.as_str() != field::<String>(&row, 2)?
-        {
-            return Err(corrupt("plans.pg.version_identity"));
-        }
-        if references(
-            &serde_json::to_value(&value).map_err(|_| corrupt("plans.pg.json"))?,
-            &bindings,
-        ) {
-            result.insert(r.plan_id.as_str().to_owned());
-        }
-    }
-    let rows = db.query(&format!("SELECT draft_id FROM \"{schema}\".plan_drafts WHERE workspace_id=$1 ORDER BY draft_id"), &[&workspace.as_str()]).await.map_err(database)?;
-    for row in rows {
-        let id: String = field(&row, 0)?;
-        let value = draft(db, schema, workspace, &id)
-            .await?
-            .ok_or_else(|| corrupt("plans.pg.draft"))?;
-        if references(
-            &serde_json::to_value(value).map_err(|_| corrupt("plans.pg.json"))?,
-            &bindings,
-        ) {
-            result.insert(id);
-        }
-    }
-    Ok(result.into_iter().collect())
+    let blockers =
+        reference_blockers_in(db, schema, workspace, |value| references(value, &bindings)).await?;
+    Ok(blockers
+        .into_iter()
+        .filter_map(|blocker| blocker.draft_id.or(blocker.plan_id))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect())
 }
 impl PgControlRepository {
     pub fn plan_head(

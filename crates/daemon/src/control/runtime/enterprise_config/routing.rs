@@ -191,6 +191,25 @@ impl ComputeFactsPort for EnterpriseConfig {
 }
 
 impl RoutingFactsPort for EnterpriseConfig {
+    fn preview_decision_removal(
+        &self,
+        workspace: &WorkspaceId,
+        request: DecisionRemovalPreviewRequestV1,
+    ) -> Result<DecisionRemovalPreviewV1, ControlReadError> {
+        self.check_decision_workspace(workspace)?;
+        let (configuration_digest, blockers) = self
+            .repository
+            .decision_removal_preview(workspace, &request.id, request.expected_revision)
+            .map_err(super::super::map_port)?;
+        Ok(DecisionRemovalPreviewV1 {
+            id: request.id,
+            revision: request.expected_revision,
+            configuration_digest,
+            failure: (!blockers.is_empty()).then_some(DecisionFailureCodeV2::DecisionInUse),
+            blockers,
+        })
+    }
+
     fn preview_decision_context(
         &self,
         request: DecisionContextPreviewRequestV1,
