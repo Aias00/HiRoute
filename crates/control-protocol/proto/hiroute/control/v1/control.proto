@@ -61,7 +61,7 @@ message DecisionSourceCredentials {
   string source_id = 1;
   // CanonicalDigest spelling, sha256:<64 lowercase hexadecimal characters>.
   string source_lineage_digest = 2;
-  // Strictly sorted and unique. Every reference names supplied CredentialLease material.
+  // Unique references in configured Key order, each naming supplied CredentialLease material.
   repeated string credential_refs = 3;
 }
 

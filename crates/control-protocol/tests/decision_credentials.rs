@@ -71,7 +71,42 @@ fn explicit_source_pool_selects_only_its_material_without_name_inference() {
 }
 
 #[test]
-fn source_lineage_duplicate_membership_and_reference_order_are_fail_closed() {
+fn configured_decision_order_survives_resolution_and_changes_manifest_identity() {
+    let credentials = material();
+    let mut ordered = source();
+    ordered.credential_refs.reverse();
+    let resolved =
+        decision_source_credentials(&binding(), &[ordered.clone()], &credentials).unwrap();
+    assert_eq!(
+        resolved
+            .iter()
+            .map(|value| value.key_id.as_str())
+            .collect::<Vec<_>>(),
+        ["key-b", "key-a"]
+    );
+    let legacy = BundleManifest {
+        decision_source_credentials: vec![source()],
+        ..Default::default()
+    };
+    let reordered = BundleManifest {
+        decision_source_credentials: vec![ordered],
+        ..legacy.clone()
+    };
+    assert_ne!(manifest_sha256(&legacy), manifest_sha256(&reordered));
+    let legacy_pool = decision_source_credentials(
+        &binding(),
+        &legacy.decision_source_credentials,
+        &credentials,
+    )
+    .unwrap();
+    assert_eq!(
+        legacy_pool[0].key_id, "key-a",
+        "existing sorted snapshots retain their order"
+    );
+}
+
+#[test]
+fn source_lineage_and_duplicate_membership_are_fail_closed() {
     let mut cases = Vec::new();
     let mut wrong = source();
     wrong.source_id = "other-source".into();
@@ -84,10 +119,10 @@ fn source_lineage_duplicate_membership_and_reference_order_are_fail_closed() {
     cases.push(vec![wrong]);
     cases.push(vec![source(), source()]);
     let mut wrong = source();
-    wrong.credential_refs.reverse();
+    wrong.credential_refs = vec!["credential/opaque-a".into(); 2];
     cases.push(vec![wrong]);
     let mut wrong = source();
-    wrong.credential_refs = vec!["credential/opaque-a".into(); 2];
+    wrong.credential_refs.push(wrong.credential_refs[0].clone());
     cases.push(vec![wrong]);
     let mut wrong = source();
     wrong.credential_refs.clear();

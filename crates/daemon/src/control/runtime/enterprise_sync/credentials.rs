@@ -37,6 +37,21 @@ pub(super) fn header(mode: &ComplexityClassifierModeV1) -> Option<&ClassifierAut
     }
 }
 
+// Source validation binds vector positions to administrator-selected ordinals.
+// Preserve that order independently of the globally sorted material table.
+fn decision_membership(source: &ComputeManagementSourceV2) -> v1::DecisionSourceCredentials {
+    v1::DecisionSourceCredentials {
+        source_id: source.source_id.clone(),
+        source_lineage_digest: source.lineage_digest.to_string(),
+        credential_refs: source
+            .credentials
+            .iter()
+            .filter(|key| key.enabled)
+            .map(|key| key.key_id.clone())
+            .collect(),
+    }
+}
+
 pub(super) struct Materials {
     values: BTreeMap<(String, String, u64), v1::CredentialLease>,
     pub decisions: BTreeMap<String, v1::DecisionSourceCredentials>,
@@ -205,7 +220,6 @@ impl Materials {
                 {
                     return Err(unavailable("snapshot.decision.authority_missing"));
                 }
-                let mut refs = Vec::new();
                 for key in source.credentials.iter().filter(|key| key.enabled) {
                     result.provider(
                         service,
@@ -215,17 +229,11 @@ impl Materials {
                         &GatewayAuthenticationSemanticsV1::Bearer,
                         now,
                     )?;
-                    refs.push(key.key_id.clone());
                 }
-                refs.sort();
-                if refs.is_empty() {
+                let membership = decision_membership(source);
+                if membership.credential_refs.is_empty() {
                     return Err(unavailable("snapshot.decision.credentials_missing"));
                 }
-                let membership = v1::DecisionSourceCredentials {
-                    source_id: source.source_id.clone(),
-                    source_lineage_digest: source.lineage_digest.to_string(),
-                    credential_refs: refs,
-                };
                 if let Some(previous) = result
                     .decisions
                     .insert(source.source_id.clone(), membership.clone())
@@ -355,4 +363,59 @@ fn validate_target(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[allow(dead_code)]
+    mod common {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../management-storage/tests/repository/common.rs"
+        ));
+    }
+
+    #[test]
+    fn decision_membership_preserves_enabled_source_key_order() {
+        let mut source = common::source("decision-order");
+        source.authentication = GatewayAuthenticationSemanticsV1::Bearer;
+        source.credentials = ["key/z", "key/disabled", "key/a"]
+            .into_iter()
+            .enumerate()
+            .map(|(ordinal, id)| ComputeManagedCredentialV2 {
+                key_id: id.into(),
+                credential: CredentialRefV1::new(
+                    id,
+                    format!("source/{}", source.source_id),
+                    "hirouted",
+                    "provider-auth",
+                    source.native_destinations().unwrap(),
+                    1,
+                )
+                .unwrap(),
+                fingerprint: CanonicalDigest::of_bytes(id.as_bytes()),
+                ordinal: ordinal as u32,
+                enabled: ordinal != 1,
+            })
+            .collect();
+        source.validate().unwrap();
+        let membership = decision_membership(&source);
+        assert_eq!(membership.source_id, source.source_id);
+        assert_eq!(
+            membership.source_lineage_digest,
+            source.lineage_digest.to_string()
+        );
+        assert_eq!(membership.credential_refs, ["key/z", "key/a"]);
+        source.credentials.reverse();
+        for (ordinal, key) in source.credentials.iter_mut().enumerate() {
+            key.ordinal = ordinal as u32;
+        }
+        source.validate().unwrap();
+        assert_eq!(
+            decision_membership(&source).credential_refs,
+            ["key/a", "key/z"]
+        );
+    }
 }

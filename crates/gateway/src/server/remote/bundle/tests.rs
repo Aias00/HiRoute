@@ -15,6 +15,9 @@ mod upstream_policy;
 #[path = "tests/key_spending.rs"]
 mod key_spending;
 
+#[path = "tests/decision_credentials.rs"]
+mod decision_credentials;
+
 struct TestClock {
     base: Instant,
     unix_ms: AtomicU64,
@@ -568,120 +571,6 @@ async fn expired_v1_credentials_and_captured_send_guards_never_borrow_v2_materia
         "Bearer enterprise-primary-a-v2"
     );
     assert!(current.send_guard().unwrap().check().is_ok());
-}
-
-#[tokio::test]
-async fn shared_decision_keys_are_bound_to_the_published_source_and_lineage() {
-    use crate::server::publication::{
-        AliasComplexityClassifierV1, AliasGroupIdV1, AliasModelGroupV1, AliasRequestOwnedRouteV1,
-        AliasRoutingV1, GatewayPublicationSnapshotV3,
-    };
-    use hiroute_domain::{
-        CanonicalDigest, ComplexityClassifierModeV1, DecisionCredentialBindingV1, DecisionServiceV2,
-    };
-    use sha2::{Digest, Sha256};
-    let (_, installer) = clocked();
-    let service: DecisionServiceV2 = serde_json::from_value(serde_json::json!({
-        "schema":"hiroute.decision-service/v2", "id":"enterprise-decision", "revision":1, "name":"Enterprise decision",
-        "connection":{"kind":"native","provider":"openai","wire_protocol":"openai_decisions","model":"decision-native","endpoint":"https://t08-primary.invalid/v1/decisions","timeout_ms":1000,
-            "authentication":{"kind":"shared_source","source_id":"source-primary","source_lineage_digest":CanonicalDigest::of_bytes(b"source-primary")}}
-    })).unwrap();
-    let binding = DecisionCredentialBindingV1::for_service(&service)
-        .unwrap()
-        .unwrap();
-    let mut full = fixture::full_response(1, 1_000_000, 120_000, None);
-    let manifest = manifest(&mut full);
-    let component = manifest.publication.as_mut().unwrap();
-    let mut publication: GatewayPublicationSnapshotV3 =
-        serde_json::from_slice(&component.payload).unwrap();
-    publication.aliases[0].routing = Some(AliasRoutingV1 {
-        agent_plan_id: "legacy/enterprise-smoke".into(),
-        plan_display_name: None,
-        codex_parallel_tool_calls: None,
-        request_owned: AliasRequestOwnedRouteV1::Classified {
-            native_protocol: None,
-            judgment: Some(hiroute_domain::JudgmentSettingsV1::default()),
-            reselect_on_user_message: true,
-            classifier: AliasComplexityClassifierV1 {
-                revision: "enterprise-decision/v1".into(),
-                mode: ComplexityClassifierModeV1::DecisionServiceV2 {
-                    service: Box::new(service),
-                },
-                user_keywords: vec![],
-            },
-            simple_groups: vec![AliasGroupIdV1::Custom],
-            complex_groups: vec![AliasGroupIdV1::Custom],
-        },
-        groups: vec![AliasModelGroupV1 {
-            group_id: AliasGroupIdV1::Custom,
-            candidate_local_ids: vec![1, 2],
-        }],
-    });
-    publication.payload_digest = publication.canonical_digest().unwrap();
-    component.payload = serde_json::to_vec(&publication).unwrap();
-    component.sha256 = Sha256::digest(&component.payload).to_vec();
-    manifest.decision_source_credentials = vec![v1::DecisionSourceCredentials {
-        source_id: binding.source_id.clone(),
-        source_lineage_digest: binding.source_lineage_digest.to_string(),
-        credential_refs: vec!["credential/primary-a".into(), "credential/primary-b".into()],
-    }];
-    reseal(&mut full);
-    installer.apply_verified_response(&full).unwrap();
-    let context = installer
-        .pin()
-        .unwrap()
-        .request_snapshot
-        .as_ref()
-        .unwrap()
-        .clone();
-    let admission = context
-        .credentials
-        .admit_decision_credentials(&binding)
-        .unwrap();
-    assert_eq!(
-        admission
-            .keys
-            .iter()
-            .map(|key| key.key_id.as_str())
-            .collect::<Vec<_>>(),
-        ["key-primary-a", "key-primary-b"]
-    );
-    let request = hiroute_domain::DecisionCredentialLeaseRequestV1 {
-        binding,
-        admitted_keys: admission.keys,
-        excluded_key_ids: vec![],
-        key_id: "key-primary-a".into(),
-    };
-    let scope = crate::ports::ExecutionScope::new(
-        Instant::now() + Duration::from_secs(1),
-        tokio_util::sync::CancellationToken::new(),
-    );
-    let lease = context
-        .credentials
-        .lease_decision_credential(&request, &scope)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(lease.credential_ref(), "key-primary-a");
-    assert_eq!(lease.generation(), 1);
-    let mut headers = http::HeaderMap::new();
-    lease.apply_authorization(&mut headers).unwrap();
-    assert_eq!(
-        headers[http::header::AUTHORIZATION],
-        "Bearer enterprise-primary-a-v1"
-    );
-    let (_, cold) = clocked();
-    if let Some(sync_config_response::Configuration::FullBundle(manifest)) =
-        full.configuration.as_mut()
-    {
-        manifest.decision_source_credentials[0].source_lineage_digest =
-            CanonicalDigest::of_bytes(b"unrelated-source").to_string();
-    }
-    reseal(&mut full);
-    assert!(matches!(
-        cold.apply_verified_response(&full),
-        Err(BundleError::Dependencies)
-    ));
 }
 
 #[test]

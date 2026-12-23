@@ -36,7 +36,8 @@ pub fn validate_hmac_key_material(key: &HmacKey) -> Result<(), SnapshotMaterialE
     Ok(())
 }
 
-/// Resolve only an explicitly declared source pool for this validated published consumer.
+/// Resolve an explicitly declared source pool in its configured execution order.
+/// References must be unique; sorted historical pools keep their original order.
 /// Native-network lineage closure and deadline validation remain with bundle installation.
 pub fn decision_source_credentials<'a>(
     binding: &hiroute_domain::DecisionCredentialBindingV1,
@@ -63,16 +64,16 @@ pub fn decision_source_credentials<'a>(
             )
             || source.credential_refs.is_empty()
             || source.credential_refs.iter().any(String::is_empty)
-            || source
-                .credential_refs
-                .windows(2)
-                .any(|pair| pair[0] >= pair[1])
         {
             return Err(invalid);
         }
         let mut values = Vec::new();
+        let mut references = std::collections::BTreeSet::new();
         let mut key_ids = std::collections::BTreeSet::new();
         for reference in &source.credential_refs {
+            if !references.insert(reference) {
+                return Err(invalid);
+            }
             let material = by_reference.get(reference.as_str()).ok_or(invalid)?;
             for &credential in material {
                 let authorization = &credential.authorization_value;
