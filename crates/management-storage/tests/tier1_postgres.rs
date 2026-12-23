@@ -464,3 +464,111 @@ async fn tier1_commit_waits_for_retention_lock_before_writing_events() {
         .await
         .expect("retrying a tombstoned/scrubbed direct batch must remain idempotent");
 }
+
+#[tokio::test]
+#[ignore = "requires an isolated, disposable PostgreSQL 16.16 fixture"]
+async fn direct_writers_overlap_before_projection_and_drain_a_queued_eraser() {
+    let manifest: Value = serde_json::from_slice(
+        &std::fs::read(std::env::var("HIROUTE_PG_FIXTURE_MANIFEST").unwrap()).unwrap(),
+    )
+    .unwrap();
+    let config = |name: &str| -> PgConfig {
+        serde_json::from_slice(&std::fs::read(manifest["configs"][name].as_str().unwrap()).unwrap())
+            .unwrap()
+    };
+    let migration = PgPool::open(config("migrate")).await.unwrap();
+    migration.bootstrap("hiroute_runtime").await.unwrap();
+    migration.install_tier1_schema().await.unwrap();
+    migration.install_observation_query_schema().await.unwrap();
+    let mut settings = config("runtime");
+    settings.pool_max_size = 5;
+    settings.statement_timeout_ms = 10000;
+    let pool = PgPool::open(settings).await.unwrap();
+    const W: &str = "enterprise/direct-overlap";
+    const E: &str = "overlap";
+    let observer = pool.get().await.unwrap();
+    observer
+        .execute(
+            "INSERT INTO observation_query_meta(workspace,control_epoch) VALUES($1,$2)",
+            &[&W, &E],
+        )
+        .await
+        .unwrap();
+    let mut gate = pool.get().await.unwrap();
+    let tx = gate.transaction().await.unwrap();
+    tx.query_one("SELECT revision FROM observation_query_meta WHERE workspace=$1 AND control_epoch=$2 FOR NO KEY UPDATE",&[&W,&E]).await.unwrap();
+    let mut writers = Vec::new();
+    for producer in ["left", "right"] {
+        let mut record = relation(1, producer);
+        record.request_id = producer.into();
+        record.producer_epoch = producer.into();
+        record.bundle_version.as_mut().unwrap().workspace_id = W.into();
+        record.bundle_version.as_mut().unwrap().control_epoch = E.into();
+        let mut body: Value = serde_json::from_slice(&record.envelope).unwrap();
+        body["workspace_id"] = W.into();
+        body["producer_epoch"] = producer.into();
+        body["request_id"] = producer.into();
+        record.envelope = serde_json::to_vec(&body).unwrap();
+        record.envelope_sha256 = Sha256::digest(&record.envelope).to_vec();
+        let records = vec![record];
+        let batch = ReportUsageBatchRequest {
+            control_epoch: E.into(),
+            batch_id: content_addressed_batch_id(W, E, &records),
+            records,
+            ..Default::default()
+        };
+        let writer = pool.clone();
+        writers.push(tokio::spawn(async move {
+            writer.commit_direct_tier1_batch(W, E, &batch).await
+        }));
+    }
+    // Each blocked transaction must already have written tier1_event (RowExclusiveLock).
+    // No timing guess: observe both lock holders and the queued deletion before releasing.
+    for count in [2_i64, 3] {
+        tokio::time::timeout(std::time::Duration::from_secs(4),async {
+            loop {
+                let waiting:i64=observer.query_one(
+                    "SELECT count(*) FROM pg_stat_activity a WHERE a.datname=current_database()
+                     AND a.usename=current_user AND a.wait_event_type='Lock'
+                     AND a.query LIKE '%observation_query_meta%'
+                     AND ($1::bigint=3 OR EXISTS(SELECT 1 FROM pg_locks l WHERE l.pid=a.pid
+                       AND l.relation='tier1_event'::regclass AND l.mode='RowExclusiveLock' AND l.granted))",
+                    &[&count]).await.unwrap().get(0);
+                if waiting>=count { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        }).await.expect("both writers must stage independent events before the shared projection gate");
+        if count == 2 {
+            let invisible: i64 = observer
+                .query_one("SELECT count(*) FROM tier1_event WHERE workspace=$1", &[&W])
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(invisible, 0);
+            let eraser = pool.clone();
+            writers.push(tokio::spawn(async move {
+                let db=eraser.get().await.unwrap();
+                db.query_one("SELECT revision FROM observation_query_meta WHERE workspace=$1 AND control_epoch=$2 FOR UPDATE",&[&W,&E]).await.unwrap();
+                Ok(Default::default())
+            }));
+        }
+    }
+    tx.commit().await.unwrap();
+    for writer in writers {
+        tokio::time::timeout(std::time::Duration::from_secs(5), writer)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+    let row=observer.query_one("SELECT revision,(SELECT count(*) FROM tier1_event WHERE workspace=$1),
+        (SELECT count(*) FROM observation_query_relation WHERE workspace=$1) FROM observation_query_meta WHERE workspace=$1 AND control_epoch=$2",&[&W,&E]).await.unwrap();
+    assert_eq!(
+        (
+            row.get::<_, i64>(0),
+            row.get::<_, i64>(1),
+            row.get::<_, i64>(2)
+        ),
+        (2, 2, 2)
+    );
+}
