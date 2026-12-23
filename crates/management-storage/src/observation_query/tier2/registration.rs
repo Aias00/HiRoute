@@ -14,7 +14,7 @@ pub struct Tier2HolderGrant {
 }
 
 impl PgTier2Store {
-    /// Materialize a holder grant from a freshly TokenReview-verified workload.
+    /// Materialize a holder grant from a TokenReview-verified workload.
     /// The verified workload tuple is the complete durable authorization boundary.
     pub async fn ensure_direct_holder_grant(
         &self,
@@ -45,19 +45,6 @@ impl PgTier2Store {
         Ok(grant)
     }
 
-    /// Startup policy installation uses the admitted repository's existing
-    /// driver; no nested runtime or new database configuration is created.
-    pub fn install_holder_grants_blocking(
-        &self,
-        grants: Vec<Tier2HolderGrant>,
-        revoked: Vec<String>,
-    ) -> Result<(), Error> {
-        let store = self.clone();
-        self.snapshots
-            .control_repository()
-            .run(move |_| async move { Ok(store.install_grant_policy(&grants, &revoked).await) })
-            .map_err(storage)?
-    }
     /// Operator-owned policy only. Omitting a grant does not revoke another
     /// replica's authority; revocation IDs are explicit and irreversible.
     pub async fn install_holder_grants(

@@ -1,6 +1,7 @@
 //! One-shot management process. Its only caller input to the ledger is the
 //! locator of a durable authorization; the authority supplies every money field.
 #![forbid(unsafe_code)]
+mod prune;
 mod redis;
 
 use clap::Parser;
@@ -105,7 +106,7 @@ async fn provision(args: Arguments) -> Result<Value, String> {
             .await
             .map_err(|e| e.to_string())?;
         let scope = ExecutionScope::new(Instant::now() + allowance, CancellationToken::new());
-        return redis::prune_retired(&redis, &scope, &workspace, claim, args.cursor.as_deref())
+        return prune::prune_retired(&redis, &scope, &workspace, claim, args.cursor.as_deref())
             .await
             .map_err(|e| e.to_string());
     }
