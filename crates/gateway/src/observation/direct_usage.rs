@@ -325,7 +325,6 @@ impl DirectUsageBuffer {
             if append {
                 let queued = state.batches.back_mut().expect("checked tail");
                 let batch = Arc::get_mut(&mut queued.batch).expect("unsealed batch has one owner");
-                batch.records.reserve_exact(1);
                 batch.records.push(usage);
                 batch.wire_bytes += wire_bytes;
                 batch.memory_bytes += memory_bytes;

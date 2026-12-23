@@ -97,6 +97,41 @@ fn batches_seal_at_32_records_and_preserve_large_single_record() {
 }
 
 #[test]
+fn full_batch_drains_and_releases_retained_accounting() {
+    let buffer = DirectUsageBuffer::default();
+    for sequence in 1..=BATCH_RECORD_LIMIT as u64 {
+        buffer.enqueue_usage(usage(sequence, 10));
+    }
+
+    assert_eq!(buffer.pending_records(), BATCH_RECORD_LIMIT);
+    assert_eq!(buffer.metrics.queue_batches(), 1);
+    assert_eq!(
+        buffer.metrics.queue_bytes(),
+        buffer.state.lock().unwrap().bytes
+    );
+
+    let batch = buffer
+        .next_batch("w", "c")
+        .expect("full batch is available");
+    assert_eq!(batch.records.len(), BATCH_RECORD_LIMIT);
+    buffer.settle(batch.id, true);
+    assert_eq!(buffer.pending_records(), 0);
+    assert_eq!(buffer.metrics.queue_bytes(), 0);
+    assert_eq!(buffer.state.lock().unwrap().bytes, 0);
+    assert!(buffer.is_empty());
+
+    let discarded = DirectUsageBuffer::default();
+    for sequence in 1..=BATCH_RECORD_LIMIT as u64 {
+        discarded.enqueue_usage(usage(sequence, 10));
+    }
+    assert_eq!(discarded.discard_pending(), BATCH_RECORD_LIMIT);
+    assert_eq!(discarded.pending_records(), 0);
+    assert_eq!(discarded.metrics.queue_bytes(), 0);
+    assert_eq!(discarded.state.lock().unwrap().bytes, 0);
+    assert!(discarded.is_empty());
+}
+
+#[test]
 fn oldest_batches_are_evicted_to_enforce_both_limits() {
     let buffer = DirectUsageBuffer::new(DEFAULT_MAX_BYTES, 2);
     for sequence in 1..=3 {
