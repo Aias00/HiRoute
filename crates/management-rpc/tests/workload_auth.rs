@@ -349,3 +349,200 @@ async fn positive_review_cache_reuses_pod_identity_but_not_denials_or_changed_sc
     assert_eq!(harness.effects.count(), effects);
     harness.finish().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expired_same_identity_reviews_share_one_call_without_occupying_other_permits() {
+    let api = ApiFixture::start().await;
+    let gate = api.hold("flight-valid");
+    let mut harness = Harness::start_with_cache_and_capacity(
+        &api,
+        hiroute_management_rpc::KubeReviewCacheConfig {
+            positive_ttl_ms: 500,
+            ..Default::default()
+        },
+        2,
+    )
+    .await;
+    gate.add_permits(1);
+    call(
+        &mut harness.client,
+        false,
+        "flight-valid",
+        Some(instance()),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(api.count("flight-valid").entered, 1);
+    tokio::time::sleep(Duration::from_millis(550)).await;
+
+    let mut calls = Vec::new();
+    for index in 0..16 {
+        let mut client = harness.client.clone();
+        calls.push(tokio::spawn(async move {
+            call(
+                &mut client,
+                index % 2 == 0,
+                "flight-valid",
+                Some(instance()),
+                None,
+            )
+            .await
+        }));
+    }
+    wait_for(|| api.count("flight-valid").entered >= 2).await;
+    // The response gate keeps the review pending while the other HTTP/2
+    // streams reach authentication. No API response races the assertions.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(api.count("flight-valid").entered, 2);
+    assert_eq!(harness.auth.in_flight(), 1);
+    tokio::time::timeout(
+        Duration::from_millis(500),
+        call(&mut harness.client, false, "valid", Some(instance()), None),
+    )
+    .await
+    .expect("a different token can use the other review permit")
+    .unwrap();
+    assert_eq!(api.count("valid").entered, 1);
+    assert_eq!(api.count("flight-valid").finished, 1);
+    gate.add_permits(16);
+    for pending in calls {
+        pending.await.unwrap().unwrap();
+    }
+    assert_eq!(api.count("flight-valid").entered, 2);
+    assert_eq!(api.count("flight-valid").finished, 2);
+    assert_eq!(harness.auth.in_flight(), 0);
+    let effects = harness.effects.snapshot();
+    assert_eq!(effects.instance_updates, 18);
+    assert_eq!(effects.configuration_reads, 10);
+    assert_eq!(effects.accounting_writes, 8);
+    harness.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_rejections_share_the_current_review_and_later_calls_review_again() {
+    for (token, expected) in [
+        ("flight-denied", Code::Unauthenticated),
+        ("flight-unavailable", Code::Unavailable),
+    ] {
+        let api = ApiFixture::start().await;
+        let gate = api.hold(token);
+        let mut harness = Harness::start_with_cache_and_capacity(
+            &api,
+            hiroute_management_rpc::KubeReviewCacheConfig::default(),
+            2,
+        )
+        .await;
+        let mut calls = Vec::new();
+        for index in 0..12 {
+            let mut client = harness.client.clone();
+            calls.push(tokio::spawn(async move {
+                call(&mut client, index % 2 == 0, token, Some(instance()), None).await
+            }));
+        }
+        wait_for(|| api.count(token).entered >= 1).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(api.count(token).entered, 1, "{token}");
+        assert_eq!(harness.auth.in_flight(), 1);
+        call(&mut harness.client, false, "valid", Some(instance()), None)
+            .await
+            .unwrap();
+        gate.add_permits(12);
+        for pending in calls {
+            assert_eq!(
+                pending.await.unwrap().unwrap_err().code(),
+                expected,
+                "{token}"
+            );
+        }
+        assert_eq!(api.count(token).entered, 1, "{token}");
+        assert_eq!(harness.effects.count(), 1);
+        let status = call(&mut harness.client, false, token, Some(instance()), None)
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), expected);
+        assert_eq!(api.count(token).entered, 2, "failures must not be cached");
+        assert_eq!(harness.effects.count(), 1);
+        assert_eq!(harness.auth.in_flight(), 0);
+        harness.finish().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disabling_positive_cache_keeps_concurrent_per_call_reviews() {
+    let api = ApiFixture::start().await;
+    let gate = api.hold("flight-valid");
+    let harness = Harness::start_with_cache_and_capacity(
+        &api,
+        hiroute_management_rpc::KubeReviewCacheConfig {
+            positive_ttl_ms: 0,
+            ..Default::default()
+        },
+        4,
+    )
+    .await;
+    let mut calls = Vec::new();
+    for index in 0..8 {
+        let mut client = harness.client.clone();
+        calls.push(tokio::spawn(async move {
+            call(
+                &mut client,
+                index % 2 == 0,
+                "flight-valid",
+                Some(instance()),
+                None,
+            )
+            .await
+        }));
+    }
+    wait_for(|| api.count("flight-valid").entered == 4).await;
+    assert_eq!(harness.auth.in_flight(), 4);
+    gate.add_permits(8);
+    for pending in calls {
+        pending.await.unwrap().unwrap();
+    }
+    assert_eq!(api.count("flight-valid").entered, 8);
+    assert_eq!(harness.effects.count(), 8);
+    assert_eq!(harness.auth.in_flight(), 0);
+    harness.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_rpc_deadline_does_not_cancel_the_shared_review() {
+    let api = ApiFixture::start().await;
+    let gate = api.hold("flight-valid");
+    let mut harness = Harness::start_with_cache_and_capacity(
+        &api,
+        hiroute_management_rpc::KubeReviewCacheConfig::default(),
+        2,
+    )
+    .await;
+    let mut client = harness.client.clone();
+    let leader = tokio::spawn(async move {
+        call(&mut client, false, "flight-valid", Some(instance()), None).await
+    });
+    wait_for(|| api.count("flight-valid").entered == 1).await;
+    let status = call(
+        &mut harness.client,
+        true,
+        "flight-valid",
+        Some(instance()),
+        Some(Duration::from_millis(60)),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        status.code(),
+        Code::DeadlineExceeded | Code::Cancelled
+    ));
+    assert_eq!(api.count("flight-valid").entered, 1);
+    assert_eq!(api.count("flight-valid").cancelled, 0);
+    assert_eq!(harness.auth.in_flight(), 1);
+    assert_eq!(harness.effects.count(), 0);
+    gate.add_permits(1);
+    leader.await.unwrap().unwrap();
+    assert_eq!(harness.effects.count(), 1);
+    assert_eq!(api.count("flight-valid").entered, 1);
+    assert_eq!(harness.auth.in_flight(), 0);
+    harness.finish().await;
+}

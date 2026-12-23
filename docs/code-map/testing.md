@@ -918,6 +918,10 @@ production assembly and full reference-closure gates.
 [T09 TLS and TokenReview vectors](../../crates/management-rpc/tests/workload_auth.rs)
 exercise both generated RPCs over actual TLS and a controlled HTTPS TokenReview peer,
 with handler-effect counts, deadline/cancellation and late-result assertions.
+They also count simultaneous reviews after cache expiry, verify independent
+progress for a different token and cover per-call review with caching disabled.
+[Admission tests](../../crates/management-rpc/src/auth/tests.rs) check that
+cancellation releases a review slot and a live waiter can take over.
 [Projected TLS listener cases](../../crates/management-rpc/tests/tls_listener.rs)
 cover live rotation, wrong-key retention, expiry and stalled handshakes.
 The [real management lifetime case](../../crates/daemon/tests/management_rpc.rs)

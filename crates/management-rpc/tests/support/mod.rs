@@ -15,7 +15,7 @@ use hiroute_management_rpc::{
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
@@ -96,6 +96,7 @@ pub struct ApiFixture {
     pub token_file: PathBuf,
     pub counts: Arc<Mutex<HashMap<String, ApiCounts>>>,
     expected_bearer: Arc<Mutex<String>>,
+    gates: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
     task: JoinHandle<()>,
     _files: tempfile::TempDir,
 }
@@ -121,6 +122,8 @@ impl ApiFixture {
         let recorded = counts.clone();
         let expected_bearer = Arc::new(Mutex::new("management-review-credential".to_owned()));
         let server_bearer = expected_bearer.clone();
+        let gates = Arc::new(Mutex::new(HashMap::<String, Arc<Semaphore>>::new()));
+        let server_gates = gates.clone();
         let task = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
             loop {
@@ -130,6 +133,7 @@ impl ApiFixture {
                         let acceptor = acceptor.clone();
                         let recorded = recorded.clone();
                         let expected_bearer = server_bearer.clone();
+                        let gates = server_gates.clone();
                         connections.spawn(async move {
                             let Ok(mut socket) = acceptor.accept(socket).await else { return };
                             let mut bytes = Vec::new();
@@ -164,6 +168,17 @@ impl ApiFixture {
                             assert_eq!(review["spec"]["audiences"], json!([AUDIENCE]));
                             let token = review["spec"]["token"].as_str().unwrap().to_owned();
                             recorded.lock().unwrap().entry(token.clone()).or_insert(ApiCounts::default()).entered += 1;
+                            let gate = gates.lock().unwrap().get(&token).cloned();
+                            if let Some(gate) = gate {
+                                let mut byte = [0];
+                                tokio::select! {
+                                    permit = gate.acquire() => permit.unwrap().forget(),
+                                    _ = socket.read(&mut byte) => {
+                                        recorded.lock().unwrap().get_mut(&token).unwrap().cancelled += 1;
+                                        return;
+                                    }
+                                }
+                            }
                             if token == "slow-late" {
                                 tokio::time::sleep(SLOW_DELAY).await;
                             } else if token.starts_with("slow-") {
@@ -177,7 +192,7 @@ impl ApiFixture {
                                 }
                             }
                             let body = response(&token).to_string();
-                            let status = if token == "api-error" { "503 Service Unavailable" } else { "200 OK" };
+                            let status = if matches!(token.as_str(), "api-error" | "flight-unavailable") { "503 Service Unavailable" } else { "200 OK" };
                             let header = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
                             let _ = socket.write_all(header.as_bytes()).await;
                             let _ = socket.write_all(body.as_bytes()).await;
@@ -199,9 +214,23 @@ impl ApiFixture {
             token_file,
             counts,
             expected_bearer,
+            gates,
             task,
             _files: files,
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn hold(&self, token: &str) -> Arc<Semaphore> {
+        let gate = Arc::new(Semaphore::new(0));
+        assert!(
+            self.gates
+                .lock()
+                .unwrap()
+                .insert(token.to_owned(), gate.clone())
+                .is_none()
+        );
+        gate
     }
 
     pub fn stop(&self) {
@@ -244,7 +273,7 @@ fn response(token: &str) -> Value {
         }
     });
     match token {
-        "invalid-issuer" | "expired" | "invalid-audience" => {
+        "invalid-issuer" | "expired" | "invalid-audience" | "flight-denied" => {
             status = json!({"authenticated":false,"error":"synthetic rejected token"});
         }
         "wrong-returned-audience" => status["audiences"] = json!(["other-service"]),
@@ -270,7 +299,7 @@ fn response(token: &str) -> Value {
                 json!(["different-pod"])
         }
         "valid" | "slow-configured" | "slow-deadline" | "slow-cancel" | "slow-late"
-        | "api-error" => {}
+        | "api-error" | "flight-valid" | "flight-unavailable" => {}
         _ => status = json!({"authenticated":false,"error":"unknown synthetic token"}),
     }
     json!({"apiVersion":"authentication.k8s.io/v1","kind":"TokenReview","status":status})
@@ -292,7 +321,7 @@ pub struct Harness {
 impl Harness {
     pub async fn start(api: &ApiFixture, timeout: Duration) -> Self {
         let effects = Effects::default();
-        Self::start_inner(api, timeout, effects.clone(), effects.clone(), None).await
+        Self::start_inner(api, timeout, effects.clone(), effects.clone(), None, 1).await
     }
 
     #[allow(dead_code)]
@@ -301,7 +330,7 @@ impl Harness {
         timeout: Duration,
         handlers: H,
     ) -> Self {
-        Self::start_inner(api, timeout, handlers, Effects::default(), None).await
+        Self::start_inner(api, timeout, handlers, Effects::default(), None, 1).await
     }
 
     #[allow(dead_code)]
@@ -316,6 +345,25 @@ impl Harness {
             effects.clone(),
             effects,
             Some(cache),
+            1,
+        )
+        .await
+    }
+
+    #[allow(dead_code)]
+    pub async fn start_with_cache_and_capacity(
+        api: &ApiFixture,
+        cache: hiroute_management_rpc::KubeReviewCacheConfig,
+        capacity: usize,
+    ) -> Self {
+        let effects = Effects::default();
+        Self::start_inner(
+            api,
+            Duration::from_secs(2),
+            effects.clone(),
+            effects,
+            Some(cache),
+            capacity,
         )
         .await
     }
@@ -326,6 +374,7 @@ impl Harness {
         handlers: H,
         effects: Effects,
         cache: Option<hiroute_management_rpc::KubeReviewCacheConfig>,
+        capacity: usize,
     ) -> Self {
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let files = tempfile::tempdir().unwrap();
@@ -357,7 +406,7 @@ impl Harness {
                 service_account: "gateway".into(),
             },
             timeout,
-            1,
+            capacity,
         )
         .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

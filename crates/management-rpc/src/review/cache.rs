@@ -45,7 +45,7 @@ impl KubeReviewCacheConfig {
     }
 }
 
-pub(super) type CacheKey = [u8; 32];
+pub(crate) type CacheKey = [u8; 32];
 
 pub(super) fn cache_key(
     token: &str,

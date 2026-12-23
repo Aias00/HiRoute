@@ -7,7 +7,10 @@ use tokio::{
 };
 use tonic::{Request, Status, metadata::MetadataMap};
 
-use crate::{AllowedServiceAccount, KubeTokenReviewer, WorkloadIdentity};
+use crate::{AllowedServiceAccount, KubeTokenReviewer, WorkloadIdentity, review::CacheKey};
+
+mod flights;
+use flights::Flights;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Arrival(Instant);
@@ -27,6 +30,7 @@ struct Config {
     timeout: Duration,
     capacity: usize,
     permits: Semaphore,
+    flights: Flights,
 }
 
 impl AuthBoundary {
@@ -63,6 +67,7 @@ impl AuthBoundary {
             timeout,
             capacity: max_in_flight,
             permits: Semaphore::new(max_in_flight),
+            flights: Flights::default(),
         })))
     }
 
@@ -81,22 +86,17 @@ impl AuthBoundary {
         if Instant::now() >= deadline {
             return Err(review_timeout());
         }
-        if let Some(identity) = self
-            .0
-            .reviewer
-            .cached_identity(token, &self.0.allowed, claimed)
-        {
-            return if Instant::now() < deadline {
-                Ok(identity)
-            } else {
-                Err(review_timeout())
-            };
-        }
-        let review = self
-            .0
-            .reviewer
-            .authenticate(token, &self.0.allowed, claimed, deadline);
-        bounded_review(&self.0.permits, deadline, review).await
+        let reviewer = &self.0.reviewer;
+        let key = reviewer.decision_key(token, &self.0.allowed, claimed)?;
+        let review = reviewer.authenticate(token, &self.0.allowed, claimed, key, deadline);
+        bounded_review(
+            &self.0.permits,
+            deadline,
+            key.map(|key| (&self.0.flights, key)),
+            |key| reviewer.cached_identity(key),
+            review,
+        )
+        .await
     }
 }
 
@@ -121,17 +121,52 @@ pub(crate) fn review_deadline<T>(
 async fn bounded_review<T>(
     permits: &Semaphore,
     deadline: Instant,
+    flight: Option<(&Flights, CacheKey)>,
+    cached: impl Fn(&CacheKey) -> Option<T>,
     review: impl Future<Output = Result<T, Status>>,
 ) -> Result<T, Status> {
     let admitted = async {
-        let _permit = permits
-            .acquire()
-            .await
-            .map_err(|_| Status::unavailable("TokenReview unavailable"))?;
-        if Instant::now() >= deadline {
-            return Err(review_timeout());
+        loop {
+            if Instant::now() >= deadline {
+                return Err(review_timeout());
+            }
+            if let Some((flights, key)) = flight {
+                if let Some(identity) = cached(&key) {
+                    return Ok(identity);
+                }
+                if let Some(waiter) = flights.subscribe(key) {
+                    waiter.wait().await?;
+                    continue;
+                }
+            }
+            let permit = permits
+                .acquire()
+                .await
+                .map_err(|_| Status::unavailable("TokenReview unavailable"))?;
+            if Instant::now() >= deadline {
+                return Err(review_timeout());
+            }
+            let Some((flights, key)) = flight else {
+                return review.await;
+            };
+            // Another RPC may have won admission while we queued. Only
+            // leaders own permits and entries, bounding both by capacity.
+            match flights.start(key) {
+                Ok(leader) => {
+                    let result = review.await;
+                    if let Err(error) = &result
+                        && Instant::now() < deadline
+                    {
+                        leader.reject(error);
+                    }
+                    return result;
+                }
+                Err(waiter) => {
+                    drop(permit);
+                    waiter.wait().await?;
+                }
+            }
         }
-        review.await
     };
     let result = timeout_at(deadline, admitted)
         .await

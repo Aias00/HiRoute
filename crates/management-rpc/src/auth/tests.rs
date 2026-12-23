@@ -76,7 +76,7 @@ async fn dropping_a_pending_review_releases_slot_and_discards_late_result() {
     let deadline = Instant::now() + Duration::from_secs(10);
     let (reply, response) = oneshot::channel::<()>();
     {
-        let mut pending = Box::pin(bounded_review(&permits, deadline, async {
+        let mut pending = Box::pin(bounded_review(&permits, deadline, None, |_| None, async {
             response.await.unwrap();
             Ok(())
         }));
@@ -86,7 +86,7 @@ async fn dropping_a_pending_review_releases_slot_and_discards_late_result() {
     assert!(reply.send(()).is_err());
     assert_eq!(permits.available_permits(), 1);
     assert!(
-        bounded_review(&permits, deadline, async { Ok(()) })
+        bounded_review(&permits, deadline, None, |_| None, async { Ok(()) })
             .await
             .is_ok()
     );
@@ -97,11 +97,144 @@ async fn review_queued_past_deadline_never_sends_to_apiserver() {
     let permits = Semaphore::new(1);
     let busy = permits.acquire().await.unwrap();
     let deadline = Instant::now() + Duration::from_millis(5);
-    let result = bounded_review::<()>(&permits, deadline, async {
+    let result = bounded_review::<()>(&permits, deadline, None, |_| None, async {
         panic!("expired queued review was polled");
     })
     .await;
     assert_eq!(result.unwrap_err().code(), Code::DeadlineExceeded);
     drop(busy);
     assert_eq!(permits.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn cancelling_owner_allows_one_waiter_to_replace_it() {
+    let permits = Semaphore::new(2);
+    let flights = Flights::default();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let key = [7; 32];
+    let pending = || {
+        bounded_review::<()>(
+            &permits,
+            deadline,
+            Some((&flights, key)),
+            |_| None,
+            std::future::pending(),
+        )
+    };
+    let mut owner = Box::pin(pending());
+    let mut next = Box::pin(pending());
+    let mut other = Box::pin(pending());
+    for call in [&mut owner, &mut next, &mut other] {
+        assert!(futures::poll!(call).is_pending());
+    }
+    assert_eq!(permits.available_permits(), 1);
+    drop(owner);
+    assert_eq!(permits.available_permits(), 2);
+    assert!(futures::poll!(&mut next).is_pending());
+    assert!(futures::poll!(&mut other).is_pending());
+    assert_eq!(permits.available_permits(), 1);
+    drop(other);
+    assert_eq!(permits.available_permits(), 1);
+    drop(next);
+    assert_eq!(permits.available_permits(), 2);
+    assert!(flights.subscribe(key).is_none());
+}
+
+#[tokio::test]
+async fn waiter_timeout_does_not_cancel_owner_or_admit_business() {
+    let permits = Semaphore::new(1);
+    let flights = Flights::default();
+    let key = [1; 32];
+    let (tx, rx) = oneshot::channel();
+    let mut owner = Box::pin(bounded_review(
+        &permits,
+        Instant::now() + Duration::from_secs(5),
+        Some((&flights, key)),
+        |_| None,
+        async { Ok(rx.await.unwrap()) },
+    ));
+    assert!(futures::poll!(&mut owner).is_pending());
+    let result = bounded_review::<()>(
+        &permits,
+        Instant::now() + Duration::from_millis(10),
+        Some((&flights, key)),
+        |_| None,
+        async { panic!("waiter initiated a review") },
+    )
+    .await;
+    assert_eq!(result.unwrap_err().code(), Code::DeadlineExceeded);
+    assert_eq!(permits.available_permits(), 0);
+    tx.send(17).unwrap();
+    assert_eq!(owner.await.unwrap(), 17);
+    assert_eq!(permits.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn owner_timeout_does_not_shorten_waiters_deadline() {
+    let permits = Semaphore::new(1);
+    let flights = Flights::default();
+    let key = [9; 32];
+    let owner = bounded_review::<()>(
+        &permits,
+        Instant::now() + Duration::from_millis(20),
+        Some((&flights, key)),
+        |_| None,
+        std::future::pending(),
+    );
+    let waiter = bounded_review(
+        &permits,
+        Instant::now() + Duration::from_secs(5),
+        Some((&flights, key)),
+        |_| None,
+        async { Ok(17) },
+    );
+    let (a, b) = tokio::join!(biased; owner, waiter);
+    assert_eq!(a.unwrap_err().code(), Code::DeadlineExceeded);
+    assert_eq!(b.unwrap(), 17);
+    assert!(flights.subscribe(key).is_none());
+}
+
+#[tokio::test]
+async fn refusal_is_shared_only_with_current_waiters() {
+    let permits = Semaphore::new(2);
+    let flights = Flights::default();
+    let key = [3; 32];
+    let flight = Some((&flights, key));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for code in [
+        Code::Unavailable,
+        Code::Unauthenticated,
+        Code::PermissionDenied,
+    ] {
+        let (tx, rx) = oneshot::channel();
+        let mut owner = Box::pin(bounded_review::<()>(
+            &permits,
+            deadline,
+            flight,
+            |_| None,
+            async {
+                rx.await.unwrap();
+                Err(Status::new(code, "rejected"))
+            },
+        ));
+        let mut waiter = Box::pin(bounded_review::<()>(
+            &permits,
+            deadline,
+            flight,
+            |_| None,
+            async { panic!("duplicate review") },
+        ));
+        assert!(futures::poll!(&mut owner).is_pending());
+        assert!(futures::poll!(&mut waiter).is_pending());
+        tx.send(()).unwrap();
+        assert_eq!(owner.await.unwrap_err().code(), code);
+        assert!(flights.subscribe(key).is_none());
+        // A subsequent request is independent, even before the old waiter wakes.
+        assert!(
+            bounded_review(&permits, deadline, flight, |_| None, async { Ok(()) })
+                .await
+                .is_ok()
+        );
+        assert_eq!(waiter.await.unwrap_err().code(), code);
+    }
 }

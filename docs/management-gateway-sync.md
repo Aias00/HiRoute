@@ -40,6 +40,23 @@ hit still requires the RPC deadline to be live. Failures are never cached.
 The fixed lifetime starts when the review begins and never slides on use;
 unverified JWT claims, including `exp`, do not participate.
 
+With the positive cache enabled, RPCs reaching the same Management authentication
+boundary can join an in-flight review for the exact same cache key. Only the
+caller performing the review holds a permit. Waiters keep their own deadlines
+and recheck the positive cache before dispatch. A rejected review or API error
+is shared only with its current waiters. Cancelling a waiter leaves the review
+running. If the reviewing caller disconnects or times out, a remaining caller
+can start a fresh review. No background request outlives its owner.
+
+Each RPC still performs its own business admission. This coordination is
+process-local and never combines different tokens or Pod UIDs. With
+`positive_ttl_ms=0`, concurrent calls also require separate reviews.
+
+开启正向缓存后，同一管理进程中使用相同令牌、受众、服务账号和 Pod 身份的并发请求
+可以共用正在执行的 TokenReview。各请求独立计时，等待者不占用复核并发名额。
+复核失败仅通知本次等待者，后续请求重新复核。发起复核的请求超时或取消后，
+仍在等待的请求可以接手。关闭正向缓存时，每个请求仍单独复核。
+
 With defaults, a previously verified token or bound Pod revoked in Kubernetes
 may remain usable for at most five seconds from its last review's start. Set
 `token_review_cache.positive_ttl_ms=0` when deployment policy requires a fresh

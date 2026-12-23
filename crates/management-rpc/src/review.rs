@@ -3,6 +3,7 @@
 //! supplies workload authority; unverified JWT claims are never identity input.
 
 mod cache;
+pub(crate) use cache::CacheKey;
 pub use cache::KubeReviewCacheConfig;
 use cache::{CachedBearer, PositiveCache, cache_key};
 
@@ -131,6 +132,20 @@ impl KubeTokenReviewer {
         })
     }
 
+    pub(crate) fn decision_key(
+        &self,
+        token: &str,
+        allowed: &AllowedServiceAccount,
+        claimed: Option<&InstanceIdentity>,
+    ) -> Result<Option<CacheKey>, Status> {
+        if !valid_bearer(token) {
+            return Err(Status::unauthenticated("invalid workload bearer token"));
+        }
+        Ok((self.cache_config.positive_ttl_ms > 0)
+            .then(|| cache_key(token, allowed, claimed))
+            .flatten())
+    }
+
     /// The caller bounds this entire future by the shorter review/RPC deadline.
     /// Dropping it cancels local HTTP/body waiting. It spawns no review task and
     /// never dispatches business work, including after an API response arrives.
@@ -139,18 +154,14 @@ impl KubeTokenReviewer {
         token: &str,
         allowed: &AllowedServiceAccount,
         claimed: Option<&InstanceIdentity>,
+        key: Option<CacheKey>,
         deadline: tokio::time::Instant,
     ) -> Result<WorkloadIdentity, Status> {
-        if !valid_bearer(token) {
-            return Err(Status::unauthenticated("invalid workload bearer token"));
-        }
-        let started = Instant::now();
-        let key = (self.cache_config.positive_ttl_ms > 0)
-            .then(|| cache_key(token, allowed, claimed))
-            .flatten();
-        if let Some(identity) = self.cached_identity(token, allowed, claimed) {
+        // A review may have completed while we waited for a permit.
+        if let Some(identity) = key.and_then(|key| self.cached_identity(&key)) {
             return Ok(identity);
         }
+        let started = Instant::now();
         let result = self.review_token(token, allowed, claimed).await;
         if let Some(key) = key {
             let mut cache = self
@@ -176,20 +187,11 @@ impl KubeTokenReviewer {
         result
     }
 
-    pub(crate) fn cached_identity(
-        &self,
-        token: &str,
-        allowed: &AllowedServiceAccount,
-        claimed: Option<&InstanceIdentity>,
-    ) -> Option<WorkloadIdentity> {
-        if self.cache_config.positive_ttl_ms == 0 || !valid_bearer(token) {
-            return None;
-        }
-        let key = cache_key(token, allowed, claimed)?;
+    pub(crate) fn cached_identity(&self, key: &CacheKey) -> Option<WorkloadIdentity> {
         self.positive
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .get(&key, Instant::now())
+            .get(key, Instant::now())
     }
 
     async fn review_token(
