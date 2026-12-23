@@ -31,6 +31,15 @@ const WS: &str = "personal/default";
 const PRODUCER: &str = "usage-producer-a";
 const REQUEST: &str = "usage-request";
 
+fn caller() -> WorkloadIdentity {
+    WorkloadIdentity {
+        namespace: "gateway-system".into(),
+        service_account: "gateway".into(),
+        pod_name: "gateway-1".into(),
+        pod_uid: "pod-uid-1".into(),
+    }
+}
+
 fn receiver(pool: PgPool, epoch: &str) -> UsageReceiver {
     UsageReceiver::new_direct(pool, WS.into(), epoch.into())
 }
