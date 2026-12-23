@@ -12,6 +12,7 @@ mod release_catalog;
 pub mod role_all;
 
 pub mod gateway_ports;
+pub mod quota_provision;
 pub use control::{ControlEndpoint, LocalControlDaemon, serve_production_control};
 #[cfg(any(unix, windows))]
 pub use role_all::{RoleAllConfig, RoleAllCpaConfig, RoleAllError, RoleAllHandle, start_role_all};

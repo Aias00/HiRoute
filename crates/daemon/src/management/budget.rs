@@ -1,10 +1,10 @@
-//! Separate management reader credentials never grant ledger initialization or renewal.
+//! Shared management connection for balance reads and retirement, never issuance.
 use hiroute_gateway::{
     quota_balance::RedisQuotaBalanceReader,
     shared_redis::{RedisConfig, SharedRedis},
 };
 use serde::Deserialize;
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,6 +21,7 @@ pub struct ManagementBudgetRedisDeployment {
 
 pub(crate) struct ManagementBudgetReader {
     pub(crate) reader: RedisQuotaBalanceReader,
+    pub(super) redis: Arc<SharedRedis>,
     pub(crate) target: String,
     pub(crate) prefix: String,
     pub(crate) call_budget: Duration,
@@ -55,7 +56,8 @@ impl ManagementBudgetRedisDeployment {
             .build()
             .map_err(|_| "management budget reader runtime unavailable")?;
         Ok(ManagementBudgetReader {
-            reader: RedisQuotaBalanceReader::new(redis),
+            reader: RedisQuotaBalanceReader::new(redis.clone()),
+            redis,
             target: self.url,
             prefix: self.prefix,
             call_budget,

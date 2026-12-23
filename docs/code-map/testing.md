@@ -884,6 +884,15 @@ exercise the [optional Direct monitor](../../deploy/helm/hiroute/templates/usage
 Check discovery against actual Pod UIDs separately from these synthetic samples.
 This proves the management database foundation, not a Gateway database path,
 enterprise business repository, billing ACK or complete management process.
+[Retired quota sweep](../../scripts/test-quota-sweep-host.py) takes the same
+binary and fixture arguments as [one-shot provisioning](../../scripts/test-quota-provision-host.py).
+Pass `--management-test-binary` with the matching daemon library test executable
+to exercise the [Management timer](../../crates/daemon/src/management/quota_cleanup.rs)
+with the ordinary runtime PG role. The test starts the first pass immediately
+against disposable PostgreSQL and TLS Redis with synthetic grants, including
+an ACL refusal. Without that flag the CLI runs the same ledger checks.
+The [backup lifecycle test](../../crates/daemon/src/management/backup_lifecycle_tests.rs)
+covers shutdown while the initial timer is sleeping.
 Shared Key quota regressions live in `gateway::key_spending::tests` (real isolated
 TLS Redis) and `ports::spending::tests` (cancelled admission/send intent and exact
 cleanup proof). `control-protocol/tests/key_spending.rs` locks optional-component

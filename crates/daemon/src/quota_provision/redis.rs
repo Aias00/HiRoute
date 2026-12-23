@@ -1,3 +1,4 @@
+use hiroute_daemon::quota_provision::Error;
 use hiroute_domain::WorkspaceId;
 use hiroute_gateway::{
     ports::ExecutionScope,
@@ -6,23 +7,6 @@ use hiroute_gateway::{
 use hiroute_management_storage::quota_provision::QuotaProvisionClaim;
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, thiserror::Error)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Error {
-    #[error("invalid management quota provisioning input")]
-    InvalidInput,
-    #[error("quota provisioning outcome is unavailable")]
-    Unavailable,
-    #[error("quota provisioning authority or ledger state was rejected")]
-    Rejected,
-    #[error("consumed quota grant requires ledger reconciliation")]
-    LedgerMissing,
-    #[error("quota ledger policy conflicts with the authorized definition")]
-    PolicyConflict,
-    #[error("quota ledger belongs to another issuance authority")]
-    AuthorityConflict,
-}
 
 /// A consumed durable grant may verify an existing account, but cannot recreate
 /// it after loss. Only the management database's committed claim enters here.

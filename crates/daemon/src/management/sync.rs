@@ -40,7 +40,7 @@ pub struct GatewaySyncDeployment {
     /// Management ACL only; it is never inherited from a Gateway deployment.
     #[serde(default)]
     pub deletion_redis: Option<super::ManagementDeletionRedisDeployment>,
-    /// Separate read-only ACL for published Key execution-ledger balances.
+    /// Management connection for budget reads and retired reservation maintenance.
     #[serde(default)]
     pub budget_redis: Option<super::ManagementBudgetRedisDeployment>,
 }

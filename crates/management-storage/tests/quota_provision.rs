@@ -145,6 +145,18 @@ fn real_pg_retired_quota_preserves_grants_and_restricts_authority_and_privileges
     insert_grant(&server, &grant, true, false);
     let schema = companion_schema("hiroute");
     server.runtime().block_on(async {
+        let runtime_pool = PgPool::open(runtime_config.clone()).await.unwrap();
+        assert!(runtime_pool.managed_retired_quota_candidates(&workspace, &grant.redis_target, &grant.redis_prefix, None).await.is_err(), "uninstalled read permissions must not be bypassed");
+        let migration = PgPool::open(server.config("migrate")).await.unwrap();
+        // This is the existing reader installation. No new grant, financial
+        // role or permission is introduced for resident maintenance.
+        migration.bootstrap_gateway_sync("hiroute_runtime").await.unwrap();
+        let managed = |grant: &QuotaProvisionGrant| {
+            let pool = runtime_pool.clone();
+            let grant = grant.clone();
+            async move { pool.managed_retired_quota_provision(&grant.workspace_id, &grant.grant_id,
+                &grant.redis_target, &grant.redis_prefix).await }
+        };
         let mut config = runtime_config;
         config.username = provisioner.clone();
         let pool = PgPool::open(config).await.unwrap();
@@ -172,23 +184,45 @@ fn real_pg_retired_quota_preserves_grants_and_restricts_authority_and_privileges
         }
         let after: String = db.query_one(&format!("SELECT json_agg(g ORDER BY grant_id)::text FROM \"{schema}\".quota_provision_grants g"), &[]).await.unwrap().get(0);
         assert_eq!(before, after, "retirement cannot register or change grants");
+        for _ in 0..2 {
+            let claim = managed(&grant).await.unwrap();
+            assert!(!claim.first_use && claim.imported.is_none());
+            assert_eq!(claim.grant_digest, CanonicalDigest::of(&grant).unwrap().as_str());
+            assert_eq!(claim.opening_micros, grant.opening_micros);
+        }
+        let managed_rows: String = runtime_pool.get().await.unwrap().query_one(
+            &format!("SELECT json_agg(g ORDER BY grant_id)::text FROM \"{schema}\".quota_provision_grants g"), &[]).await.unwrap().get(0);
+        assert_eq!(before, managed_rows, "resident maintenance must only read grants");
+        assert!(runtime_pool.retired_quota_candidates(&workspace, &grant.redis_target, &grant.redis_prefix, None).await.is_err());
+        assert!(retired(&runtime_pool, &grant).await.is_err());
+        assert!(pool.managed_retired_quota_candidates(&workspace, &grant.redis_target, &grant.redis_prefix, None).await.is_err());
+        assert!(pool.managed_retired_quota_provision(&workspace, &grant.grant_id, &grant.redis_target, &grant.redis_prefix).await.is_err());
+        let permissions = runtime_pool.get().await.unwrap().query_one(
+            "SELECT has_column_privilege(current_user,$1,'claimed','UPDATE'),has_table_privilege(current_user,$1,'INSERT'),has_function_privilege(current_user,$2,'EXECUTE')",
+            &[&format!("{schema}.quota_provision_grants"), &format!("{schema}.quota_retired_workspace(text,text)")]).await.unwrap();
+        assert!((0..3).all(|n| !permissions.get::<_,bool>(n)));
+
         assert!(matches!(pool.claim_quota_provision(&workspace, &grant.grant_id, &grant.redis_target, &grant.redis_prefix).await, Err(Error::InvalidGrant)));
 
         let unclaimed = variant(&grant, "retired-unclaimed");
         insert_grant(&server, &unclaimed, false, false);
         assert!(matches!(retired(&pool, &unclaimed).await, Err(Error::InvalidGrant)));
+        assert!(matches!(managed(&unclaimed).await, Err(Error::InvalidGrant)));
         assert!(!db.query_one(&format!("SELECT claimed FROM \"{schema}\".quota_provision_grants WHERE grant_id=$1"), &[&unclaimed.grant_id]).await.unwrap().get::<_, bool>(0));
         let mut active = variant(&grant, "retired-active");
         active.expires_at_unix_ms = 9_007_199_254_740_991;
         insert_grant(&server, &active, false, false);
         assert!(matches!(retired(&pool, &active).await, Err(Error::InvalidGrant)));
+        assert!(matches!(managed(&active).await, Err(Error::InvalidGrant)));
         for expected in [true, false] {
             assert_eq!(pool.claim_quota_provision(&workspace, &active.grant_id, &active.redis_target, &active.redis_prefix).await.unwrap().first_use, expected);
         }
         assert!(matches!(retired(&pool, &active).await, Err(Error::InvalidGrant)));
+        assert!(matches!(managed(&active).await, Err(Error::InvalidGrant)));
         assert!(matches!(retired(&pool, &variant(&grant, "retired-missing")).await, Err(Error::MissingAuthority)));
         for (target, prefix) in [("rediss://localhost:6379/1", grant.redis_prefix.as_str()), (grant.redis_target.as_str(), "other:")] {
             assert!(matches!(pool.retired_quota_provision(&workspace, &grant.grant_id, target, prefix).await, Err(Error::InvalidGrant)));
+            assert!(matches!(runtime_pool.managed_retired_quota_provision(&workspace, &grant.grant_id, target, prefix).await, Err(Error::InvalidGrant)));
         }
         let mut imported = variant(&grant, "retired-imported");
         imported.import = Some(QuotaImportBinding {
@@ -197,23 +231,52 @@ fn real_pg_retired_quota_preserves_grants_and_restricts_authority_and_privileges
         });
         insert_grant(&server, &imported, true, false);
         assert!(matches!(retired(&pool, &imported).await, Err(Error::InvalidGrant)));
+        assert!(matches!(managed(&imported).await, Err(Error::InvalidGrant)));
+        // Discover via the restricted provisioner role. The import, active,
+        // unclaimed, wrong epoch and wrong Redis bindings must never be selected.
+        let mut previous = variant(&grant, "retired-previous");
+        previous.control_epoch = "replacement-control".into();
+        insert_grant(&server, &previous, true, false);
+        let mut other = variant(&grant, "retired-other-redis");
+        other.redis_prefix = "other:".into();
+        insert_grant(&server, &other, true, false);
+        let candidates = |after| pool.retired_quota_candidates(
+            &workspace, &grant.redis_target, &grant.redis_prefix, after
+        );
+        assert_eq!(candidates(None).await.unwrap(), [grant.grant_id.as_str()]);
+        assert_eq!(runtime_pool.managed_retired_quota_candidates(&workspace, &grant.redis_target, &grant.redis_prefix, None).await.unwrap(), [grant.grant_id.as_str()]);
+        assert!(matches!(managed(&previous).await, Err(Error::MissingAuthority)));
+        for n in 0..34 {
+            insert_grant(&server, &variant(&grant, &format!("retired-page-{n:02}")), true, false);
+        }
+        let first = candidates(None).await.unwrap();
+        assert_eq!(first.len(), 32);
+        assert_eq!(runtime_pool.managed_retired_quota_candidates(&workspace, &grant.redis_target, &grant.redis_prefix, None).await.unwrap(), first);
+        let last = candidates(Some(first.last().unwrap().as_str())).await.unwrap();
+        assert_eq!(last, ["retired-page-31", "retired-page-32", "retired-page-33"]);
+        assert_eq!(runtime_pool.managed_retired_quota_candidates(&workspace, &grant.redis_target, &grant.redis_prefix, Some(first.last().unwrap().as_str())).await.unwrap(), last);
+        assert!(candidates(Some("retired-page-33")).await.unwrap().is_empty());
         let corrupt = variant(&grant, "retired-corrupt");
         insert_grant(&server, &corrupt, true, true);
         assert!(matches!(retired(&pool, &corrupt).await, Err(Error::InvalidGrant)));
+        assert!(matches!(managed(&corrupt).await, Err(Error::InvalidGrant)));
 
         let foreign = common::workspace();
         server.operator_sql(&format!("INSERT INTO hiroute.workspace_revision_heads(workspace_id,revision) VALUES('{foreign}',0)"));
         assert!(matches!(pool.retired_quota_provision(&foreign, &grant.grant_id, &grant.redis_target, &grant.redis_prefix).await, Err(Error::InvalidGrant)));
         server.operator_sql(&format!("UPDATE hiroute.key_budget_definitions SET definition_digest='stale' WHERE workspace_id='{workspace}'"));
         assert!(matches!(retired(&pool, &grant).await, Err(Error::StaleDefinition)));
+        assert!(matches!(managed(&grant).await, Err(Error::StaleDefinition)));
         server.operator_sql(&format!("UPDATE hiroute.key_budget_definitions SET definition_digest='{}' WHERE workspace_id='{workspace}'", grant.definition_digest));
         for change in ["state='failed'", "finalization_pending=true"] {
             server.operator_sql(&format!("UPDATE hiroute.operations SET {change} WHERE operation_id='{}'", grant.definition_owner_operation_id));
             assert!(matches!(retired(&pool, &grant).await, Err(Error::RecoveryRequired)));
+            assert!(matches!(managed(&grant).await, Err(Error::RecoveryRequired)));
             server.operator_sql(&format!("UPDATE hiroute.operations SET state='succeeded',finalization_pending=false WHERE operation_id='{}'", grant.definition_owner_operation_id));
         }
         server.operator_sql(&format!("INSERT INTO hiroute.writer_claim(workspace_id,operation_id) VALUES('{workspace}','{}')", grant.definition_owner_operation_id));
         assert!(matches!(retired(&pool, &grant).await, Err(Error::RecoveryRequired)));
+        assert!(matches!(managed(&grant).await, Err(Error::RecoveryRequired)));
         server.operator_sql(&format!("DELETE FROM hiroute.writer_claim WHERE workspace_id='{workspace}'; UPDATE hiroute.gateway_sync_workspaces SET control_epoch='replacement-control' WHERE workspace_id='{workspace}'"));
         assert!(matches!(retired(&pool, &grant).await, Err(Error::MissingAuthority)));
         server.operator_sql(&format!("UPDATE hiroute.gateway_sync_workspaces SET control_epoch='retired-control' WHERE workspace_id='{workspace}'; UPDATE hiroute.gateway_control_epochs SET recovery_ready=false WHERE workspace_id='{workspace}' AND control_epoch='retired-control'"));
@@ -224,5 +287,14 @@ fn real_pg_retired_quota_preserves_grants_and_restricts_authority_and_privileges
         let migration = PgPool::open(server.config("migrate")).await.unwrap();
         migration.bootstrap_quota_provision(&provisioner, &issuer).await.unwrap();
         assert!(!retired(&pool, &grant).await.unwrap().first_use);
+        server.operator_sql("UPDATE hiroute.management_backup_gate SET freeze_id='resident-quota-fixture',previous_connection_limit=-1 WHERE singleton");
+        assert!(matches!(managed(&grant).await, Err(Error::RecoveryRequired)));
+        assert!(matches!(runtime_pool.managed_retired_quota_candidates(&workspace, &grant.redis_target, &grant.redis_prefix, None).await, Err(Error::RecoveryRequired)));
+        server.operator_sql("UPDATE hiroute.management_backup_gate SET freeze_id=NULL,previous_connection_limit=NULL WHERE singleton");
+        assert!(!managed(&grant).await.unwrap().first_use);
+        server.operator_sql(&format!("ALTER TABLE \"{schema}\".quota_provision_grants DISABLE TRIGGER quota_provision_immutable"));
+        assert!(matches!(managed(&grant).await, Err(Error::Schema)));
+        assert!(matches!(runtime_pool.managed_retired_quota_candidates(&workspace, &grant.redis_target, &grant.redis_prefix, None).await, Err(Error::Schema)));
+        server.operator_sql(&format!("ALTER TABLE \"{schema}\".quota_provision_grants ENABLE TRIGGER quota_provision_immutable"));
     });
 }

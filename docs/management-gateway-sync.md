@@ -162,11 +162,14 @@ Use TLS and a distinct Redis ACL identity. Its `url`, including database, and
 the provisioner's `redis.endpoint`/`redis.prefix`. The reader does not discover
 another endpoint or fall back to a Gateway, provisioner or deletion credential.
 
-Allow only `HELLO`, `SELECT`, `CLIENT SETINFO`, `HMGET`, `PTTL` and `TIME`, with
+Balance reads use `HELLO`, `SELECT`, `CLIENT SETINFO`, `HMGET`, `PTTL` and `TIME`, with
 key access restricted to the provisioned quota key family (`<prefix>quota:*`).
 The reader needs no `EVALSHA`, `SCRIPT LOAD`, write commands or monitoring `PING`.
-Mount its credentials only into management. It never creates missing accounts,
-renews periods, releases reservations or writes Redis.
+Mount its credentials only into Management. Balance queries never write Redis.
+When configured, this same connection is also used by the
+[retired reservation timer](management-postgres.md#prune-retired-key-reservations).
+The timer cannot delete records under a read-only ACL. A denied sweep is
+reported and retried without altering the ACL or the balance query contract.
 
 Install the financial companion first, then rerun the actual production command
 `bootstrap-gateway-sync --runtime-role hiroute_runtime` with the migration config
@@ -179,10 +182,11 @@ spending also return `Unavailable`; no synthetic zero balance is returned.
 
 企业额度查询在同一 `--management-sync-config` 文件中可选配置 `budget_redis`，
 八个字段均须显式提供，使用绝对 Secret 路径、TLS、正数超时及并发上限。地址（含库号）
-与 prefix 必须和签发授权、provision 配置完全一致。独立 ACL 仅允许上述连接及只读命令，
+与 prefix 必须和签发授权、provision 配置完全一致。余额查询仅需上述连接及只读命令，
 键范围限制到 `<prefix>quota:*`，不能复用 Gateway、provisioner 或删除凭据。安装
 companion 后重跑带显式 `--runtime-role` 的正式 `bootstrap-gateway-sync` 命令授予最少列。
-省略配置不影响原 SyncConfig 启动；选中预算后无法核验真实余额或完整历史时返回
+内置额度清理复用此连接，只读账号无法删除记录，权限不足时延后重试。
+省略配置时不启动清理，也不影响原 SyncConfig 启动。选中预算后无法核验真实余额或完整历史时返回
 `Unavailable`，不返回推测的零余额。
 
 ## Discover the current epoch

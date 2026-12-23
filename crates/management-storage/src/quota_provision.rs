@@ -23,6 +23,7 @@ pub use imported::{ImportedQuotaHold, ImportedQuotaOpening, QuotaImportBinding};
 enum ClaimMode {
     Opening,
     Retired,
+    ManagedRetired,
 }
 
 impl ClaimMode {
@@ -34,7 +35,7 @@ impl ClaimMode {
     ) -> Result<(), QuotaProvisionError> {
         match self {
             Self::Opening if now < expires_at => Ok(()),
-            Self::Retired if claimed && now >= expires_at => Ok(()),
+            Self::Retired | Self::ManagedRetired if claimed && now >= expires_at => Ok(()),
             _ => Err(QuotaProvisionError::InvalidGrant),
         }
     }
@@ -196,24 +197,35 @@ impl PgPool {
             _ => Error::Unavailable,
         })?;
         let mut client = self.get().await.map_err(|_| Error::Unavailable)?;
-        let tx = client.transaction().await.map_err(|_| Error::Unavailable)?;
+        let managed = matches!(mode, ClaimMode::ManagedRetired);
+        let mut transaction = client.build_transaction().read_only(managed);
+        if managed {
+            transaction =
+                transaction.isolation_level(tokio_postgres::IsolationLevel::RepeatableRead);
+        }
+        let tx = transaction.start().await.map_err(|_| Error::Unavailable)?;
         tx.batch_execute("SET LOCAL synchronous_commit=on")
             .await
             .map_err(|_| Error::Unavailable)?;
         let schema = &self.config.schema;
         let companion = companion_schema(schema);
-        install::require_schema(&tx, schema, &companion).await?;
-        // Serialize with every T92 configuration writer and compensation path.
-        let locked = tx
-            .query_one(
-                &format!("SELECT \"{companion}\".quota_lock_workspace($1)"),
-                &[&workspace.as_str()],
-            )
-            .await
-            .map_err(|_| Error::Unavailable)?;
-        if !locked.try_get::<_, bool>(0).map_err(|_| Error::Schema)? {
-            return Err(Error::MissingAuthority);
-        }
+        let managed_epoch = if managed {
+            Some(retired::managed_admission(&tx, schema, &companion, workspace).await?)
+        } else {
+            install::require_schema(&tx, schema, &companion).await?;
+            // Serialize with every T92 configuration writer and compensation path.
+            let locked = tx
+                .query_one(
+                    &format!("SELECT \"{companion}\".quota_lock_workspace($1)"),
+                    &[&workspace.as_str()],
+                )
+                .await
+                .map_err(|_| Error::Unavailable)?;
+            if !locked.try_get::<_, bool>(0).map_err(|_| Error::Schema)? {
+                return Err(Error::MissingAuthority);
+            }
+            None
+        };
         let recovering = tx
             .query_one(
                 &format!(
@@ -229,8 +241,9 @@ impl PgPool {
         {
             return Err(Error::RecoveryRequired);
         }
+        let grant_lock = if managed { "" } else { " FOR UPDATE" };
         let row = tx.query_opt(
-            &format!("SELECT grant_json,grant_digest,claimed,workspace_id,redis_target,redis_prefix,ledger_address FROM \"{companion}\".quota_provision_grants WHERE grant_id=$1 FOR UPDATE"),
+            &format!("SELECT grant_json,grant_digest,claimed,workspace_id,redis_target,redis_prefix,ledger_address FROM \"{companion}\".quota_provision_grants WHERE grant_id=$1{grant_lock}"),
             &[&grant_id],
         ).await.map_err(|_| Error::Unavailable)?.ok_or(Error::MissingAuthority)?;
         let encoded: String = row.try_get(0).map_err(|_| Error::InvalidGrant)?;
@@ -298,6 +311,12 @@ impl PgPool {
             u64::try_from(now).map_err(|_| Error::Unavailable)?,
             grant.expires_at_unix_ms,
         )?;
+        if managed_epoch
+            .as_ref()
+            .is_some_and(|epoch| epoch != &grant.control_epoch)
+        {
+            return Err(Error::MissingAuthority);
+        }
         if matches!(mode, ClaimMode::Retired) {
             retired::require_workspace(&tx, &companion, workspace, &grant.control_epoch).await?;
         }

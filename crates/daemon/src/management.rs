@@ -16,6 +16,7 @@ use crate::{
 };
 
 pub(crate) mod budget;
+pub(crate) mod quota_cleanup;
 pub use budget::ManagementBudgetRedisDeployment;
 pub(crate) mod deletion;
 pub(crate) mod probe;
@@ -62,7 +63,7 @@ impl ManagementHandle {
     pub fn shutdown(&mut self) {
         self.stopped = true;
         self.control.freeze_admission();
-        self._runtime.stop_observation_maintenance();
+        self._runtime.stop_maintenance();
         let backup_drain = self.backup_freeze_requested();
         if let Some(rpc) = &mut self.rpc {
             if backup_drain {
@@ -176,7 +177,7 @@ pub fn start_management_with_probe(
     )
 }
 
-/// Adds only the separately deployed read-only execution-ledger ACL.
+/// The optional budget connection also owns scheduled retired-period cleanup.
 #[allow(clippy::too_many_arguments)]
 pub fn start_management_with_budget_read(
     config: PgConfig,
@@ -219,7 +220,7 @@ pub fn start_management_with_budget_read(
     let (layout, console_control, control) = match control_start {
         Ok(parts) => parts,
         Err(error) => {
-            runtime.stop_observation_maintenance();
+            runtime.stop_maintenance();
             return Err(startup_error_after_drain(
                 error,
                 runtime.finish_backup_drain(STARTUP_DRAIN_TIMEOUT),

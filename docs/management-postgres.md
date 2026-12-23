@@ -516,12 +516,47 @@ occupancy. The command performs a single operation and schedules no renewal.
 
 ### Prune retired Key reservations
 
-Schedule the following maintenance operation for each previously claimed
-ordinary grant. Rerun the quota bootstrap above with the original roles to
-install the epoch check. Use a separate Redis maintenance ACL scoped to the
-ledger prefix. In addition to TLS connection and script execution, it needs
+Management schedules cleanup when its existing [budget Redis connection](management-gateway-sync.md#optional-key-budget-reads)
+is configured. Each process starts a single timer on the budget runtime. The
+first pass starts after one minute. The next pass starts 24 hours after a
+successful pass, or 15 minutes after a failed or partial pass. With no
+`budget_redis` configuration there is no timer. The default Helm chart does
+not supply this connection. No cleanup-specific Kubernetes resource is required.
+
+The timer reuses the Management PG pool and Redis client. Read-only PG
+transactions check the consumed grant, original endpoint and prefix, immutable
+ledger binding, definition, operation, current ready epoch and backup admission.
+The runtime cannot claim, issue or publish credit through this path. No role,
+password or permission is changed. The balance reader itself remains read-only.
+A Redis ACL limited to balance reads cannot perform the cleanup. A denied
+operation records a failure and leaves the affected records in place. There
+is no fallback to Gateway or session deletion credentials.
+
+Each pass reads up to 32 grant IDs at a time, alternating between their ledgers.
+Before each Redis page, Management checks the authority again and ends the PG
+transaction. Each Redis call checks up to 32 index members. A failed grant does
+not block later grants. Management reports aggregate counts for completed scans
+and logs errors without grant IDs, balances or credentials. During shutdown or
+backup drain it stops taking new pages and waits for an outstanding Redis call.
+A restarted process scans from the beginning. Completed pages are idempotent.
+
+For an operator-initiated pass, the existing provisioner role and CLI remain
+separate from the in-process timer. Use the original quota bootstrap to install
+the provisioner's epoch check. Redis pruning uses TLS, script execution,
 `TIME`, `TYPE`, `PTTL`, `HGET`, `SSCAN`, `SCARD`, `SISMEMBER`, `ZSCORE`,
-`SREM` and `DEL`. Keep the management balance reader read-only.
+`SREM` and `DEL` on the configured quota key family. Keep manual writers
+stopped during backup and epoch recovery.
+
+```sh
+hiroute-quota-provision --config /run/hiroute/quota-maintenance.json \
+  --workspace enterprise/example --sweep-retired
+```
+
+This single pass prints `grants`, `pages`, `inspected`, `removed`, `retained`
+and `failed` counts and exits nonzero on partial failure. Do not combine it
+with `--publish`, `--grant-id`, `--prune-retired` or `--cursor`.
+
+For a manual, single-grant page use the existing command.
 
 ```sh
 hiroute-quota-provision --config /run/hiroute/quota-maintenance.json \
@@ -547,7 +582,10 @@ backup or epoch recovery alongside the other ledger writers.
 周期过期且记录进入终态满七天后，运维任务可用 `--prune-retired` 分页清理普通授权的
 已结算或已释放记录。每次最多检查 32 条，按返回的 `next_cursor` 继续至
 `scan_complete`。保留待发送、已发送、结果未知以及无法证明关闭时间的记录。
-清理不会自动启动，请按授权周期安排定时任务，备份和恢复期间暂停。
+Management 复用已有的 `budget_redis` 连接和 PG 运行身份。未配置该连接时不启动清理。
+启动一分钟后运行首轮，成功后间隔 24 小时，失败后间隔 15 分钟重试。仅有余额读取权限时，
+Redis 会拒绝删除。服务保留记录并报告失败，不会自动提权或借用其他账号。停止和备份排空时，
+任务停止接收新页并等待已发送的 Redis 操作结束。手动整轮清理使用 `--sweep-retired`。
 
 ### Read enterprise Key balances
 

@@ -32,6 +32,7 @@ pub(crate) const STARTUP_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) struct EnterpriseRuntime {
     backup: Option<BackupParticipant>,
+    quota_cleanup: Option<crate::management::quota_cleanup::Cleanup>,
     observation_maintenance: Option<super::enterprise_observation::Maintenance>,
     observation_store:
         Option<Arc<hiroute_management_storage::observation_query::PgObservationStore>>,
@@ -103,6 +104,9 @@ impl EnterpriseRuntime {
             })
             .transpose()?;
         let budget_read = budget_read.map(|config| config.open()).transpose()?;
+        let quota_target = budget_read
+            .as_ref()
+            .map(crate::management::quota_cleanup::Target::from);
         let provider = Some(Arc::new(EnterpriseProvider::new(
             config.clone(),
             secrets,
@@ -138,12 +142,24 @@ impl EnterpriseRuntime {
         let observation_maintenance = observation_store
             .clone()
             .map(|store| {
-                super::enterprise_observation::Maintenance::start(store, workspace, shared_deletion)
+                super::enterprise_observation::Maintenance::start(
+                    store,
+                    workspace.clone(),
+                    shared_deletion,
+                )
             })
             .transpose()?;
+        let quota_cleanup = quota_target.and_then(|target| match repository.usage_pool() {
+            Ok(pool) => Some(target.start(pool, workspace)),
+            Err(_) => {
+                eprintln!("management quota cleanup unavailable: database pool unavailable");
+                None
+            }
+        });
         Ok(Self {
             application: ApplicationService::new(ports),
             authority: Arc::new(ManagementAuthority(repository, provider)),
+            quota_cleanup,
             observation_maintenance,
             observation_store,
             backup: None,
@@ -200,7 +216,8 @@ impl EnterpriseRuntime {
             .release_input(id)
     }
 
-    pub(crate) fn stop_observation_maintenance(&mut self) {
+    pub(crate) fn stop_maintenance(&mut self) {
+        self.quota_cleanup.take();
         self.observation_maintenance.take();
     }
 }

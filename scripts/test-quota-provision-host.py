@@ -102,7 +102,7 @@ class Scenario:
             raise AssertionError(f'expected SQLSTATE {sqlstate}, role {role}, exit {result.returncode}')
         return result.stdout.strip()
 
-    def prepare(self):
+    def prepare(self, *, maintenance=False):
         self.pg = self.pg_module.prepare(self.pg_module.owned(self.root / 'pg'), self.args.pg_bin_dir)
         run([self.args.management_db, '--config', self.pg['configs']['migrate'], 'bootstrap-control',
              '--runtime-role', 'hiroute_runtime'])
@@ -143,6 +143,11 @@ class Scenario:
         commands = ['+auth', '+hello', '+select', '+client|setname', '+client|setinfo',
                     '+ping', '+echo', '+type', '+time', '+pttl', '+hget', '+hset',
                     '+evalsha', '+script|load']
+        if maintenance:
+            # Use an isolated maintenance ACL instead of granting the running
+            # fixture's operator account permission to manage Redis users.
+            commands.remove('+hset')
+            commands.extend(['+sscan', '+scard', '+sismember', '+zscore', '+srem', '+del'])
         password_hash = hashlib.sha256(password_file.read_text().strip().encode()).hexdigest()
         lines.append(' '.join(['user hiroute_provisioner reset on', '#' + password_hash,
                                '~' + self.redis['prefix'] + 'quota:*', *commands]))

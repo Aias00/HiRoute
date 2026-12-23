@@ -1,8 +1,8 @@
 //! One-shot management process. Its only caller input to the ledger is the
 //! locator of a durable authorization; the authority supplies every money field.
 #![forbid(unsafe_code)]
-mod prune;
 mod redis;
+use hiroute_daemon::quota_provision;
 
 use clap::Parser;
 use hiroute_domain::WorkspaceId;
@@ -23,8 +23,11 @@ struct Arguments {
     config: PathBuf,
     #[arg(long)]
     workspace: String,
-    #[arg(long)]
-    grant_id: String,
+    #[arg(long, required_unless_present = "sweep_retired")]
+    grant_id: Option<String>,
+    /// Scan all eligible retired grants for this workspace and Redis binding.
+    #[arg(long, conflicts_with_all = ["grant_id", "publish", "prune_retired", "cursor"])]
+    sweep_retired: bool,
     /// Publish the verified period to T07 only after Redis acknowledges success.
     #[arg(long, conflicts_with = "prune_retired")]
     publish: bool,
@@ -94,30 +97,43 @@ async fn provision(args: Arguments) -> Result<Value, String> {
     let pool = PgPool::open(config.postgres)
         .await
         .map_err(|e| e.to_string())?;
+    if args.sweep_retired {
+        let summary = quota_provision::sweep_retired(
+            &pool,
+            &redis,
+            &workspace,
+            &settings.endpoint,
+            allowance,
+        )
+        .await?;
+        if summary.failed > 0 {
+            println!("{}", json!(summary));
+            return Err("retired quota sweep incomplete".into());
+        }
+        return Ok(json!(summary));
+    }
+    let grant_id = args.grant_id.as_deref().ok_or("missing grant id")?;
     if args.prune_retired {
         // This path never claims issuance authority or publishes a period.
         let claim = pool
-            .retired_quota_provision(
-                &workspace,
-                &args.grant_id,
-                &settings.endpoint,
-                redis.prefix(),
-            )
+            .retired_quota_provision(&workspace, grant_id, &settings.endpoint, redis.prefix())
             .await
             .map_err(|e| e.to_string())?;
         let scope = ExecutionScope::new(Instant::now() + allowance, CancellationToken::new());
-        return prune::prune_retired(&redis, &scope, &workspace, claim, args.cursor.as_deref())
-            .await
-            .map_err(|e| e.to_string());
+        return quota_provision::prune_retired(
+            &redis,
+            &scope,
+            &workspace,
+            claim,
+            args.cursor.as_deref(),
+        )
+        .await
+        .map(|receipt| json!(receipt))
+        .map_err(|e| e.to_string());
     }
     // No Redis write until PostgreSQL acknowledges consumption of the one-shot grant.
     let claim = pool
-        .claim_quota_provision(
-            &workspace,
-            &args.grant_id,
-            &settings.endpoint,
-            redis.prefix(),
-        )
+        .claim_quota_provision(&workspace, grant_id, &settings.endpoint, redis.prefix())
         .await
         .map_err(|e| e.to_string())?;
     let grant_digest = claim.grant_digest.clone();
@@ -126,7 +142,7 @@ async fn provision(args: Arguments) -> Result<Value, String> {
         .await
         .map_err(|e| e.to_string())?;
     if args.publish {
-        pool.publish_quota_provision_period(&args.grant_id, &grant_digest)
+        pool.publish_quota_provision_period(grant_id, &grant_digest)
             .await
             .map_err(|_| "Redis ledger verified; period publication unavailable or stale; retry the same grant after recovery without resetting its claim")?;
         receipt["period_published"] = Value::Bool(true);
@@ -137,6 +153,28 @@ async fn provision(args: Arguments) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sweep_cannot_select_an_issuance_or_manual_cursor_path() {
+        let base = [
+            "quota",
+            "--config",
+            "example.json",
+            "--workspace",
+            "example",
+        ];
+        assert!(Arguments::try_parse_from(base).is_err());
+        let sweep = || base.into_iter().chain(["--sweep-retired"]);
+        assert!(Arguments::try_parse_from(sweep()).unwrap().sweep_retired);
+        for extra in [
+            &["--publish"][..],
+            &["--grant-id", "g"],
+            &["--cursor", "cursor"],
+            &["--prune-retired"],
+        ] {
+            assert!(Arguments::try_parse_from(sweep().chain(extra.iter().copied())).is_err());
+        }
+    }
 
     #[test]
     fn retired_pruning_cannot_publish_or_accept_a_cursor_on_the_issuance_path() {

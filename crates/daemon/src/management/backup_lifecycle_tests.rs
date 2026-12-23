@@ -79,5 +79,34 @@ fn failed_management_startups_and_normal_shutdown_leave_drained_boots() {
     management.join(Duration::from_secs(10)).unwrap();
     management.join(Duration::from_secs(10)).unwrap();
     assert_drained_boots(3);
+    drop(management);
+    // The budget worker must not require Redis on the startup path or wait
+    // for its one-minute timer before the backup owner can drain.
+    let mut with_timer = super::start_management_with_budget_read(
+        fixture.config("runtime"),
+        workspace,
+        &storage,
+        &runtime,
+        assets,
+        diagnostics.clone(),
+        super::EnterpriseObservationPorts::unavailable(),
+        None,
+        Some(super::ManagementBudgetRedisDeployment {
+            url: "rediss://localhost:1/0".into(),
+            username: "fixture".into(),
+            password_file: root.join("unused-password"),
+            ca_file: root.join("unused-ca"),
+            prefix: "fixture:".into(),
+            connection_timeout_ms: 1000,
+            operation_timeout_ms: 1000,
+            max_in_flight: 1,
+        }),
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    with_timer.shutdown();
+    with_timer.join(Duration::from_secs(10)).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert_drained_boots(4);
     diagnostics.shutdown();
 }

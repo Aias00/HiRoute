@@ -1,11 +1,10 @@
-use super::redis::Error;
+use super::Error;
 use hiroute_domain::WorkspaceId;
 use hiroute_gateway::{
     ports::ExecutionScope,
     shared_redis::{RedisScript, RedisValue, SharedRedis},
 };
 use hiroute_management_storage::quota_provision::QuotaProvisionClaim;
-use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
 
 /// Closed receipts stay available for duplicate settlement for at least a week.
@@ -67,15 +66,30 @@ fn reservation_suffix(value: &str) -> bool {
         })
 }
 
+#[derive(serde::Serialize)]
+pub struct Receipt {
+    outcome: &'static str,
+    ledger_address: String,
+    ledger_policy_digest: String,
+    grant_digest: String,
+    retention_days: u64,
+    pub inspected: u64,
+    pub removed: u64,
+    pub retained: u64,
+    pending: usize,
+    pub next_cursor: Option<String>,
+    scan_complete: bool,
+}
+
 /// Requires the independent retired-quota PG authorization. This never consumes
 /// a grant, creates credit, publishes a period or mutates any unsettled state.
-pub(crate) async fn prune_retired(
+pub async fn prune_retired(
     redis: &Arc<SharedRedis>,
     scope: &ExecutionScope,
     workspace: &WorkspaceId,
     claim: QuotaProvisionClaim,
     cursor: Option<&str>,
-) -> Result<Value, Error> {
+) -> Result<Receipt, Error> {
     if claim.first_use || claim.imported.is_some() {
         return Err(Error::InvalidInput);
     }
@@ -129,7 +143,7 @@ fn prune_receipt(
     address: &str,
     policy: &str,
     grant: &str,
-) -> Result<Value, Error> {
+) -> Result<Receipt, Error> {
     let [
         RedisValue::Bytes(scan),
         RedisValue::Array(tail),
@@ -174,13 +188,19 @@ fn prune_receipt(
     } else {
         Some(serde_json::to_string(&cursor).map_err(|_| Error::Unavailable)?)
     };
-    Ok(json!({
-        "outcome": "pruned_retired", "ledger_address": address,
-        "ledger_policy_digest": policy, "grant_digest": grant,
-        "retention_days": TERMINAL_RETENTION_MS / (24 * 60 * 60 * 1000),
-        "inspected": inspected, "removed": removed, "retained": retained,
-        "pending": cursor.pending.len(), "next_cursor": next, "scan_complete": done,
-    }))
+    Ok(Receipt {
+        outcome: "pruned_retired",
+        ledger_address: address.to_owned(),
+        ledger_policy_digest: policy.to_owned(),
+        grant_digest: grant.to_owned(),
+        retention_days: TERMINAL_RETENTION_MS / (24 * 60 * 60 * 1000),
+        inspected: inspected as u64,
+        removed: removed as u64,
+        retained: retained as u64,
+        pending: cursor.pending.len(),
+        next_cursor: next,
+        scan_complete: done,
+    })
 }
 
 #[cfg(test)]
@@ -225,6 +245,7 @@ mod prune_tests {
             "grant",
         )
         .unwrap();
+        let receipt = serde_json::json!(receipt);
         assert_eq!(receipt["scan_complete"], false);
         assert_eq!(
             PruneCursor::decode(receipt["next_cursor"].as_str(), "ledger")
