@@ -207,11 +207,11 @@ impl Scope<'_> {
                 self.row(db, version, version.bundle_revision - 1).await?
         {
             let (base, mut prior) = self.decode(db, &previous, bytes.expose()).await?;
-            if let Some(renewal)=Renewal::for_candidate(&base,candidate)
-                && renewal.apply(version,&mut prior.0).is_ok()
-                // Compare every field, including capture limits outside the wire hash.
-                && prior.0==*candidate
-                && LEASE_V1.len()+renewal.encoded_len()<candidate.encoded_len()
+            // Compare every field, including capture limits outside the wire hash.
+            if let Some(renewal) = Renewal::for_candidate(&base, candidate)
+                && renewal.apply(version, &mut prior.0).is_ok()
+                && prior.0 == *candidate
+                && LEASE_V1.len() + renewal.encoded_len() < candidate.encoded_len()
             {
                 let mut compact = Zeroizing::new(LEASE_V1.to_vec());
                 renewal
