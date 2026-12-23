@@ -278,7 +278,15 @@ async fn direct_commit_is_out_of_order_and_idempotent() {
         Err(ReportError::DataLoss)
     ));
 
-    let db = runtime.get().await.unwrap();
+    let persisted = runtime
+        .tier1_request_records(DIRECT_WS, DIRECT_EPOCH, "request-example")
+        .await
+        .unwrap();
+    assert_eq!(
+        persisted.iter().map(|row| row.sequence).collect::<Vec<_>>(),
+        [1, 3],
+        "neither a retry nor a conflicting event can fill a missing sequence"
+    );
 }
 
 #[tokio::test]

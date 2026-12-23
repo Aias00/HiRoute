@@ -15,6 +15,30 @@ const DEFAULT_LKG: &str = "hiroute-gateway-lkg.json";
 const NONCE: &str = "source-selection-fixture-nonce-00000001";
 
 #[test]
+fn removed_disk_reporting_options_are_rejected_before_startup() {
+    for flag in ["--wal-directory", "--wal-metrics-listen"] {
+        let root = TestRoot::new();
+        let listen = available_address();
+        let output = failure(
+            &root,
+            listen,
+            &[
+                "--control-plane",
+                "https://control.example:9443",
+                flag,
+                "unused",
+            ],
+        );
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("unexpected argument") && error.contains(flag),
+            "{error}"
+        );
+        assert_eq!(root.entries(), 0);
+    }
+}
+
+#[test]
 fn explicit_control_plane_conflicts_with_every_local_source_before_listening() {
     for (flag, value) in [
         ("--fixture", "missing-local-input.json"),
