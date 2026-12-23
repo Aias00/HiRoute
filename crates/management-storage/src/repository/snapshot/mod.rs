@@ -9,6 +9,7 @@ mod material;
 mod rotation;
 mod schema;
 mod state;
+mod stored;
 mod sync;
 mod tier2;
 

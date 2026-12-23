@@ -10,7 +10,6 @@ use hiroute_domain::{
     CanonicalDigest, GATEWAY_SNAPSHOT_SCHEMA_V3, GatewayPublicationSnapshotProjectionV3,
     NativeNetworkErrorV1,
 };
-use prost::Message;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
@@ -121,7 +120,8 @@ pub(super) fn validate_components(
     if version.workspace_id != workspace.as_str()
         || version.control_epoch != context.stamp.control_epoch
         || version.bundle_revision == 0
-        || version.bundle_sha256.as_slice() != manifest_sha256(manifest)
+        // Reads already checked the authenticated full or reconstructed version in stored::Scope.
+        || (publishing && version.bundle_sha256.as_slice() != manifest_sha256(manifest))
         || manifest.worker_delegation_enabled
     {
         return Err(invalid("snapshot.bundle.identity"));
@@ -350,7 +350,10 @@ impl PgGatewaySnapshots {
             if stamp.active_bundle_revision.unwrap_or(0).checked_add(1)!=Some(version.bundle_revision){return Err(conflict("snapshot.bundle.revision"));}
             verify_references(&tx,&schema,workspace.as_str(),&key,&manifest).await?;
             let configuration_digest=CanonicalDigest::of(&stamp.configuration).map_err(|_|invalid("snapshot.bundle.configuration_digest"))?;
-            let (nonce,ciphertext)=key.seal(&bundle_aad(workspace.as_str(),&stamp.control_epoch,version.bundle_revision,&version.bundle_sha256,stamp.publication_digest.as_str(),configuration_digest.as_str(),stamp.material_revision)?,&zeroize::Zeroizing::new(manifest.encode_to_vec()))?;
+            let (nonce,ciphertext)=stored::Scope {
+                schema: &schema, key: &key, publication: stamp.publication_digest.as_str(),
+                configuration: configuration_digest.as_str(), material: stamp.material_revision,
+            }.seal(&tx,version,&manifest).await?;
             tx.execute(&format!("INSERT INTO \"{schema}\".gateway_bundle_versions(workspace_id,control_epoch,bundle_revision,publication_revision,publication_digest,configuration_revision,configuration_digest,material_revision,bundle_sha256,nonce,ciphertext) VALUES($1,$2,$3::text::numeric,$4::text::numeric,$5,$6,$7,$8,$9,$10,$11)"),&[&workspace.as_str(),&stamp.control_epoch,&version.bundle_revision.to_string(),&stamp.publication_revision.get().to_string(),&stamp.publication_digest.as_str(),&revision(stamp.configuration.target)?,&configuration_digest.as_str(),&revision(stamp.material_revision)?,&version.bundle_sha256,&nonce,&ciphertext]).await.map_err(database)?;
             for (kind,id,generation) in references(&manifest){tx.execute(&format!("INSERT INTO \"{schema}\".gateway_bundle_materials(workspace_id,control_epoch,bundle_revision,kind,material_id,generation) VALUES($1,$2,$3::text::numeric,$4,$5,$6::text::numeric)"),&[&workspace.as_str(),&stamp.control_epoch,&version.bundle_revision.to_string(),&kind,&id,&generation.to_string()]).await.map_err(database)?;}
             tx.execute(&format!("UPDATE \"{schema}\".gateway_sync_workspaces SET active_bundle_revision=$2::text::numeric WHERE workspace_id=$1"),&[&workspace.as_str(),&version.bundle_revision.to_string()]).await.map_err(database)?;
@@ -403,29 +406,28 @@ pub(super) async fn read_active_in<C: GenericClient + Sync>(
     let configuration_digest = digest(&field::<String>(&row, 2)?)?;
     let material_revision = unsigned(field(&row, 3)?)?;
     let sha: Vec<u8> = field(&row, 4)?;
-    let raw = key.open(
-        &bundle_aad(
-            workspace.as_str(),
-            &context.stamp.control_epoch,
-            active,
-            &sha,
-            context.stamp.publication_digest.as_str(),
-            configuration_digest.as_str(),
-            material_revision,
-        )?,
+    let version = BundleVersion {
+        workspace_id: workspace.to_string(),
+        control_epoch: context.stamp.control_epoch.clone(),
+        bundle_revision: active,
+        bundle_sha256: sha,
+    };
+    let mut decoded = stored::Scope {
+        schema,
+        key,
+        publication: context.stamp.publication_digest.as_str(),
+        configuration: configuration_digest.as_str(),
+        material: material_revision,
+    }
+    .open(
+        db,
+        &version,
         &field::<Vec<u8>>(&row, 5)?,
         &field::<Vec<u8>>(&row, 6)?,
-    )?;
-    let manifest =
-        BundleManifest::decode(raw.expose()).map_err(|_| corrupt("snapshot.bundle.decode"))?;
+    )
+    .await?;
+    let manifest = std::mem::take(&mut decoded.0);
     validate_components(&manifest, &context, false)?;
-    if manifest
-        .version
-        .as_ref()
-        .is_none_or(|version| version.bundle_revision != active || version.bundle_sha256 != sha)
-    {
-        return Err(corrupt("snapshot.bundle.active_identity"));
-    }
     let rows=db.query(&format!("SELECT kind,material_id,generation::text FROM \"{schema}\".gateway_bundle_materials WHERE workspace_id=$1 AND control_epoch=$2 AND bundle_revision=$3::text::numeric"),&[&workspace.as_str(),&context.stamp.control_epoch,&active.to_string()]).await.map_err(database)?;
     let linked = rows
         .iter()

@@ -1,15 +1,12 @@
 //! Historical content verification is not a snapshot or execution lease.
 use super::*;
 use hiroute_control_protocol::{
-    bundles::{manifest_sha256, same_version},
-    snapshots::validate_hmac_key_material,
-    upstream_capture::UpstreamCaptureLimits,
-    v1::{BundleManifest, BundleVersion},
+    snapshots::validate_hmac_key_material, upstream_capture::UpstreamCaptureLimits,
+    v1::BundleVersion,
 };
 use hiroute_domain::CanonicalDigest;
 use hiroute_observation::DigestAuthority;
-use prost::Message;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 /// Only the retained bundle's original content-HMAC authority. It cannot expose
 /// the decrypted bundle, provider credentials or raw key bytes.
@@ -40,27 +37,6 @@ impl Tier2ContentAuthority {
 
     pub fn digester(&self) -> &DigestAuthority {
         &self.digester
-    }
-}
-
-// The encrypted manifest contains other secret material even though this reader
-// never returns it. Erase our decoded buffers on every success and error path.
-struct SensitiveManifest(BundleManifest);
-
-impl Drop for SensitiveManifest {
-    fn drop(&mut self) {
-        for credential in &mut self.0.credentials {
-            credential.authorization_value.zeroize();
-        }
-        for key in [
-            &mut self.0.write_hmac_key,
-            &mut self.0.previous_read_hmac_key,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            key.key.zeroize();
-        }
     }
 }
 
@@ -139,18 +115,10 @@ impl PgGatewaySnapshots {
             let publication = digest(&field::<String>(&row, 0)?)?;
             let configuration = digest(&field::<String>(&row, 1)?)?;
             let material_revision = unsigned(field(&row, 2)?)?;
-            let raw = protection.open(
-                &bundle::bundle_aad(&workspace, &version.control_epoch, version.bundle_revision,
-                    &sha, publication.as_str(), configuration.as_str(), material_revision)?,
-                &field::<Vec<u8>>(&row, 4)?, &field::<Vec<u8>>(&row, 5)?,
-            )?;
-            let manifest = SensitiveManifest(BundleManifest::decode(raw.expose())
-                .map_err(|_| corrupt("snapshot.tier2.bundle_decode"))?);
-            if manifest.0.version.as_ref().is_none_or(|retained| !same_version(retained, &version))
-                || manifest_sha256(&manifest.0).as_slice() != version.bundle_sha256.as_slice()
-            {
-                return Err(corrupt("snapshot.tier2.bundle_identity"));
-            }
+            let manifest=stored::Scope {
+                schema: &schema, key: &protection, publication: publication.as_str(),
+                configuration: configuration.as_str(), material: material_revision,
+            }.open(&tx,&version,&field::<Vec<u8>>(&row,4)?,&field::<Vec<u8>>(&row,5)?).await?;
             if (require_permission && manifest.0.managed_content_capture_enabled != Some(true))
                 || (require_upstream && manifest.0.managed_upstream_capture_enabled != Some(true))
             {

@@ -630,3 +630,6 @@ mod upstream_policy;
 
 #[path = "snapshot/sync_locks.rs"]
 mod sync_locks;
+
+#[path = "snapshot/lease_storage.rs"]
+mod lease_storage;
