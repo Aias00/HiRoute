@@ -297,6 +297,7 @@
     "hiroute.kube-token-review-cache/v1",
     "hiroute.launcher-upgrade-status/v1",
     "hiroute.launcher-upgrade/v1",
+    "hiroute.lease/v1",
     "hiroute.linux-install-journal/v1",
     "hiroute.local-pipe/v1",
     "hiroute.machine-envelope/v2",

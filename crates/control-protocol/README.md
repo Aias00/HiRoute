@@ -294,9 +294,15 @@ consistency are responsibilities of the Gateway runtime.
 
 `BundleManifest.decision_source_credentials` is field 10 in the same shared
 Protobuf schema. Each `DecisionSourceCredentials` entry contains `source_id`,
-canonical `source_lineage_digest` and strictly sorted, unique `credential_refs`.
+canonical `source_lineage_digest` and unique `credential_refs` in the configured
+order of enabled source Keys. That order controls the first attempt and subsequent
+eligible Keys. The global credential material table retains its canonical ordering.
 A source ID occurs at most once. Producers order source entries by source ID.
 The field participates in the existing complete manifest content digest.
+Changing just the order changes the digest. A request that already pinned the
+previous bundle retains its original order. Previously sorted lists remain valid.
+Upgrade Gateways before publishing a list in nonlexicographic order. Earlier
+preview Gateways required sorted references and would reject that update.
 
 A SharedDecision classifier already publishes a validated
 `DecisionCredentialBindingV1` containing source/lineage, service/revision, model,
@@ -309,7 +315,7 @@ one exact admitted generation. Source sharing never derives authority from a
 credential name or an execution candidate's unrelated credential list.
 
 The shared `snapshots::decision_source_credentials` helper validates the published
-binding, source uniqueness, canonical lineage digests, strict reference order,
+binding, source uniqueness, canonical lineage digests, reference uniqueness,
 material presence, Bearer shape and pool key uniqueness. It returns references to
 only the selected pool's supplied leases and emits a bounded error without secret
 values. Bundle installation also verifies that the native-network source record

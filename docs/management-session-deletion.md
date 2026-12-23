@@ -77,8 +77,10 @@ page sequence and session generation, `local_committed`, `shared_cleanup_complet
 successful Redis receipt and zero remaining replica obligations. It is separate from
 existing native-object/blob GC flags.
 
-One bounded outbox page is scanned per maintenance pass, restarting from zero after a
-sweep/restart. Redis runs after the PG commit using the retained scoped observation
+Each sweep freezes the highest committed outbox sequence on its first page.
+Each maintenance pass reads one bounded page. Reaching that sequence, an empty
+page or a restart returns the cursor to zero. Newer work cannot keep a failed
+older job out of the next sweep indefinitely. Redis runs after the PG commit using the retained scoped observation
 session ID consumed by T33; the native Gateway publisher and shared SessionKeys derive
 that identity through the same production function. Raw native IDs are never hashed or
 normalized into another target. Unsupported/nonmatching targets stay pending. Only an

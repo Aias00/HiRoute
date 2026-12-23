@@ -68,6 +68,32 @@ not initialize over retained ciphertext. Provider material and immutable protobu
 bundles are encrypted in PG; their exact reference/generation and workspace are
 bound into authenticated encryption. Gateway configuration snapshots remain memory-only.
 
+### Lease-only storage and rollout
+
+Management stores a full encrypted manifest when configuration, material, or
+any non-lease field changes. For a lease-only refresh, it reconstructs the
+candidate from the previous full payload and compares the entire manifest,
+including upstream capture limits. When smaller, the encrypted version row
+contains a versioned lease record referencing that full payload directly.
+Reading a version needs at most one additional payload lookup in the same
+workspace and control epoch. A missing, corrupt or mismatched base fails closed.
+SyncConfig and historical Tier 2 use the same reconstruction and integrity checks.
+
+Each version keeps its own digest, permissions, credential deadlines and material
+references. Existing full rows remain readable and unchanged. The optimization
+reduces repeated payload bytes. Version metadata and references still grow, and
+capture retention does not authorize deleting bundle history. Include all rows
+in backups. Gateway still receives full bundles or unchanged confirmations over
+the existing protocol.
+
+Upgrade Gateway readers before Management so shared decision sources can use
+the configured order of enabled Keys. Use matching Management binaries for
+serving, maintenance and recovery. Earlier preview binaries cannot read compact
+lease records. Prepare and verify a backup before upgrading. After the first
+compact write, rolling back the Management image alone is unsafe.
+
+### Management listener configuration
+
 Add `--management-sync-config /absolute/sync.json` to the existing
 `hirouted --role management --management-config /absolute/runtime.json --workspace WORKSPACE`
 command, retaining its required storage/runtime roots and console assets. The strict

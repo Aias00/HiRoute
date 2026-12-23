@@ -123,4 +123,4 @@ mod tests {
 }
 
 #[cfg(test)]
-mod redis_pg;
+mod redis_pg_tests;

@@ -867,6 +867,12 @@ controls only its named private data directory and verified postmaster PID.
 [Configuration admission](../../crates/management-storage/tests/config.rs) keeps
 passwords/DSNs outside public diagnostics. See [commands and evidence limits](../management-postgres.md).
 
+[Lease storage regression](../../crates/management-storage/tests/snapshot/lease_storage.rs)
+checks one-hop historical reconstruction under repeated renewal and corruption.
+[Shared decision order](../../crates/gateway/src/server/remote/bundle/tests/decision_credentials.rs)
+checks first choice and pinned in-flight requests. [Redis deletion receipt](../../crates/daemon/src/control/enterprise_observation/deletion_worker/redis_pg_tests.rs)
+requires isolated PG and Redis fixtures. It checks refusal, retry and barrier identity.
+
 [Management Tier 1 commit cases](../../crates/management-storage/tests/tier1_postgres.rs)
 use isolated PostgreSQL to test overlapping event writes, atomic projection
 visibility, a queued eraser, tombstone fencing, sparse receipts and replay.

@@ -177,6 +177,8 @@ monitoring:
 
 ## 升级、回滚与凭据轮换
 
+**从旧预览版升级**时，先备份并验证数据库恢复能力。先更新 Gateway，再更新 Management。新版 Gateway 能读取旧版已排序的决策 Key 列表，旧版 Gateway 可能拒绝按管理员顺序下发的新列表。仅租约变化时，新管理端会将加密的租约信息与对应的完整快照关联。历史完整快照保持原样。写入这种记录后，不能只回退到不认识该格式的管理端镜像。备份必须包含完整版本和所有被引用的材料，详见[快照存储与升级](management-gateway-sync.md#lease-only-storage-and-rollout)。
+
 **从 Chart 0.3.x 迁移到 0.4.0** 时先检查自定义值。移除 `gateway.listenerWorkerThreads`、`gateway.replaySizeLimit`、`gateway.contentSizeLimit`、`management.tokenReviewCache`、`postgresql.acquireTimeoutMs`、`postgresql.connectTimeoutMs` 和 `bootstrap.runId`。旧字段会被 schema 拒绝。旧环境如果关闭了认证缓存或自定义过容量，请先评估新默认值。跨版本升级请传入核对后的完整 values 和明确的阶段，不要复用包含旧字段的 values。此次配置精简本身不需要迁移 PG 表。
 
 新装脚本自动管理阶段。直接使用 Helm 时，初装默认只准备数据库，升级须保留或明确传入 `phase`，以免意外撤下在用的服务。维护可使用 `phase=database|management|gateway|serving`、`bootstrap.enabled` 和 `bootstrap.activeDeadlineSeconds`。只有数据库阶段或暂停的 Management 可以引导。首次安装不能直接开流。下例仅用于首次数据库阶段失败后的重试，须先确认没有运行中的 Management、Gateway 或上一个引导任务。
