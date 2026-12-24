@@ -322,18 +322,6 @@ impl PgTier2Store {
     pub fn control_epoch(&self) -> &str {
         &self.epoch
     }
-    pub async fn receive(
-        &self,
-        records: &[Tier2Record],
-        deadline: Instant,
-    ) -> Result<Vec<IngestOutcome>, Error> {
-        tokio::time::timeout_at(
-            deadline.into(),
-            self.receive_inner(records, None, &[], deadline),
-        )
-        .await
-        .map_err(|_| Error::ReadTimeout)?
-    }
     /// Production calls retain the live T12 process-session fence through commit.
     pub async fn receive_for_instance(
         &self,

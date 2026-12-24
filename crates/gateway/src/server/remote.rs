@@ -122,44 +122,6 @@ fn capture_proxy_environment()
 }
 
 impl GatewayLauncher {
-    #[cfg(feature = "e2e-test-control")]
-    pub fn from_control_plane_with_test_control_and_observation(
-        listen: std::net::SocketAddr,
-        origin: ControlPlaneOrigin,
-        launch_identity: GatewayLaunchIdentity,
-        options: super::test_control::E2eControlOptions,
-        observation: Option<Arc<super::core_runtime::observation::GatewayObservation>>,
-    ) -> Result<Self, GatewayLauncherError> {
-        Self::from_control_plane_with_test_control_and_shared_state(
-            listen,
-            origin,
-            launch_identity,
-            options,
-            observation,
-            None,
-        )
-    }
-
-    #[cfg(feature = "e2e-test-control")]
-    pub fn from_control_plane_with_test_control_and_shared_state(
-        listen: std::net::SocketAddr,
-        _origin: ControlPlaneOrigin,
-        launch_identity: GatewayLaunchIdentity,
-        options: super::test_control::E2eControlOptions,
-        observation: Option<Arc<super::core_runtime::observation::GatewayObservation>>,
-        redis: Option<Arc<crate::shared_redis::SharedRedis>>,
-    ) -> Result<Self, GatewayLauncherError> {
-        Self::compose_remote(
-            listen,
-            launch_identity,
-            None,
-            observation,
-            redis,
-            None,
-            Some(options),
-        )
-    }
-
     /// Install synchronized bundles into the same memory root pinned by the HTTP listener.
     pub fn standalone_control_plane(
         listen: std::net::SocketAddr,

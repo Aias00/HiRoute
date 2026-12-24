@@ -40,7 +40,6 @@ struct Limits {
     records: usize,
     bytes: usize,
     timeout: Duration,
-    capacity: usize,
     permits: Semaphore,
 }
 
@@ -82,7 +81,6 @@ impl Tier2Receiver {
                 records: limits.max_batch_records,
                 bytes: limits.max_batch_bytes,
                 timeout: limits.timeout,
-                capacity: limits.max_in_flight,
                 permits: Semaphore::new(limits.max_in_flight),
             }),
         })
@@ -92,25 +90,6 @@ impl Tier2Receiver {
     /// Recovery must also fence other processes before replacing the PG epoch.
     pub async fn fence(&self) {
         *self.admission.write().await = Admission::Fenced;
-    }
-
-    pub fn in_flight(&self) -> usize {
-        self.limits.capacity - self.limits.permits.available_permits()
-    }
-
-    /// `caller` must be the T09-authenticated workload identity for this invocation.
-    /// AuthBoundary owns the bounded positive-decision cache and Pod binding.
-    pub async fn receive(
-        &self,
-        caller: WorkloadIdentity,
-        instance: InstanceIdentity,
-        records: Vec<Tier2Record>,
-    ) -> Result<Vec<IngestOutcome>, Status> {
-        let deadline = Instant::now()
-            .checked_add(self.limits.timeout)
-            .ok_or_else(deadline_elapsed)?;
-        self.receive_before(caller, instance, records, deadline)
-            .await
     }
 
     /// A future transport can forward its original inbound deadline. Fence
