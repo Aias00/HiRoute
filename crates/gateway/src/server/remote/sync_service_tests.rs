@@ -64,3 +64,22 @@ fn failures_and_expired_material_use_normal_retry_delay() {
         seconds(5)
     );
 }
+
+#[test]
+fn a_poll_just_outside_refresh_window_retries_before_material_expires() {
+    // Management checked with 5.1 seconds remaining and did not refresh. The
+    // completed response consumed 250 ms of that lifetime.
+    let lifetime = Duration::from_millis(4_850);
+    let delay = sync_delay(
+        seconds(5),
+        Duration::from_millis(250),
+        Some(lifetime),
+        seconds(10),
+        true,
+    );
+    assert_eq!(delay, seconds(1));
+    // The next call now falls inside Management's 5-second refresh window and
+    // can spend another 350 ms publishing and installing without an expiry gap.
+    assert!(lifetime - delay < seconds(5));
+    assert!(delay + Duration::from_millis(350) < lifetime);
+}

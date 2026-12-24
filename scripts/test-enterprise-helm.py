@@ -490,6 +490,7 @@ class ChartTest(unittest.TestCase):
                          ["hiroute.io/shared-deletion"], "not-configured")
         self.assertNotIn("redis-deletion", by_name(pod(native[key])["volumes"]))
         plain = json.loads(native[config]["data"]["sync.json"])
+        self.assertEqual(plain["policy"]["refresh_ahead_ms"], 30000)
         full = json.loads(enabled[config]["data"]["sync.json"])
         deletion = full.pop("deletion_redis")
         self.assertEqual(plain, full)
