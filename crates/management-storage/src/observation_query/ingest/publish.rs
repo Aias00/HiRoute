@@ -96,7 +96,9 @@ impl<'a> Batch<'a> {
             }
             sessions.push(row.session.as_str());
         }
-        content_state::refresh_direct(tx, ws, epoch, &requests, &sessions).await?;
+        content_state::refresh_direct(tx, ws, epoch, &requests, &sessions)
+            .await
+            .map_err(|_| ReportError::DataLoss)?;
         self.rows.clear();
         self.bytes = 0;
         Ok(())

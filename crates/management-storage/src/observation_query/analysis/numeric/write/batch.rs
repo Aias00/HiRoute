@@ -48,9 +48,10 @@ pub(super) async fn apply(
         )
         .await
         .map_err(storage)?;
-    // A missing session/source cannot silently acknowledge the dirty item.
+    // Preserve the scalar query_one failure contract for a missing source.
+    // Do not acknowledge the work or turn an unconfirmed commit into DataLoss.
     if rows.len() != ids.len() {
-        return Err(Error::Corrupt);
+        return Err(Error::Unavailable);
     }
     let mut changed = Vec::new();
     let mut bodies = Vec::new();

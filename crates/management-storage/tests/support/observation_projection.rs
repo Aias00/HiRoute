@@ -316,3 +316,148 @@ async fn staged_facts_wait_without_writing_request_rows_or_leaking_to_readers() 
     ).await.unwrap();
     assert_eq!((row.get::<_, i64>(0), row.get::<_, i64>(1)), (2, 2));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires isolated PG16.16 and the direct Gateway usage input"]
+async fn projection_flushes_keep_one_revision_and_roll_back_on_a_late_conflict() {
+    let epoch = format!("flush-{}", nonce());
+    let (pool, _) = fixture().await;
+    let original = records(&epoch);
+    let source = &original[0].request_id;
+    let first = project_execution_payload(&original[0].envelope).unwrap();
+    let start = first.occurred_at_ms().unwrap();
+    let other = original
+        .iter()
+        .find(|record| {
+            project_execution_payload(&record.envelope)
+                .unwrap()
+                .correlation
+                .conversation_id
+                != first.correlation.conversation_id
+        })
+        .unwrap();
+    let other_session = project_execution_payload(&other.envelope)
+        .unwrap()
+        .correlation
+        .conversation_id
+        .to_string();
+    let ws = WorkspaceId::DEFAULT;
+    let db = pool.get().await.unwrap();
+    // The first 32 requests are written before the last session conflicts.
+    // They must still belong to the same transaction as the failing update.
+    let input = (0..33)
+        .flat_map(|i| {
+            let src = if i == 32 { &other.request_id } else { source };
+            observation_replay::new_request(
+                &original,
+                src,
+                &format!("flush-{i:02}"),
+                start + i * 1000,
+            )
+        })
+        .collect();
+    let report = batch(&epoch, input);
+    db.execute(
+        "INSERT INTO observation_query_legacy_session(workspace,control_epoch,session_id,agent_id,correlation,started_at_ms,updated_at_ms,facts_completeness,content_completeness)
+         VALUES($1,$2,$3,'','incompatible',1,1,'unknown','unknown')",
+        &[&ws,&epoch,&other_session],
+    ).await.unwrap();
+    assert!(matches!(
+        pool.commit_direct_tier1_batch(ws, &epoch, &report).await,
+        Err(hiroute_management_storage::tier1::ReportError::DataLoss)
+    ));
+    let row=db.query_one(
+        "SELECT (SELECT count(*) FROM observation_query_request WHERE workspace=$1 AND control_epoch=$2),
+                (SELECT count(*) FROM tier1_event WHERE workspace=$1 AND control_epoch=$2),
+                (SELECT count(*) FROM observation_query_numeric_dirty WHERE workspace=$1 AND control_epoch=$2)",
+        &[&ws,&epoch],
+    ).await.unwrap();
+    for i in 0..3 {
+        assert_eq!(row.get::<_, i64>(i), 0);
+    }
+    db.execute("DELETE FROM observation_query_legacy_session WHERE workspace=$1 AND control_epoch=$2 AND session_id=$3",
+               &[&ws,&epoch,&other_session]).await.unwrap();
+    pool.commit_direct_tier1_batch(ws, &epoch, &report)
+        .await
+        .unwrap();
+    let row=db.query_one(
+        "SELECT revision,numeric_revision,
+                (SELECT array_agg(request_id ORDER BY id) FROM observation_query_request WHERE workspace=$1 AND control_epoch=$2 AND receipt_id IS NOT NULL),
+                (SELECT count(*) FROM observation_query_numeric_version WHERE workspace=$1 AND control_epoch=$2 AND e=1)
+         FROM observation_query_meta WHERE workspace=$1 AND control_epoch=$2", &[&ws,&epoch],
+    ).await.unwrap();
+    assert_eq!(
+        (
+            row.get::<_, i64>(0),
+            row.get::<_, i64>(1),
+            row.get::<_, i64>(3)
+        ),
+        (1, 1, 33)
+    );
+    assert_eq!(
+        row.get::<_, Vec<String>>(2),
+        (0..33).map(|i| format!("flush-{i:02}")).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires isolated PG16.16 and the direct Gateway usage input"]
+async fn oversized_projection_flush_does_not_reject_valid_history() {
+    use sha2::{Digest, Sha256};
+    let epoch = format!("large-projection-{}", nonce());
+    let (_, mut config) = fixture().await;
+    config.statement_timeout_ms = 15000;
+    let pg = PgPool::open(config).await.unwrap();
+    let input = records(&epoch);
+    let first = &input[0];
+    let start = project_execution_payload(&first.envelope)
+        .unwrap()
+        .occurred_at_ms()
+        .unwrap();
+    let mut rows = observation_replay::new_request(&input, &first.request_id, "large-a", start);
+    let sample = rows
+        .iter()
+        .find(|r| {
+            matches!(
+                project_execution_payload(&r.envelope).unwrap().fact,
+                ExecutionFactV1::RuntimeState { .. }
+            )
+        })
+        .unwrap()
+        .clone();
+    let bytes = serde_json::to_vec(&project_execution_payload(&sample.envelope).unwrap())
+        .unwrap()
+        .len();
+    let terminal = rows.pop().unwrap();
+    assert!(matches!(
+        project_execution_payload(&terminal.envelope).unwrap().fact,
+        ExecutionFactV1::RequestFinished { .. }
+    ));
+    for mut row in std::iter::repeat_n(sample, 4 * 1024 * 1024 / bytes + 64).chain([terminal]) {
+        row.sequence = rows.len() as u64 + 1;
+        row.event_id = format!("large-event-{}", row.sequence);
+        let mut body: Value = serde_json::from_slice(&row.envelope).unwrap();
+        body["sequence"] = row.sequence.into();
+        body["event_id"] = row.event_id.clone().into();
+        row.envelope = serde_json::to_vec(&body).unwrap();
+        row.envelope_sha256 = Sha256::digest(&row.envelope).to_vec();
+        rows.push(row);
+    }
+    rows.extend(observation_replay::new_request(
+        &input,
+        &first.request_id,
+        "large-b",
+        start + 1000,
+    ));
+    let ws = WorkspaceId::DEFAULT;
+    pg.commit_direct_tier1_batch(ws, &epoch, &batch(&epoch, rows))
+        .await
+        .unwrap();
+    let row=pg.get().await.unwrap().query_one(
+        "SELECT count(receipt_id),max(octet_length(timeline_facts)),array_agg(request_id ORDER BY id)
+         FROM observation_query_request WHERE workspace=$1 AND control_epoch=$2", &[&ws,&epoch],
+    ).await.unwrap();
+    assert_eq!(row.get::<_, i64>(0), 2);
+    assert!(row.get::<_, i32>(1) > 4 * 1024 * 1024);
+    assert_eq!(row.get::<_, Vec<String>>(2), ["large-a", "large-b"]);
+}
