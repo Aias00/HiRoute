@@ -821,6 +821,11 @@ is unaligned, new model requests use request-local history. This Gateway clears
 the three session caches conservatively and waits for requests using them to
 drain before ACK. Configuration polling continues during that wait.
 
+The normal synchronization period defaults to five seconds and includes the previous
+attempt duration. The scheduler wakes sooner when manifest, credential or write-HMAC
+expiry requires preparation and RPC time. Failed attempts retain the configured retry
+delay. Deployment templates refresh material thirty seconds before expiry.
+
 The usage reporter and configuration client share the same [`ManagementChannel`](src/server/remote/channel.rs).
 Each RPC calls `prepare` to read the projected CA and token. A token rotation
 reuses the live connection. A CA change retires it before the next RPC.
@@ -883,7 +888,9 @@ Tier 1 用量由进程内有界缓冲区异步发送，管理端不可用或退�
 和 audience 为 `hiroute-control-v1` 的短期 ServiceAccount Token（`token`）投射到
 `/var/run/hiroute/control`，挂载整个目录，省略 `subPath`。通过 Downward API
 从 `metadata.namespace`、`spec.serviceAccountName`、`metadata.name` 和 `metadata.uid`
-提供对应参数。上面的 Pod 配置片段展示了信任束和 Token 的整卷挂载方式。启动时立即同步，随后默认每 5 秒同步一次。`--sync-interval-ms` 可调整间隔，
+提供对应参数。上面的 Pod 配置片段展示了信任束和 Token 的整卷挂载方式。启动时立即同步，随后默认以 5 秒为正常同步周期，包含上一轮处理时间。临近清单、凭据或写入 HMAC 到期时，
+提前同步并预留传输准备与 RPC 时间。失败后按配置间隔重试。部署模板在材料到期前 30 秒刷新。
+`--sync-interval-ms` 可调整正常周期，
 `--sync-workspace` 可选择 workspace，默认为 `personal/default`。仅提供 origin 会保留冷启动监听行为。
 
 每次 RPC 都重新打开 CA 与 Token 路径。Token 轮换后，下次请求在共用 HTTP/2 连接上使用新 Token。

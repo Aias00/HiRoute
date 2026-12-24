@@ -6,6 +6,9 @@ use crate::server::dispatch::GatewayRequestAuthority;
 use crate::server::request_plan::IngressProtocol;
 use hiroute_control_protocol::v1::{self, sync_config_response};
 
+#[path = "tests/renewal_schedule.rs"]
+mod renewal_schedule;
+
 #[path = "tests/pricing.rs"]
 mod pricing;
 

@@ -27,6 +27,7 @@ pub(in crate::server) struct SyncService {
     client: Mutex<SyncConfigClient>,
     installer: Arc<BundleInstaller>,
     interval: Duration,
+    rpc_budget: Duration,
     upstream_capture: Mutex<
         Option<(
             UpstreamCaptureWorker,
@@ -48,6 +49,7 @@ pub(super) fn management_services(
             "sync interval must be positive".into(),
         ));
     }
+    let rpc_budget = options.channel.sync_timeout_budget();
     let client = SyncConfigClient::new(
         options.channel,
         installer.clone(),
@@ -62,6 +64,7 @@ pub(super) fn management_services(
             client: Mutex::new(client),
             installer,
             interval: options.interval,
+            rpc_budget,
             upstream_capture: Mutex::new(
                 upstream_capture
                     .map(|worker| (worker, usage.channel.clone(), usage.identity.clone())),
@@ -116,7 +119,10 @@ impl BackgroundService for SyncService {
         let run = async {
             let mut last_error = None;
             loop {
-                match client.sync_once().await {
+                let started = std::time::Instant::now();
+                let result = client.sync_once().await;
+                let succeeded = result.is_ok();
+                match result {
                     Ok(_) => {
                         last_error = None;
                     }
@@ -129,7 +135,14 @@ impl BackgroundService for SyncService {
                     }
                 }
                 if !client.last_progress().is_some_and(|page| page.has_more) {
-                    tokio::time::sleep(self.interval).await;
+                    tokio::time::sleep(sync_delay(
+                        self.interval,
+                        started.elapsed(),
+                        self.installer.renewal_remaining(),
+                        self.rpc_budget,
+                        succeeded,
+                    ))
+                    .await;
                 }
             }
         };
@@ -140,3 +153,27 @@ impl BackgroundService for SyncService {
         }
     }
 }
+
+// Measure the normal interval from the start of an attempt. Near expiry, reserve
+// preparation and RPC time, while bounding polling after unchanged responses.
+fn sync_delay(
+    interval: Duration,
+    elapsed: Duration,
+    remaining: Option<Duration>,
+    rpc_budget: Duration,
+    succeeded: bool,
+) -> Duration {
+    if !succeeded || remaining.is_some_and(|remaining| remaining.is_zero()) {
+        return interval;
+    }
+    let floor = interval.min(Duration::from_secs(1));
+    let normal = interval.saturating_sub(elapsed);
+    let delay = remaining.map_or(normal, |remaining| {
+        normal.min(remaining.saturating_sub(rpc_budget))
+    });
+    delay.max(floor)
+}
+
+#[cfg(test)]
+#[path = "sync_service_tests.rs"]
+mod tests;

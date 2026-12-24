@@ -67,7 +67,7 @@ struct Cli {
     /// Workspace to synchronize (defaults to personal/default).
     #[arg(long, requires = "control_plane_ca_file")]
     sync_workspace: Option<String>,
-    /// Delay between completed synchronization attempts in milliseconds (default 5000).
+    /// Maximum normal synchronization period in milliseconds (default 5000).
     #[arg(long, requires = "control_plane_ca_file", value_parser = clap::value_parser!(u64).range(1..))]
     sync_interval_ms: Option<u64>,
     /// Enable optional telemetry with a separate exclusive Content emptyDir.

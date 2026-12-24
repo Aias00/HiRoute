@@ -116,6 +116,9 @@ class ChartTest(unittest.TestCase):
         self.assertIn(("PersistentVolumeClaim", "hiroute-management-state"), objects)
         sync = json.loads(objects["ConfigMap", "hiroute-management-config"]["data"]["sync.json"])
         self.assertTrue(sync["tier2"]["managed_capture"])
+        self.assertEqual(sync["policy"]["refresh_ahead_ms"], 30000)
+        self.assertLess(sync["policy"]["refresh_ahead_ms"],
+                        min(sync["policy"]["credential_ttl_ms"], sync["policy"]["hmac_ttl_ms"]))
         for removed in ("direct_usage", "usage_authority_file", "usage_authority_reload"):
             self.assertNotIn(removed, sync)
 

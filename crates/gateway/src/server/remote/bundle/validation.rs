@@ -271,12 +271,13 @@ pub(super) fn compile(
         return Err(BundleError::Rollback);
     }
     let mut material_deadline = write_hmac.validity.deadline;
-    if let Some(previous) = &previous_hmac {
-        material_deadline = material_deadline.min(previous.validity.deadline);
-    }
     for credential in &manifest.credentials {
         material_deadline =
             material_deadline.min(ValidityWindow::at(credential.validity.as_ref(), now)?.deadline);
+    }
+    let renewal_deadline = material_deadline;
+    if let Some(previous) = &previous_hmac {
+        material_deadline = material_deadline.min(previous.validity.deadline);
     }
     Ok((
         publication,
@@ -293,6 +294,7 @@ pub(super) fn compile(
             upstream_capture_sender: None,
             validity,
             material_deadline,
+            renewal_deadline,
             clock,
             credentials,
             native_network: network,

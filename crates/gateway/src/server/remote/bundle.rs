@@ -151,6 +151,20 @@ impl BundleInstaller {
             .map(|context| context.version.clone())
     }
 
+    /// Remaining lifetime of the manifest and material required for new requests.
+    /// An optional previous read key expiring does not invalidate current writes.
+    pub(super) fn renewal_remaining(&self) -> Option<std::time::Duration> {
+        let publication = self.active.load()?;
+        let snapshot = publication.request_snapshot.as_ref()?;
+        Some(
+            snapshot
+                .validity
+                .deadline
+                .min(snapshot.renewal_deadline)
+                .saturating_duration_since(snapshot.clock.sample().monotonic),
+        )
+    }
+
     pub fn rejected_version(&self) -> Option<(BundleVersion, RejectionReason)> {
         self.state
             .lock()

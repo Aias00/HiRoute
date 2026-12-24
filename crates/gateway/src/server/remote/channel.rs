@@ -94,6 +94,11 @@ impl ManagementChannel {
         })
     }
 
+    /// Preparation and the RPC each have their own timeout budget.
+    pub(super) fn sync_timeout_budget(&self) -> Duration {
+        self.inner.timeout.saturating_mul(2)
+    }
+
     /// Reopens both files so projected-volume symlink replacement is visible.
     /// The entire CA bundle replaces the previous trust set on any byte change.
     pub async fn prepare<T>(
