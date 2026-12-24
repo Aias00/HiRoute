@@ -8,7 +8,7 @@ use hiroute_control_protocol::v1::{
 };
 use prost::Message;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::atomic::Ordering};
 
 mod insert;
 
@@ -60,12 +60,17 @@ impl PgPool {
                 .push(record);
         }
 
-        let mut db = self.get().await?;
+        let mut db = self.get_for_direct_usage().await?;
         let tx = db.transaction().await?;
-        tx.batch_execute("SET LOCAL synchronous_commit = on")
-            .await?;
-        let query_enabled =
-            crate::observation_query::ingest::enabled(&tx, &self.config.schema).await?;
+        // Cache only presence so a pool opened before schema setup can discover it.
+        let mut query_enabled = self.observation_query_enabled.load(Ordering::Relaxed);
+        if !query_enabled {
+            query_enabled = ingest::enabled(&tx, &self.config.schema).await?;
+            if query_enabled {
+                self.observation_query_enabled
+                    .store(true, Ordering::Relaxed);
+            }
+        }
         if query_enabled {
             // Deletion must finish before the first stream, tombstone or event write.
             // Compatible writers can stage independent batches concurrently.

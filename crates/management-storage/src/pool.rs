@@ -1,11 +1,13 @@
 use crate::{PgConfig, PgError};
-use deadpool_postgres::{Manager, ManagerConfig, Pool, PoolError, RecyclingMethod, Runtime};
+use deadpool_postgres::{
+    Hook, HookError, Manager, ManagerConfig, Pool, PoolError, RecyclingMethod, Runtime,
+};
 use std::{
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio_postgres_rustls::MakeRustlsConnect;
 
@@ -16,6 +18,9 @@ pub struct PgPool {
     pub(crate) pool: Pool,
     pub(crate) config: Arc<PgConfig>,
     pub(crate) backup_admission: Arc<AtomicBool>,
+    pub(crate) backup_frozen: Arc<AtomicBool>,
+    pub(crate) observation_query_enabled: Arc<AtomicBool>,
+    backup_lock_since: Arc<OnceLock<Instant>>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -61,30 +66,96 @@ impl PgPool {
             connection,
             MakeRustlsConnect::new(tls),
             ManagerConfig {
-                recycling_method: RecyclingMethod::Verified,
+                recycling_method: RecyclingMethod::Fast,
             },
         );
+        let result = Self::build(config, manager)?;
+        result.identity().await?;
+        Ok(result)
+    }
+
+    fn build(config: PgConfig, manager: Manager) -> Result<Self, PgError> {
+        let backup_admission = Arc::new(AtomicBool::new(false));
+        let backup_lock_since = Arc::new(OnceLock::<Instant>::new());
+        let create_admission = backup_admission.clone();
+        let recycle_since = backup_lock_since.clone();
         let pool = Pool::builder(manager)
             .max_size(config.pool_max_size)
             .wait_timeout(Some(Duration::from_millis(config.acquire_timeout_ms)))
             .create_timeout(Some(Duration::from_millis(config.connect_timeout_ms)))
             .recycle_timeout(Some(Duration::from_millis(config.connect_timeout_ms)))
             .runtime(Runtime::Tokio1)
+            .post_create(Hook::async_fn(move |session, _| {
+                let participating = create_admission.load(Ordering::Acquire);
+                Box::pin(async move {
+                    if participating {
+                        crate::backup_gate::hold_runtime_lock(session)
+                            .await
+                            .map_err(HookError::Backend)?;
+                    }
+                    Ok(())
+                })
+            }))
+            .pre_recycle(Hook::sync_fn(move |_, metrics| {
+                // Discard startup backends that may predate the T16 lock hook.
+                if recycle_since
+                    .get()
+                    .is_some_and(|since| metrics.created <= *since)
+                {
+                    return Err(HookError::message(
+                        "connection predates backup participation",
+                    ));
+                }
+                Ok(())
+            }))
             .build()
             .map_err(|_| PgError::Configuration)?;
-        let result = Self {
+        Ok(Self {
             pool,
             config: Arc::new(config),
-            backup_admission: Arc::new(AtomicBool::new(false)),
-        };
-        result.identity().await?;
-        Ok(result)
+            backup_admission,
+            backup_frozen: Arc::new(AtomicBool::new(false)),
+            observation_query_enabled: Arc::new(AtomicBool::new(false)),
+            backup_lock_since,
+        })
+    }
+
+    pub(crate) fn enable_backup_admission(&self) {
+        // Turn on the creation hook before recording which backends predate it.
+        self.backup_admission.store(true, Ordering::Release);
+        self.backup_lock_since.get_or_init(Instant::now);
     }
 
     pub async fn get(&self) -> Result<PgSession, PgError> {
         let session = self.raw_get().await?;
         if self.backup_admission.load(Ordering::Acquire) {
             crate::backup_gate::require_open(&session, &self.config.schema).await?;
+        }
+        Ok(session)
+    }
+
+    pub(crate) async fn get_for_direct_usage(&self) -> Result<PgSession, PgError> {
+        if self.backup_frozen.load(Ordering::Acquire) {
+            return Err(PgError::Permission);
+        }
+        let session = self.raw_get().await;
+        if self.backup_frozen.load(Ordering::Acquire) {
+            return Err(PgError::Permission);
+        }
+        let session = session?;
+        if self.backup_admission.load(Ordering::Acquire)
+            && self
+                .backup_lock_since
+                .get()
+                .is_none_or(|since| PgSession::metrics(&session).created <= *since)
+        {
+            // Admission can switch on while a checkout is already in progress.
+            crate::backup_gate::hold_runtime_lock(&session)
+                .await
+                .map_err(PgError::database)?;
+            if self.backup_frozen.load(Ordering::Acquire) {
+                return Err(PgError::Permission);
+            }
         }
         Ok(session)
     }
@@ -101,7 +172,9 @@ impl PgPool {
         .map_err(|error| match error {
             PoolError::Timeout(_) => PgError::AcquireTimeout,
             PoolError::Backend(error) if error.code().is_none() => PgError::Connection,
-            PoolError::Backend(error) => PgError::database(error),
+            PoolError::Backend(error) | PoolError::PostCreateHook(HookError::Backend(error)) => {
+                PgError::database(error)
+            }
             _ => PgError::Connection,
         })
     }
@@ -160,5 +233,41 @@ impl PgPool {
             return Err(PgError::Permission);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn clones_share_direct_freeze_and_observation_flags() {
+        let config = serde_json::from_value(serde_json::json!({
+            "host": "localhost", "port": 5432, "database": "test", "username": "test",
+            "schema": "test", "password_file": "password", "ca_file": "ca.pem"
+        }))
+        .unwrap();
+        let pool = PgPool::build(
+            config,
+            Manager::new(tokio_postgres::Config::new(), tokio_postgres::NoTls),
+        )
+        .unwrap();
+        let clone = pool.clone();
+
+        pool.close();
+        assert!(matches!(
+            clone.get_for_direct_usage().await,
+            Err(PgError::Connection)
+        ));
+        assert!(!clone.observation_query_enabled.load(Ordering::Relaxed));
+
+        pool.backup_frozen.store(true, Ordering::Release);
+        pool.observation_query_enabled
+            .store(true, Ordering::Relaxed);
+        assert!(matches!(
+            clone.get_for_direct_usage().await,
+            Err(PgError::Permission)
+        ));
+        assert!(clone.observation_query_enabled.load(Ordering::Relaxed));
     }
 }

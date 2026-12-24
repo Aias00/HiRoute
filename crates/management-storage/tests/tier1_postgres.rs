@@ -1,4 +1,8 @@
 //! This case owns the database instance and exercises an actual restart.
+#[allow(dead_code)]
+#[path = "repository/common.rs"]
+mod common;
+
 use hiroute_control_protocol::v1::{
     BundleVersion, ReportUsageBatchRequest, UsageRecord, UsageStream,
 };
@@ -84,6 +88,67 @@ async fn through(pool: &PgPool, records: Vec<UsageRecord>) -> u64 {
         .committed[0]
         .through_sequence
 }
+
+#[test]
+#[ignore = "requires an exclusive owned native PostgreSQL 16.16 fixture"]
+fn direct_usage_stops_at_observed_freeze_and_holds_the_cut_lock() {
+    const BACKUP_EPOCH: &str = "accounting-backup-gate";
+    let backup_batch = |sequence, event| {
+        let mut record = relation(sequence, event);
+        record.bundle_version.as_mut().unwrap().control_epoch = BACKUP_EPOCH.into();
+        let records = vec![record];
+        ReportUsageBatchRequest {
+            instance: None,
+            control_epoch: BACKUP_EPOCH.into(),
+            batch_id: content_addressed_batch_id(WS, BACKUP_EPOCH, &records),
+            records,
+        }
+    };
+    let fixture = common::Fixture::load_native();
+    fixture.bootstrap();
+    let runtime = fixture.runtime();
+    runtime.block_on(async {
+        let pool = PgPool::open(fixture.config("migrate")).await.unwrap();
+        pool.install_tier1_schema().await.unwrap();
+    });
+    let repository = fixture.repository(common::workspace());
+    let pool = repository.usage_pool().unwrap();
+    let mut participant = repository.backup_participant().unwrap();
+    let first = backup_batch(1, "before-backup-freeze");
+    runtime
+        .block_on(pool.commit_direct_tier1_batch(WS, BACKUP_EPOCH, &first))
+        .unwrap();
+    fixture.operator_sql(
+        "DO $$BEGIN IF NOT EXISTS (
+            SELECT 1 FROM pg_locks l WHERE l.locktype='advisory' AND l.objsubid=1
+            AND l.classid=(0x4869526f757465::bigint >> 32)::oid
+            AND l.objid=(0x4869526f757465::bigint & 4294967295)::oid
+            AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())
+            AND l.mode='ShareLock' AND l.granted
+            AND NOT EXISTS (SELECT 1 FROM hiroute.management_backup_participant p WHERE p.backend_pid=l.pid)
+        ) THEN RAISE EXCEPTION 'Direct backend did not retain its T16 lock'; END IF; END$$;",
+    );
+    fixture.operator_sql("UPDATE hiroute.management_backup_gate SET freeze_id='prepared-direct-freeze',previous_connection_limit=-1 WHERE singleton;");
+    let timeout = std::time::Duration::from_secs(5);
+    let until = std::time::Instant::now() + timeout;
+    while !participant.freeze_requested() {
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let next = backup_batch(2, "after-backup-freeze");
+    for request in [&first, &next] {
+        assert!(matches!(
+            runtime.block_on(pool.commit_direct_tier1_batch(WS, BACKUP_EPOCH, request)),
+            Err(ReportError::Storage(
+                hiroute_management_storage::PgError::Permission
+            ))
+        ));
+    }
+    repository.close_and_drain(timeout).unwrap();
+    participant.finish_drained(timeout).unwrap();
+    fixture.operator_sql("UPDATE hiroute.management_backup_gate SET freeze_id=NULL,previous_connection_limit=NULL WHERE singleton AND freeze_id='prepared-direct-freeze';");
+}
+
 #[tokio::test]
 #[ignore = "requires an isolated, disposable PostgreSQL 16.16 fixture"]
 async fn direct_commit_retry_conflict_gap_and_restart() {

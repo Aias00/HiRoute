@@ -26,7 +26,7 @@ pub struct BackupParticipant {
 }
 
 impl BackupParticipant {
-    pub(crate) fn start(config: PgConfig) -> Result<Self, PgError> {
+    pub(crate) fn start(config: PgConfig, freeze: Arc<AtomicBool>) -> Result<Self, PgError> {
         let timeout = Duration::from_millis(
             config
                 .connect_timeout_ms
@@ -34,7 +34,6 @@ impl BackupParticipant {
                 .and_then(|value| value.checked_add(config.statement_timeout_ms))
                 .ok_or(PgError::Configuration)?,
         );
-        let freeze = Arc::new(AtomicBool::new(false));
         let observed = freeze.clone();
         // A successful rendezvous transfers the boot to its startup owner.
         // An expired startup caller cannot leave a buffered success unread.
@@ -192,7 +191,7 @@ async fn participate(
             Err(_) => {
                 if !failed {
                     match session.query_one(
-                        &format!("SELECT freeze_id IS NOT NULL FROM \"{schema}\".management_backup_gate WHERE singleton"), &[],
+                        &format!("SELECT freeze_id IS NOT NULL OR previous_connection_limit IS NOT NULL FROM \"{schema}\".management_backup_gate WHERE singleton"), &[],
                     ).await {
                         Ok(row) => { if row.get::<_, bool>(0) { observed.store(true, Ordering::Release); } }
                         Err(_) => { failed = true; observed.store(true, Ordering::Release); }
@@ -201,6 +200,7 @@ async fn participate(
             }
         }
     }
+    observed.store(true, Ordering::Release);
     // No successful receipt is invented on Drop, connection loss or timeout.
     drop(crate::PgSession::take(session));
     pool.close();
@@ -222,11 +222,19 @@ async fn record_drained(
     }
 }
 
-pub(crate) async fn require_open(session: &crate::PgSession, schema: &str) -> Result<(), PgError> {
+pub(crate) async fn hold_runtime_lock(
+    session: &tokio_postgres::Client,
+) -> Result<(), tokio_postgres::Error> {
     // Every checked-out production backend holds T16's shared session lock until
     // pool closure. The operator cannot win exclusive cut ownership before any
     // unknown COMMIT/backend cleanup has actually completed.
-    session.batch_execute(&format!("DO $gate$ BEGIN IF current_setting('hiroute.backup_runtime_lock',true) IS DISTINCT FROM 'held' THEN PERFORM pg_advisory_lock_shared({MIGRATION_LOCK}); PERFORM set_config('hiroute.backup_runtime_lock','held',false); END IF; END $gate$;")).await.map_err(PgError::database)?;
+    session.batch_execute(&format!("DO $gate$ BEGIN IF current_setting('hiroute.backup_runtime_lock',true) IS DISTINCT FROM 'held' THEN PERFORM pg_advisory_lock_shared({MIGRATION_LOCK}); PERFORM set_config('hiroute.backup_runtime_lock','held',false); END IF; END $gate$;")).await
+}
+
+pub(crate) async fn require_open(session: &crate::PgSession, schema: &str) -> Result<(), PgError> {
+    hold_runtime_lock(session)
+        .await
+        .map_err(PgError::database)?;
     let row = session
         .query_opt(
             &format!(

@@ -4,7 +4,7 @@ use hiroute_domain::{PortError, PortErrorCode, PortResult};
 use std::{
     future::Future,
     pin::Pin,
-    sync::{Arc, Condvar, Mutex, mpsc},
+    sync::{Arc, Condvar, Mutex, atomic::Ordering, mpsc},
     time::{Duration, Instant},
 };
 use tokio::{sync::mpsc as async_channel, task::JoinSet};
@@ -117,11 +117,15 @@ impl Bridge {
     }
 
     pub(super) fn backup_participant(&self) -> PortResult<crate::backup_gate::BackupParticipant> {
-        self.pool
-            .backup_admission
-            .store(true, std::sync::atomic::Ordering::Release);
-        crate::backup_gate::BackupParticipant::start((*self.pool.config).clone())
-            .map_err(|_| unavailable("control.pg.backup_admission"))
+        self.pool.enable_backup_admission();
+        crate::backup_gate::BackupParticipant::start(
+            (*self.pool.config).clone(),
+            self.pool.backup_frozen.clone(),
+        )
+        .map_err(|_| {
+            self.pool.backup_frozen.store(true, Ordering::Release);
+            unavailable("control.pg.backup_admission")
+        })
     }
 
     pub(super) fn close_and_drain(&self, timeout: Duration) -> PortResult<()> {
