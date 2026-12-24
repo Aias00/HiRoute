@@ -235,3 +235,84 @@ async fn concurrent_same_session_batches_publish_consistent_receipts() {
         assert_eq!(row.get::<_, i64>(column), expected, "column {column}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires isolated PG16.16 and the direct Gateway usage input"]
+async fn staged_facts_wait_without_writing_request_rows_or_leaking_to_readers() {
+    use std::time::Duration;
+    let epoch = format!("prepared-{}", nonce());
+    let (_, mut config) = fixture().await;
+    config.pool_max_size = 4;
+    config.statement_timeout_ms = 10000;
+    let pool = PgPool::open(config).await.unwrap();
+    let ws = WorkspaceId::DEFAULT;
+    let observer = pool.get().await.unwrap();
+    observer
+        .execute(
+            "INSERT INTO observation_query_meta(workspace,control_epoch) VALUES($1,$2)",
+            &[&ws, &epoch],
+        )
+        .await
+        .unwrap();
+    let mut blocker = pool.get().await.unwrap();
+    let gate = blocker.transaction().await.unwrap();
+    gate.query_one(
+        "SELECT revision FROM observation_query_meta WHERE workspace=$1 AND control_epoch=$2 FOR NO KEY UPDATE",
+        &[&ws,&epoch],
+    ).await.unwrap();
+    let input = records(&epoch);
+    let first = &input[0];
+    let start = project_execution_payload(&first.envelope)
+        .unwrap()
+        .occurred_at_ms()
+        .unwrap();
+    let mut writers = Vec::new();
+    for id in ["preparing-a", "preparing-b"] {
+        let batch = batch(
+            &epoch,
+            observation_replay::new_request(&input, &first.request_id, id, start),
+        );
+        let pool = pool.clone();
+        let epoch = epoch.clone();
+        writers.push(tokio::spawn(async move {
+            pool.commit_direct_tier1_batch(ws, &epoch, &batch).await
+        }));
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let row=observer.query_one(
+                "SELECT count(*), count(*) FILTER (WHERE EXISTS(
+                     SELECT 1 FROM pg_locks l WHERE l.pid=a.pid AND l.granted
+                       AND l.relation='observation_query_request'::regclass AND l.mode='RowExclusiveLock'))
+                 FROM pg_stat_activity a WHERE a.datname=current_database() AND a.usename=current_user
+                   AND a.wait_event_type='Lock' AND a.query LIKE '%observation_query_meta%FOR NO KEY UPDATE%'
+                   AND EXISTS(SELECT 1 FROM pg_locks l WHERE l.pid=a.pid AND l.granted
+                     AND l.relation='observation_query_fact'::regclass AND l.mode='RowExclusiveLock')",
+                &[],
+            ).await.unwrap();
+            if row.get::<_,i64>(0)==2 {
+                assert_eq!(row.get::<_,i64>(1),0,"no request IDs or numeric triggers before publication");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }).await.expect("both writers must stage facts before waiting for the metadata row");
+    let row = observer.query_one(
+        "SELECT revision,(SELECT count(*) FROM observation_query_fact WHERE workspace=$1 AND control_epoch=$2),
+         (SELECT count(*) FROM tier1_event WHERE workspace=$1 AND control_epoch=$2)
+         FROM observation_query_meta WHERE workspace=$1 AND control_epoch=$2",
+        &[&ws,&epoch],
+    ).await.unwrap();
+    for col in 0..3 {
+        assert_eq!(row.get::<_, i64>(col), 0);
+    }
+    gate.commit().await.unwrap();
+    for writer in writers {
+        writer.await.unwrap().unwrap();
+    }
+    let row=observer.query_one(
+        "SELECT revision,(SELECT count(receipt_id) FROM observation_query_request WHERE workspace=$1 AND control_epoch=$2)
+         FROM observation_query_meta WHERE workspace=$1 AND control_epoch=$2", &[&ws,&epoch],
+    ).await.unwrap();
+    assert_eq!((row.get::<_, i64>(0), row.get::<_, i64>(1)), (2, 2));
+}

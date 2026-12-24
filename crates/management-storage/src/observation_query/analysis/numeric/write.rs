@@ -1,7 +1,8 @@
 //! One maintenance transaction owns the source lock, E advance and work acknowledgement.
 use super::{Error, input, live::metadata, storage};
 use crate::observation_query::{decode, encode, ingest};
-use tokio_postgres::{Row, Transaction};
+use deadpool_postgres::Transaction;
+use tokio_postgres::Row;
 
 // Only attempt identity, matching candidates and turn admission are used by
 // this projection. Keep unrelated timeline payloads out of the returned rows.
@@ -12,7 +13,8 @@ pub(super) const MODEL_FACTS: &str = "(SELECT json_agg(f.fact ORDER BY f.positio
 async fn target(tx: &Transaction<'_>, workspace: &str, epoch: &str) -> Result<Option<i64>, Error> {
     let row = tx
         .query_one(
-            "WITH active AS (SELECT target_sequence FROM observation_query_numeric_progress p
+            &tx.prepare_cached(
+                "WITH active AS (SELECT target_sequence FROM observation_query_numeric_progress p
          WHERE workspace=$1 AND control_epoch=$2 AND running
            AND EXISTS(SELECT 1 FROM observation_query_numeric_dirty d
                WHERE d.workspace=p.workspace AND d.control_epoch=p.control_epoch
@@ -20,6 +22,9 @@ async fn target(tx: &Transaction<'_>, workspace: &str, epoch: &str) -> Result<Op
          SELECT COALESCE((SELECT target_sequence FROM active),
              (SELECT MAX(queue_sequence) FROM observation_query_numeric_dirty
               WHERE workspace=$1 AND control_epoch=$2)), EXISTS(SELECT 1 FROM active)",
+            )
+            .await
+            .map_err(storage)?,
             &[&workspace, &epoch],
         )
         .await
@@ -28,11 +33,11 @@ async fn target(tx: &Transaction<'_>, workspace: &str, epoch: &str) -> Result<Op
         return Ok(None);
     };
     if !row.try_get::<_, bool>(1).map_err(storage)? {
-        tx.execute("INSERT INTO observation_query_numeric_progress
+        tx.execute(&tx.prepare_cached("INSERT INTO observation_query_numeric_progress
             (workspace,control_epoch,target_sequence,started_ms,last_progress_ms,running)
             VALUES($1,$2,$3,(floor(extract(epoch FROM clock_timestamp())*1000)::bigint),0,true)
             ON CONFLICT(workspace,control_epoch) DO UPDATE SET
-              target_sequence=excluded.target_sequence,started_ms=excluded.started_ms,last_progress_ms=0,running=true",
+              target_sequence=excluded.target_sequence,started_ms=excluded.started_ms,last_progress_ms=0,running=true").await.map_err(storage)?,
             &[&workspace,&epoch,&target]).await.map_err(storage)?;
     }
     Ok(Some(target))
@@ -73,7 +78,8 @@ pub(in crate::observation_query) async fn reconcile_locked(
     };
     let keys = tx
         .query(
-            "SELECT d.request_id,
+            &tx.prepare_cached(
+                "SELECT d.request_id,
              COALESCE(octet_length(r.timeline_facts)::bigint,0)
              + COALESCE(octet_length(r.billing)::bigint,0)
              + COALESCE(octet_length(r.valuation)::bigint,0)
@@ -87,6 +93,9 @@ pub(in crate::observation_query) async fn reconcile_locked(
              AND v.superseded_at IS NULL
          WHERE d.workspace=$1 AND d.control_epoch=$2 AND d.queue_sequence<=$3
          ORDER BY d.queue_sequence,d.request_id LIMIT $4",
+            )
+            .await
+            .map_err(storage)?,
             &[&workspace, &epoch, &target, &i64::from(limit)],
         )
         .await
@@ -109,12 +118,16 @@ pub(in crate::observation_query) async fn reconcile_locked(
     }
     if !keys.is_empty() {
         tx.execute(
-            "UPDATE observation_query_numeric_progress p
+            &tx.prepare_cached(
+                "UPDATE observation_query_numeric_progress p
             SET last_progress_ms=(floor(extract(epoch FROM clock_timestamp())*1000)::bigint),
                 running=EXISTS(SELECT 1 FROM observation_query_numeric_dirty d
                     WHERE d.workspace=p.workspace AND d.control_epoch=p.control_epoch
                       AND d.queue_sequence<=p.target_sequence)
             WHERE workspace=$1 AND control_epoch=$2 AND target_sequence=$3",
+            )
+            .await
+            .map_err(storage)?,
             &[&workspace, &epoch, &target],
         )
         .await
@@ -161,7 +174,7 @@ pub(super) fn project(workspace: &str, row: &Row) -> Result<super::AnalysisNumer
 /// Caller serializes E pin/finalization and obtains the oldest live pin in the
 /// same transaction. An interval ending at the floor is no longer selectable.
 pub(crate) async fn release(
-    tx: &Transaction<'_>,
+    tx: &tokio_postgres::Transaction<'_>,
     workspace: &str,
     epoch: &str,
     minimum_live_e: Option<u64>,

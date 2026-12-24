@@ -42,7 +42,10 @@ pub(super) async fn apply(
          ORDER BY k.n"
     );
     let rows = tx
-        .query(&source_sql, &[&workspace, &epoch, &ids])
+        .query(
+            &tx.prepare_cached(&source_sql).await.map_err(storage)?,
+            &[&workspace, &epoch, &ids],
+        )
         .await
         .map_err(storage)?;
     // A missing session/source cannot silently acknowledge the dirty item.
@@ -71,8 +74,12 @@ pub(super) async fn apply(
         } else {
             let e = tx
                 .query_one(
-                    "UPDATE observation_query_meta SET numeric_revision=numeric_revision+1
+                    &tx.prepare_cached(
+                        "UPDATE observation_query_meta SET numeric_revision=numeric_revision+1
                  WHERE workspace=$1 AND control_epoch=$2 RETURNING numeric_revision",
+                    )
+                    .await
+                    .map_err(storage)?,
                     &[&workspace, &epoch],
                 )
                 .await
@@ -85,22 +92,30 @@ pub(super) async fn apply(
         // Keep these statements sequential. The current-version unique index
         // must see every old interval closed before its replacement is inserted.
         tx.execute(
-            "UPDATE observation_query_numeric_version SET superseded_at=$4
+            &tx.prepare_cached(
+                "UPDATE observation_query_numeric_version SET superseded_at=$4
             WHERE workspace=$1 AND control_epoch=$2 AND request_id=ANY($3::text[])
               AND superseded_at IS NULL",
+            )
+            .await
+            .map_err(storage)?,
             &[&workspace, &epoch, &changed, &e],
         )
         .await
         .map_err(storage)?;
-        tx.execute("INSERT INTO observation_query_numeric_version
+        tx.execute(&tx.prepare_cached("INSERT INTO observation_query_numeric_version
             (workspace,control_epoch,request_id,e,projected_ms,body,metadata)
             SELECT $1,$2,id,$4,(floor(extract(epoch FROM clock_timestamp())*1000)::bigint),body,metadata
             FROM unnest($3::text[],$5::text[],$6::text[]) WITH ORDINALITY AS v(id,body,metadata,n)
-            ORDER BY n", &[&workspace,&epoch,&changed,&e,&bodies,&metadata_rows]).await.map_err(storage)?;
+            ORDER BY n").await.map_err(storage)?, &[&workspace,&epoch,&changed,&e,&bodies,&metadata_rows]).await.map_err(storage)?;
     }
     tx.execute(
-        "DELETE FROM observation_query_numeric_dirty
+        &tx.prepare_cached(
+            "DELETE FROM observation_query_numeric_dirty
         WHERE workspace=$1 AND control_epoch=$2 AND request_id=ANY($3::text[])",
+        )
+        .await
+        .map_err(storage)?,
         &[&workspace, &epoch, &ids],
     )
     .await
