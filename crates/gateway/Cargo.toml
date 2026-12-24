@@ -91,7 +91,3 @@ harness = false
 name = "gateway_product_paths"
 harness = false
 required-features = ["e2e-test-control"]
-
-[[example]]
-name = "enterprise_memory_fixture"
-required-features = ["e2e-test-control"]

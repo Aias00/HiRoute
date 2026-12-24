@@ -69,8 +69,6 @@ INTEGRATION_SHARDS = {
         ("hiroute-integrations", "release_facts"),
         ("hiroute-integrations", "release_facts_size"),
         ("hiroute-local-storage", "canonical_compat"),
-        ("hiroute-management-rpc", "authenticated_registry"),
-        ("hiroute-management-rpc", "identity_adapter"),
         ("hiroute-management-rpc", "tls_listener"),
         ("hiroute-management-rpc", "usage_postgres"),
         ("hiroute-management-rpc", "workload_auth"),

@@ -20,8 +20,7 @@ The [protocol contract](../../crates/control-protocol/README.md) owns their wire
 [Recovery-read native component vectors](../../crates/management-storage/tests/observation_recovery.rs)
 exercise exact restored request facts, valuation and body reads with current-epoch
 tombstones, immutable source coordinates, duplicate-ID rejection and read-only
-lineage authority. The [operator staging guards](../../scripts/test-management-read-lineage.py)
-cover predecessor proof, ordered scope and fenced installation.
+lineage authority.
 The same native fixture includes [historical expiry](../../crates/management-storage/tests/support/restored_retention.rs)
 for detail retirement, body-only expiry, current live data, unbound epochs,
 original wire hashes/watermarks, replay tombstones and unready restore refusal. Full backup restore,
@@ -60,16 +59,6 @@ acceptance from committed PostgreSQL acknowledgement. The
 [real receiver scenarios](../../crates/management-rpc/tests/usage_postgres.rs)
 cover commit failure, lost-response retry and database restart without duplicate
 billing. Crash tails and evicted observations cannot be recovered from Gateway.
-
-The [native Tier2 QA launcher](../../crates/gateway/examples/t36_native_acceptance.rs)
-retains the public production monitor and delegates to the real management channel.
-Its owned gate can hold only an announced Content identity; lifecycle, Sync and
-Tier1 continue normally. Queue/spill samples every 100 ms, process samples every
-1 s, unchanged source/payload digests and actual outcomes support a separately bounded pressure,
-replacement and privacy driver. It neither generates load nor grants authority;
-its module guide requires normal authoring, distinct deterministic chunks, complete
-Tier1 checks and explicit known gap and unknown tail evidence. Source fixtures or one
-ordinary request alone cannot qualify those business/resource scenarios.
 
 Shared Desktop configuration presentation is exercised by
 [interaction scenarios](../../apps/desktop/tests/v3/browser/frontend-consistency-scenarios.mjs)

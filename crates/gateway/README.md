@@ -854,8 +854,7 @@ The explicit `e2e-test-control` build can attach the existing sealed nonce
 endpoint to remote mode. Its enterprise command carries the same Protobuf
 response as base64 and offers a controlled bundle clock for expiry scenarios.
 It installs through the memory path and emits only bounded version metadata.
-The [synthetic producer](examples/enterprise_memory_fixture.rs) supports real
-Gateway process acceptance. The [sync process scenario](tests/sync_config_process.rs)
+The [sync process scenario](tests/sync_config_process.rs)
 exercises connection reuse and rotation against a controlled management peer.
 The integrated management process supplies TokenReview and PG-backed renewal.
 
@@ -927,8 +926,7 @@ Key 预算通过独立 `RequestSendCommit` 在连接完成后准备发送意图�
 
 显式 `e2e-test-control` 构建可将现有受 nonce 保护的端点装配到远程模式。
 企业命令以 base64 携带同一 Protobuf 响应，并提供可控快照时钟，用于真实 Gateway 进程验收。
-它走内存安装路径，只输出受限的版本元数据。`examples/enterprise_memory_fixture.rs`
-生成合成协议输入。[同步进程用例](tests/sync_config_process.rs) 在可监听主机上验证共用连接和凭据轮换；
+它走内存安装路径，只输出受限的版本元数据。[同步进程用例](tests/sync_config_process.rs) 在可监听主机上验证共用连接和凭据轮换；
 TokenReview 和基于 PG 的续期需要接入真实管理进程复验。
 
 ## Representative capability tests

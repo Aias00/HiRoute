@@ -880,8 +880,8 @@ contact window, the query returns `unknown` and preserves the last contact, conf
 and deletion cursors. A Pod first appears after a successful SyncConfig transaction.
 
 T09 authenticates the caller. The production `PgGatewaySnapshots::sync_reply`
-explicitly opens READ COMMITTED, takes the existing workspace row lock, then calls
-the [instance fence](../tools/instance-registry-rpc/README.md) before reading and
+explicitly opens READ COMMITTED, takes the existing workspace row lock, then applies
+the instance fence before reading and
 writing session progress. It uses returned PG server milliseconds only for
 `last_contact_at_ms`; manifest/material validity retains the existing service clock. A new UID under the same
 namespace and Pod name, or a new process within the current UID, retires the previous
@@ -894,11 +894,9 @@ rows remain present; retirement alone is not evidence that a deletion obligation
 was completed or that a process was destroyed.
 The list requires SELECT on its two source tables and no Kubernetes Pod permissions.
 
-The [PG component test](../scripts/test-instance-registry.py) takes a PostgreSQL 16.16
-binary directory and a new evidence directory. It builds the test from the current
-checkout, provisions a private database and records the session trajectory. The
-[RPC replay](../tools/instance-registry-rpc/README.md) exercises the composed service
-once the management handler and active bundle publisher are integrated.
+The [PG instance registry suite](../crates/management-storage/tests/instance_registry.rs)
+and [snapshot session tests](../crates/management-storage/tests/snapshot/instance_registry.rs)
+exercise session retirement, replacement rollback, and contact expiry against PostgreSQL.
 
 ### Gateway 实例查询
 

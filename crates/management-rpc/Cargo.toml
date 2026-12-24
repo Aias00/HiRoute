@@ -26,18 +26,6 @@ tower = { version = "=0.5.3", features = ["util"] }
 x509-parser = "=0.16.0"
 zeroize.workspace = true
 
-[[test]]
-name = "identity_adapter"
-path = "../../tools/instance-registry-rpc/adapter_tests.rs"
-
-[[test]]
-name = "authenticated_registry"
-path = "../../tools/instance-registry-rpc/live_tests.rs"
-
-[[example]]
-name = "instance-registry-replay"
-path = "../../tools/instance-registry-rpc/replay.rs"
-
 [dev-dependencies]
 deadpool-postgres = { version = "=0.15.0", default-features = false, features = ["rt_tokio_1"] }
 hiroute-integrations = { path = "../integrations" }
