@@ -10,17 +10,8 @@ description = "Management-only PostgreSQL connection and storage boundary"
 name = "hiroute-management-db"
 path = "src/main.rs"
 
-[features]
-offline-import = ["dep:hiroute-local-storage"]
-
-[[bin]]
-name = "hiroute-offline-import"
-path = "src/offline_import_main.rs"
-required-features = ["offline-import"]
-
 [dependencies]
 base64.workspace = true
-hiroute-local-storage = { path = "../local-storage", optional = true }
 aes-gcm.workspace = true
 getrandom.workspace = true
 hmac.workspace = true

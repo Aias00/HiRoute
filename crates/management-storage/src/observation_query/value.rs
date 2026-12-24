@@ -69,8 +69,7 @@ async fn totals(
     );
     let rows = tx
         .query(
-            &(selected.clone()
-                + "SELECT valuation,billing,traffic_kind,request_id FROM value_requests"),
+            &(selected + "SELECT valuation,billing,traffic_kind,request_id FROM value_requests"),
             &[
                 &reader.workspace().as_str(),
                 &scope.epochs,
@@ -88,30 +87,6 @@ async fn totals(
     for row in rows {
         reader.check(now, false, false)?;
         add_row(&mut aggregate, &row)?;
-    }
-    let imported: bool = tx
-        .query_one(
-            "SELECT to_regclass('offline_import_legacy_value') IS NOT NULL",
-            &[],
-        )
-        .await
-        .map_err(storage)?
-        .get(0);
-    if imported {
-        let rows = tx.query(&(selected+"SELECT v.currency,v.known_micros FROM offline_import_legacy_value v JOIN value_requests r USING(workspace,control_epoch,request_id) WHERE r.traffic_kind='normal'"),
-            &[&reader.workspace().as_str(), &scope.epochs, &from, &q.to_ms, &watermark, &q.session_id, &q.plan_id, &runs]).await.map_err(storage)?;
-        for row in rows {
-            reader.check(now, false, false)?;
-            let known = row
-                .get::<_, Option<i64>>(1)
-                .map(u64::try_from)
-                .transpose()
-                .map_err(storage)?;
-            if known.is_some() {
-                aggregate.legacy_valued();
-            }
-            aggregate.add_legacy_amount(row.get(0), known)?;
-        }
     }
     let archive = if scoped {
         false

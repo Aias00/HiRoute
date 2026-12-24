@@ -141,21 +141,6 @@ impl ValueAggregate {
         }
         Ok(())
     }
-    pub(in crate::observation_query) fn add_legacy_amount(
-        &mut self,
-        currency: String,
-        known: Option<u64>,
-    ) -> Result<(), Error> {
-        self.amounts
-            .entry(currency)
-            .or_default()
-            .entry("legacy_estimate".into())
-            .or_default()
-            .add(known, u64::from(known.is_none()))
-    }
-    pub(in crate::observation_query) fn legacy_valued(&mut self) {
-        self.unvalued = self.unvalued.saturating_sub(1);
-    }
     pub(in crate::observation_query) fn merge(&mut self, other: &Self) -> Result<(), Error> {
         for (to, value) in [
             (&mut self.pending, other.pending),

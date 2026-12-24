@@ -17,7 +17,7 @@ pub(crate) mod read_install;
 pub use fresh::{QuotaAuthorizationReceipt, QuotaBudgetWitness};
 pub(crate) mod install;
 mod retired;
-pub use imported::{ImportedQuotaHold, ImportedQuotaOpening, QuotaImportBinding};
+pub use imported::QuotaImportBinding;
 
 #[derive(Clone, Copy)]
 enum ClaimMode {
@@ -69,7 +69,6 @@ pub struct QuotaProvisionClaim {
     pub opening_micros: u64,
     pub grant_digest: String,
     pub first_use: bool,
-    pub imported: Option<ImportedQuotaOpening>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, thiserror::Error)]
@@ -338,7 +337,6 @@ impl PgPool {
             opening_micros: grant.opening_micros,
             grant_digest: grant_digest.as_str().to_owned(),
             first_use: !claimed,
-            imported: None,
         })
     }
 }

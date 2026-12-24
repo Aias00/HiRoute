@@ -150,54 +150,8 @@ pub struct ProtectedCredentialMaterial {
     pub secret: ProtectedSecret,
 }
 
-#[cfg(feature = "offline-import")]
-pub(crate) async fn read_agent_grant_in(
-    tx: &deadpool_postgres::Transaction<'_>,
-    schema: &str,
-    workspace: &str,
-    key: &SnapshotProtectionKey,
-    reference: &hiroute_domain::AgentAccessGrantRefV1,
-) -> PortResult<hiroute_domain::AgentAccessGrantMaterial> {
-    reference
-        .validate()
-        .map_err(|_| invalid("snapshot.grant.reference"))?;
-    if reference.owner_scope() != workspace {
-        return Err(invalid("snapshot.grant.scope"));
-    }
-    let row=tx.query_one(&format!("SELECT reference_json,fingerprint,nonce,ciphertext,valid_until_ms,revoked FROM \"{schema}\".gateway_protected_materials WHERE workspace_id=$1 AND kind='agent-grant' AND material_id=$2 AND generation=$3::text::numeric"),&[&workspace,&reference.grant_id(),&reference.generation().to_string()]).await.map_err(database)?;
-    let stored: String = field(&row, 0)?;
-    let fingerprint: String = field(&row, 1)?;
-    if field::<bool>(&row, 5)?
-        || field::<Option<i64>>(&row, 4)?.is_some()
-        || stored != encode(reference)?
-        || fingerprint != reference.material_sha256().as_str()
-    {
-        return Err(conflict("snapshot.grant.material_identity"));
-    }
-    let raw = key.open(
-        &state::material_aad(
-            workspace,
-            reference.grant_id(),
-            reference.generation(),
-            "agent-grant",
-            &stored,
-            &fingerprint,
-            None,
-        )?,
-        &field::<Vec<u8>>(&row, 2)?,
-        &field::<Vec<u8>>(&row, 3)?,
-    )?;
-    if CanonicalDigest::of_bytes(raw.expose()).as_str() != fingerprint {
-        return Err(corrupt("snapshot.grant.material_digest"));
-    }
-    hiroute_domain::AgentAccessGrantMaterial::from_authenticated_storage(raw.expose().to_vec())
-        .map_err(|_| corrupt("snapshot.grant.material"))
-}
-
 impl PgGatewaySnapshots {
-    /// Resolve a request-pinned configured credential, preserving a verified
-    /// imported source fingerprint while authenticating target material under
-    /// the destination key. This grants no broader scope or lease lifetime.
+    /// Resolve a request-pinned configured credential with its exact fingerprint.
     pub fn configured_credential_material(
         &self,
         reference: &CredentialRefV1,
@@ -215,16 +169,7 @@ impl PgGatewaySnapshots {
             let material=decode_credential(&row,&workspace,&key)?;
             if material.reference!=reference{return Err(conflict("snapshot.credential.scope"))}
             if material.fingerprint!=configured {
-                let exists:bool=tx.query_one("SELECT to_regclass($1) IS NOT NULL",&[&format!("{schema}.offline_import_credential_binding")]).await.map_err(database)?.get(0);
-                if !exists{return Err(unavailable("snapshot.credential.configured_fingerprint"))}
-                let state=state::read(&tx,&schema,&workspace,&key).await?.ok_or_else(||unavailable("snapshot.credential.workspace"))?;
-                let binding=tx.query_opt(&format!("SELECT b.control_epoch,b.reference_json,b.source_fingerprint,b.target_fingerprint FROM \"{schema}\".offline_import_credential_binding b JOIN \"{schema}\".offline_import_job j ON j.source_id=b.source_id AND j.state='ready' WHERE b.workspace_id=$1 AND b.credential_id=$2 AND b.generation=$3::text::numeric"),&[&workspace,&reference.credential_id(),&reference.generation().to_string()]).await.map_err(database)?.ok_or_else(||unavailable("snapshot.credential.import_binding"))?;
-                let origin:String=field(&binding,0)?;
-                // An authorized T18 restore preserves material and frozen source
-                // identities while creating a descendant serving epoch. Only
-                // the existing recovery lineage can carry this binding forward.
-                let lineage:bool=tx.query_one(&format!("WITH RECURSIVE lineage AS (SELECT control_epoch,previous_control_epoch,recovery_id FROM \"{schema}\".gateway_control_epochs WHERE workspace_id=$1 AND control_epoch=$2 AND recovery_ready UNION SELECT e.control_epoch,e.previous_control_epoch,e.recovery_id FROM \"{schema}\".gateway_control_epochs e JOIN lineage child ON e.control_epoch=child.previous_control_epoch WHERE e.workspace_id=$1 AND child.recovery_id IS NOT NULL) SELECT EXISTS(SELECT 1 FROM lineage WHERE control_epoch=$3)"),&[&workspace,&state.epoch,&origin]).await.map_err(database)?.get(0);
-                if !lineage||field::<String>(&binding,1)?!=encode(&reference)?||field::<String>(&binding,2)?!=configured.as_str()||field::<String>(&binding,3)?!=material.fingerprint.as_str(){return Err(conflict("snapshot.credential.import_binding"))}
+                return Err(unavailable("snapshot.credential.configured_fingerprint"));
             }
             tx.commit().await.map_err(database)?;Ok(material)
         })

@@ -308,8 +308,7 @@ impl ControlRepositoryPort for PgControlRepository {
     }
 }
 
-/// Finalization retains the original idempotency journal and generation. It is
-/// shared with offline terminal-tail recovery; it never executes a fresh plan.
+/// Finalization retains the original idempotency journal and generation.
 pub(super) async fn finalize_operation_in(
     tx: &deadpool_postgres::Transaction<'_>,
     schema: &str,
@@ -329,61 +328,7 @@ pub(super) async fn finalize_operation_in(
     Ok(())
 }
 
-#[cfg(feature = "offline-import")]
-pub(super) async fn admitted_terminal_tail(
-    tx: &deadpool_postgres::Transaction<'_>,
-    schema: &str,
-    id: &str,
-) -> PortResult<OperationV1> {
-    let row = tx
-        .query_one(
-            &format!(
-                "SELECT {} FROM \"{schema}\".operations WHERE operation_id=$1",
-                records::OPERATION_COLUMNS
-            ),
-            &[&id],
-        )
-        .await
-        .map_err(database)?;
-    let operation = records::operation(&row)?;
-    if !matches!(
-        operation.state,
-        OperationState::Succeeded | OperationState::RolledBack
-    ) || !operation.plan.external().is_empty()
-        || operation
-            .steps
-            .iter()
-            .flat_map(|step| &step.effects)
-            .any(|effect| effect.kind != OwnedEffectKind::Control)
-        || !operation.plan.secrets().is_empty()
-        || !operation.plan.agent_access_grants().is_empty()
-        || !operation.plan.runtime().is_empty()
-        || operation
-            .plan
-            .plan_content_control()
-            .map_err(|_| invalid("control.pg.import.content"))?
-            .is_some()
-        || operation
-            .plan
-            .plan_draft_change()
-            .map_err(|_| invalid("control.pg.import.draft"))?
-            .is_some()
-    {
-        return Err(unavailable("control.pg.import.external_recovery_required"));
-    }
-    // A terminal tail cannot own a live writer or a prepared publication.
-    let occupied:bool=tx.query_one(&format!("SELECT EXISTS(SELECT 1 FROM \"{schema}\".writer_claim WHERE operation_id=$1) OR EXISTS(SELECT 1 FROM \"{schema}\".publication_heads WHERE workspace_id=$2 AND prepared_revision IS NOT NULL)"),&[&operation.operation_id.as_str(),&operation.workspace_id.as_str()]).await.map_err(database)?.get(0);
-    if occupied {
-        return Err(conflict("control.pg.import.pending_owner"));
-    }
-    if !records::current(tx, schema, &operation).await? {
-        return Err(conflict("control.pg.import.journal_current"));
-    }
-    Ok(operation)
-}
-
-/// One production terminal journal transaction, shared with proof-driven import
-/// recovery. The caller retains commit and the original writer claim.
+/// The caller retains commit and the original writer claim.
 pub(super) async fn finish_operation_in(
     tx: &deadpool_postgres::Transaction<'_>,
     schema: &str,

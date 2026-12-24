@@ -134,30 +134,6 @@ async fn messages(
         if page.original_byte_count > u64::try_from(*remaining).map_err(storage)? {
             return Err(Error::InvalidQuery);
         }
-        if let Some(bytes) = super::imported_binary(
-            tx,
-            workspace,
-            epoch,
-            message.request_id.as_str(),
-            message.content_id.as_str(),
-            *remaining,
-            authority,
-            &message.media_type,
-        )
-        .await?
-        {
-            if bytes.len() as u64 != page.original_byte_count
-                || authority.content_blob_digest(&message.media_type, &bytes) != message.blob_digest
-            {
-                return Err(Error::Corrupt);
-            }
-            *remaining = remaining
-                .checked_sub(bytes.len())
-                .ok_or(Error::InvalidQuery)?;
-            message.bytes = bytes;
-            messages.push(message);
-            continue;
-        }
         if let Some(bytes) = super::tier2::read_verified_legacy(
             tx,
             workspace,

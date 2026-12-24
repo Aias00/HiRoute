@@ -58,28 +58,6 @@ pub(super) async fn pending(
     if due || super::super::capture_storage::pending(tx, workspace, epoch, now).await? {
         return Ok(true);
     }
-    // This queue is optional in pre-import schemas, matching its owner.
-    let installed: bool = tx
-        .query_one(
-            "SELECT to_regclass('observation_query_valuation_pending') IS NOT NULL",
-            &[],
-        )
-        .await
-        .map_err(storage)?
-        .get(0);
-    if installed
-        && tx
-            .query_one(
-                "SELECT EXISTS(SELECT 1 FROM observation_query_valuation_pending
-         WHERE workspace=$1 AND control_epoch=$2)",
-                &[&workspace, &epoch],
-            )
-            .await
-            .map_err(storage)?
-            .get::<_, bool>(0)
-    {
-        return Ok(true);
-    }
     let floor = super::super::analysis::lifecycle::minimum_live_numeric(tx, workspace, epoch, now)
         .await?
         .map(i64::try_from)

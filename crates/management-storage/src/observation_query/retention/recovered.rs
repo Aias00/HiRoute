@@ -63,23 +63,6 @@ pub(super) async fn counts(
         .map_err(storage)?
         .try_get(0)
         .map_err(storage)?;
-    let mut rollups = u64::try_from(rollups).map_err(storage)?;
-    for epoch in epochs {
-        rollups = rollups
-            .checked_add(
-                u64::try_from(
-                    super::super::legacy_rollup::count_session(
-                        tx,
-                        spec.workspace_id.as_str(),
-                        epoch,
-                        spec.session_id.as_str(),
-                    )
-                    .await?,
-                )
-                .map_err(storage)?,
-            )
-            .ok_or(Error::Corrupt)?;
-    }
     if requests == 0 && rollups == 0 {
         let exists: bool = tx
             .query_one(
@@ -98,7 +81,7 @@ pub(super) async fn counts(
     Ok(Counts {
         requests: u64::try_from(requests).map_err(storage)?,
         content: u64::try_from(content).map_err(storage)?,
-        rollups,
+        rollups: u64::try_from(rollups).map_err(storage)?,
     })
 }
 

@@ -24,47 +24,21 @@ pub(crate) async fn apply(
         .ledger_policy_digest()
         .map_err(|_| Error::InvalidInput)?;
     let account = format!("{}quota:{address}", redis.prefix());
-    let mut keys = vec![
+    let keys = vec![
         account.clone(),
         format!("{account}:pending"),
         format!("{account}:reservations"),
     ];
-    let mut args = vec![
+    let args = [
         policy.as_str().to_owned(),
         claim.opening_micros.to_string(),
         claim.budget.expires_at_unix_ms.to_string(),
         u8::from(claim.first_use).to_string(),
         claim.grant_digest.clone(),
-    ];
-    let imported = claim.imported.as_ref();
-    if let Some(opening) = imported {
-        let holds=opening.holds.iter().map(|h|{
-            keys.push(format!("{account}:import-hold:{}",h.token));
-            json!({"token":h.token,"reservation_id":h.reservation_id,"source_budget_epoch":h.source_budget_epoch.to_string(),"source_state":h.source_state,"amount_micros":h.amount_micros.to_string(),"current_period":h.current_period})
-        }).collect::<Vec<_>>();
-        args.extend([
-            opening
-                .digest()
-                .map_err(|_| Error::InvalidInput)?
-                .to_string(),
-            opening.available_micros.to_string(),
-            opening.occupied_micros.to_string(),
-            opening.spent_micros.to_string(),
-            opening.lifetime_spent_micros.to_string(),
-            opening.renewal_index.to_string(),
-            opening.source_id.clone(),
-            opening.manifest_digest.to_string(),
-            serde_json::to_string(&holds).map_err(|_| Error::InvalidInput)?,
-        ]);
-    }
-    let args = args.into_iter().map(String::into_bytes).collect::<Vec<_>>();
+    ]
+    .map(String::into_bytes);
     static SCRIPT: OnceLock<RedisScript> = OnceLock::new();
-    static IMPORT: OnceLock<RedisScript> = OnceLock::new();
-    let script = if imported.is_some() {
-        IMPORT.get_or_init(|| RedisScript::new(include_str!("import.lua")))
-    } else {
-        SCRIPT.get_or_init(|| RedisScript::new(include_str!("provision.lua")))
-    };
+    let script = SCRIPT.get_or_init(|| RedisScript::new(include_str!("provision.lua")));
     let outcome = match redis.eval(script, &keys, &args, &address, scope).await {
         Ok(RedisValue::Integer(1)) => "created",
         Ok(RedisValue::Integer(2)) => "existing",

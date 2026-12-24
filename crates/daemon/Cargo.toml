@@ -7,7 +7,6 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-offline-import = ["hiroute-management-storage/offline-import"]
 integration-test-hooks = [
     "hiroute-gateway/e2e-test-control",
     "hiroute-integrations/test-support",
@@ -73,11 +72,6 @@ path = "src/quota_authorize/main.rs"
 [[bin]]
 name = "hiroute-quota-provision"
 path = "src/quota_provision/main.rs"
-
-[[bin]]
-name = "hiroute-quota-import"
-path = "src/quota_import/main.rs"
-required-features = ["offline-import"]
 
 [dev-dependencies]
 rcgen = "=0.13.2"

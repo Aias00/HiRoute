@@ -211,7 +211,6 @@ impl PgPool {
     /// Runtime readiness rejects owner/admin roles and schema creation rights.
     pub async fn probe(&self) -> Result<ServerIdentity, PgError> {
         let identity = self.identity().await?;
-        self.require_import_cutover().await?;
         self.runtime_schema().await?;
         Ok(identity)
     }

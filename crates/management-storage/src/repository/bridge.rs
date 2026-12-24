@@ -78,10 +78,6 @@ impl Bridge {
                         let _ = started.send(Err(unavailable("control.pg.readiness")));
                         return;
                     }
-                    if pool.require_import_cutover().await.is_err() {
-                        let _ = started.send(Err(unavailable("control.pg.import_incomplete")));
-                        return;
-                    }
                     if started.send(Ok(pool.clone())).is_err() {
                         return;
                     }

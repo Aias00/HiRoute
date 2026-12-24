@@ -19,7 +19,6 @@ impl PgObservationStore {
         }
         let workspace = workspace.clone();
         let current = self.epoch.clone();
-        let authority = self.authority.clone();
         let capture_scan = self.historical_capture_scan.clone();
         self.bridge.run(None, move |pool| async move {
             let mut db = pool.get().await.map_err(storage)?;
@@ -83,7 +82,7 @@ impl PgObservationStore {
                     ).await.map_err(|error| database_failure("historical_query", error))?
                 };
                 if !rows.is_empty() {
-                    archive(&tx, workspace.as_str(), epoch, &rows, Some(&authority))
+                    archive(&tx, workspace.as_str(), epoch, &rows)
                         .await.map_err(|error| failure("historical_archive", error))?;
                 }
                 let count = rows.len() as u64;

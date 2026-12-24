@@ -12,12 +12,9 @@ mod content_state;
 mod delivery;
 mod distributed_deletion;
 pub(crate) mod fence;
-#[cfg(feature = "offline-import")]
-pub(crate) mod import_history;
 pub(crate) mod ingest;
 mod input_anchor;
 mod legacy;
-pub(crate) mod legacy_rollup;
 pub(crate) mod managed_text;
 mod native_turns;
 mod quality;
@@ -38,7 +35,6 @@ mod timeline;
 mod trust;
 mod turns;
 pub mod upstream_wire;
-pub(crate) mod valuation_pending;
 mod value;
 mod witness;
 use crate::{PgConfig, PgError, PgPool};
@@ -285,42 +281,4 @@ async fn check_visibility(
         return Err(Error::StalePreview);
     }
     Ok(())
-}
-
-/// Historical local binary objects are admitted by the explicit source importer,
-/// not by a Gateway bundle. Recheck both their transport hash and original HMAC.
-#[allow(clippy::too_many_arguments)]
-async fn imported_binary(
-    tx: &tokio_postgres::Transaction<'_>,
-    workspace: &hiroute_domain::WorkspaceId,
-    epoch: &str,
-    request: &str,
-    id: &str,
-    budget: usize,
-    authority: &hiroute_observation::DigestAuthority,
-    media: &str,
-) -> Result<Option<Vec<u8>>, Error> {
-    let installed: bool = tx
-        .query_one(
-            "SELECT to_regclass('offline_import_binary') IS NOT NULL",
-            &[],
-        )
-        .await
-        .map_err(storage)?
-        .get(0);
-    if !installed {
-        return Ok(None);
-    }
-    let budget = i64::try_from(budget).map_err(storage)?;
-    let row=tx.query_opt("SELECT digest,sha256,CASE WHEN octet_length(body)<=$5 THEN body END FROM offline_import_binary WHERE workspace=$1 AND control_epoch=$2 AND request_id=$3 AND content_id=$4",&[&workspace.as_str(),&epoch,&request,&id,&budget]).await.map_err(storage)?;
-    let Some(row) = row else { return Ok(None) };
-    let body: Vec<u8> = row
-        .get::<_, Option<Vec<u8>>>(2)
-        .ok_or(Error::InvalidQuery)?;
-    if hiroute_domain::CanonicalDigest::of_bytes(&body).as_str() != row.get::<_, String>(1)
-        || authority.content_blob_digest(media, &body).as_str() != row.get::<_, String>(0)
-    {
-        return Err(Error::Corrupt);
-    }
-    Ok(Some(body))
 }

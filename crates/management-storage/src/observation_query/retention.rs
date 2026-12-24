@@ -159,42 +159,15 @@ async fn archive(
     workspace: &str,
     epoch: &str,
     rows: &[tokio_postgres::Row],
-    anonymous: Option<&hiroute_observation::DigestAuthority>,
 ) -> Result<(), Error> {
-    // Complete selected frozen work before reading amounts for an expiring FK.
-    let refreshed = if super::valuation_pending::settle_requests(tx, workspace, epoch, rows).await?
-    {
-        let ids = rows
-            .iter()
-            .map(|row| row.try_get::<_, String>(0).map_err(storage))
-            .collect::<Result<Vec<_>, _>>()?;
-        Some(
-            tx.query(
-                &format!("{REQUESTS} AND request_id=ANY($3::text[])"),
-                &[&workspace, &epoch, &ids],
-            )
-            .await
-            .map_err(storage)?,
-        )
-    } else {
-        None
-    };
-    let rows = refreshed.as_deref().unwrap_or(rows);
-    let legacy_known = super::legacy_rollup::archive(tx, workspace, epoch, rows, anonymous).await?;
     let mut groups: BTreeMap<(String, i64, Option<String>), super::value::ValueAggregate> =
         BTreeMap::new();
     for row in rows {
         let session: String = row.try_get(1).map_err(storage)?;
-        let day = super::valuation_pending::archive_day(
-            tx,
-            workspace,
-            epoch,
-            &row.try_get::<_, String>(0).map_err(storage)?,
-            row.try_get::<_, i64>(2)
-                .map_err(storage)?
-                .div_euclid(86_400_000),
-        )
-        .await?;
+        let day = row
+            .try_get::<_, i64>(2)
+            .map_err(storage)?
+            .div_euclid(86_400_000);
         let plan: Option<String> = row.try_get(3).map_err(storage)?;
         let value: ObservationValuationSummaryV2 =
             decode(&row.try_get::<_, String>(4).map_err(storage)?)?;
@@ -206,12 +179,6 @@ async fn archive(
             &billing,
             &row.try_get::<_, String>(6).map_err(storage)?,
         )?;
-        if value.amounts.is_empty()
-            && legacy_known.contains(&row.try_get::<_, String>(0).map_err(storage)?)
-            && row.try_get::<_, String>(6).map_err(storage)? == "normal"
-        {
-            aggregate.legacy_valued();
-        }
     }
     for ((session, day, plan), aggregate) in groups {
         tx.execute("INSERT INTO observation_query_archive(workspace,control_epoch,session_id,day,plan_id,aggregate) VALUES($1,$2,$3,$4,$5,$6)",&[&workspace,&epoch,&session,&day,&plan,&encode(&aggregate)?]).await.map_err(storage)?;
@@ -260,16 +227,9 @@ pub(crate) async fn erase_session_in(
         .await?;
     }
     if !content_only && !spec.delete_rollups {
-        archive(tx, spec.workspace_id.as_str(), epoch, &rows, None).await?;
+        archive(tx, spec.workspace_id.as_str(), epoch, &rows).await?;
     }
     if spec.delete_rollups {
-        super::legacy_rollup::erase_session(
-            tx,
-            spec.workspace_id.as_str(),
-            epoch,
-            spec.session_id.as_str(),
-        )
-        .await?;
         tx.execute("DELETE FROM observation_query_archive WHERE workspace=$1 AND control_epoch=$2 AND session_id=$3",&[&spec.workspace_id.as_str(),&epoch,&spec.session_id.as_str()]).await.map_err(storage)?;
     }
     tx.execute("INSERT INTO observation_query_session_tombstone(workspace,control_epoch,session_id,content_only,delete_rollups,deleted_at_ms,through_ms) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(workspace,control_epoch,session_id) DO UPDATE SET through_ms=greatest(observation_query_session_tombstone.through_ms,excluded.through_ms),content_only=observation_query_session_tombstone.content_only AND excluded.content_only,delete_rollups=observation_query_session_tombstone.delete_rollups OR excluded.delete_rollups",&[&spec.workspace_id.as_str(),&epoch,&spec.session_id.as_str(),&content_only,&spec.delete_rollups,&now,&through]).await.map_err(storage)?;
@@ -443,7 +403,6 @@ impl PgObservationStore {
         let _running = Running(&self.maintenance_running);
         let ws = principal.workspace_id.to_string();
         let epoch = self.epoch.clone();
-        let archive_authority = self.authority.clone();
         let read_workspace = self.read_workspace.clone();
         let result=self.bridge.run(None,move|pool|async move{
             let mut db=pool.get().await.map_err(storage)?;let tx=db.transaction().await.map_err(|error| database_failure("current_query",error))?;tx.batch_execute("SET LOCAL synchronous_commit=on").await.map_err(|error| database_failure("current_query",error))?;
@@ -459,17 +418,15 @@ impl PgObservationStore {
             // Both scheduled and manual capture expiry use the same bounded pass.
             // Full request retirement below has its own accounting deadline.
             super::capture_storage::cleanup(&tx,&ws,&epoch,now,false).await?;
-            let settled = super::valuation_pending::reconcile(&tx,&ws,&epoch,200).await.map_err(|error|failure("current_pending_valuation",error))?;
             let cutoff=now.saturating_sub(hiroute_observation::managed_text::RETENTION_MS);
             super::capacity_import::drain(&tx,&ws,&epoch,128).await.map_err(|error|failure("current_capacity_tail",error))?;
             let rows=tx.query(&format!("{REQUESTS} AND started_at_ms<=$3 ORDER BY started_at_ms,request_id LIMIT 64"),&[&ws,&epoch,&cutoff]).await.map_err(|error| database_failure("current_query",error))?;
             let leases=super::analysis::lifecycle::expire(&tx,&ws,&epoch,now).await.map_err(|error|failure("current_analysis_expire",error))?;
             super::analysis::numeric::release(&tx,&ws,&epoch,leases.minimum_live_numeric).await.map_err(|error|failure("current_numeric_release",error))?;
-            archive(&tx,&ws,&epoch,&rows,Some(&archive_authority)).await.map_err(|error|failure("current_archive",error))?;let count=rows.len() as u64;
+            archive(&tx,&ws,&epoch,&rows).await.map_err(|error|failure("current_archive",error))?;let count=rows.len() as u64;
             for row in rows {erase_request(&tx,&ws,&epoch,&row.try_get::<_,String>(0).map_err(storage)?,&row.try_get::<_,String>(1).map_err(storage)?,false,false,now).await?;}
             super::analysis::numeric::reconcile(&tx,&ws,&epoch,200,now).await.map_err(|error|failure("current_numeric_reconcile",error))?;
             if count>0 {tx.execute("UPDATE observation_query_meta SET revision=revision+1,visibility=visibility+1,quality_revision=quality_revision+1 WHERE workspace=$1 AND control_epoch=$2",&[&ws,&epoch]).await.map_err(|error| database_failure("current_query",error))?;}
-            if settled>0 && count==0 {tx.execute("UPDATE observation_query_meta SET revision=revision+1 WHERE workspace=$1 AND control_epoch=$2",&[&ws,&epoch]).await.map_err(|error| database_failure("current_query",error))?;}
             tx.commit().await.map_err(|error| database_failure("current_query",error))?;super::analysis::expire_old_leases(&mut db,&ws,&epoch,now).await.map_err(|error|failure("analysis_old_leases",error))?;Ok(count)
         });
         let result = result.map_err(|error| failure("current_pass", error));

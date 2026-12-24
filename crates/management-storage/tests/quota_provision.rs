@@ -176,7 +176,6 @@ fn real_pg_retired_quota_preserves_grants_and_restricts_authority_and_privileges
         for _ in 0..2 {
             let claim = retired(&pool, &grant).await.unwrap();
             assert!(!claim.first_use);
-            assert!(claim.imported.is_none());
             assert_eq!(claim.budget.expires_at_unix_ms, 1);
             assert_eq!(claim.control_epoch, grant.control_epoch);
             assert_eq!(claim.opening_micros, grant.opening_micros);
@@ -186,7 +185,7 @@ fn real_pg_retired_quota_preserves_grants_and_restricts_authority_and_privileges
         assert_eq!(before, after, "retirement cannot register or change grants");
         for _ in 0..2 {
             let claim = managed(&grant).await.unwrap();
-            assert!(!claim.first_use && claim.imported.is_none());
+            assert!(!claim.first_use);
             assert_eq!(claim.grant_digest, CanonicalDigest::of(&grant).unwrap().as_str());
             assert_eq!(claim.opening_micros, grant.opening_micros);
         }

@@ -54,20 +54,3 @@ pub(super) async fn finish_operation_in(
     plans::finish(db, schema, operation).await
 }
 pub(super) use plans::{binding_references_in, reference_blockers_in};
-#[cfg(feature = "offline-import")]
-pub(super) async fn validate_unfinished_draft(
-    db: &Transaction<'_>,
-    schema: &str,
-    operation: &OperationV1,
-) -> PortResult<()> {
-    plans::validate_unfinished_draft(db, schema, operation).await
-}
-
-#[cfg(feature = "offline-import")]
-pub(super) async fn validate_finished_control_in(
-    db: &Transaction<'_>,
-    schema: &str,
-    operation: &OperationV1,
-) -> PortResult<()> {
-    plans::validate_finished_draft(db, schema, operation).await
-}

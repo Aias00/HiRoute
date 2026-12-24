@@ -351,11 +351,7 @@ def main():
     parser.add_argument("--lua", type=Path,
                         help="run production Lua using an in-memory Redis command model")
     parser.add_argument("--evidence", type=Path)
-    parser.add_argument("--include-import", action="store_true",
-                        help="also exercise frozen-source opening using native Redis")
     args = parser.parse_args()
-    if args.include_import and args.lua:
-        parser.error("import cases require native Redis and its cjson/ACL command semantics")
     if not args.redis_server and not args.lua:
         parser.error("supply --redis-server with a native Redis 7.4+ binary")
     server = Path(args.redis_server).resolve() if args.redis_server else None
@@ -409,11 +405,6 @@ def main():
                 else:
                     raise RuntimeError("fixture Redis did not become ready")
                 result["passed"] = run_cases(redis, provision, execution)
-                if args.include_import:
-                    from quota_import_cases import run
-                    imported = ROOT / "crates/daemon/src/quota_provision/import.lua"
-                    result["scripts"][str(imported.relative_to(ROOT))] = sha256(imported)
-                    result["passed"].extend(run(redis, imported.read_text(), execution))
                 result["status"] = "passed"
                 try:
                     redis.command("SHUTDOWN", "NOSAVE")

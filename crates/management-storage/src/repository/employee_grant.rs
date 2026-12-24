@@ -147,7 +147,6 @@ impl PgPool {
         spec.validate()?;
         self.check_rollback(crate::migration::CURRENT_CONTROL_VERSION)
             .await?;
-        self.require_import_cutover().await?;
         let schema = self.config.schema.as_str();
         let mut db = self.get().await?;
         crate::backup_gate::require_open(&db, schema).await?;

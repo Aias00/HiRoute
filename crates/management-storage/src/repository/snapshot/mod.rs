@@ -16,12 +16,8 @@ mod tier2;
 pub use bundle::FrozenGatewayBundle;
 pub use context::{SnapshotReadContext, SnapshotStamp};
 pub use epoch::GatewayEpochStatus;
-#[cfg(feature = "offline-import")]
-pub(crate) use inputs::put_native_route_in;
 pub use key::SnapshotProtectionKey;
 pub use material::ProtectedCredentialMaterial;
-#[cfg(feature = "offline-import")]
-pub(crate) use material::read_agent_grant_in;
 pub(crate) use state::material_aad;
 pub use tier2::Tier2ContentAuthority;
 

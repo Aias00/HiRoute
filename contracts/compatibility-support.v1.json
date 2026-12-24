@@ -292,7 +292,6 @@
     "hiroute.hermes-plugin-restore/v1",
     "hiroute.historical-applicability-test-result/v1",
     "hiroute.historical-applicability-test/v1",
-    "hiroute.imported-valuation-work/v1",
     "hiroute.key-budget/v1",
     "hiroute.kube-token-review-cache/v1",
     "hiroute.launcher-upgrade-status/v1",
@@ -366,15 +365,6 @@
     "hiroute.observation.valuation-summary/v2",
     "hiroute.observation.value-report/v2",
     "hiroute.official-model-data/v1",
-    "hiroute.offline-import-item/v1",
-    "hiroute.offline-import-owner/v1",
-    "hiroute.offline-import-source/v1",
-    "hiroute.offline-import.sqlite-schema/v1",
-    "hiroute.offline-import.sqlite-table/v1",
-    "hiroute.offline-native-bindings/v1",
-    "hiroute.offline-policy-identities/v1",
-    "hiroute.offline-policy-summary/v1",
-    "hiroute.offline-quota-hold/v1",
     "hiroute.offline-quota-opening/v1",
     "hiroute.opencode-additional-model/v1",
     "hiroute.opencode-collaboration/v1",
@@ -1755,37 +1745,17 @@
       "removal_condition": "Retain while coverage consumers use this report; preserve unknown-tail and truncation meaning across future versions."
     },
     {
-      "subject": "explicit_offline_import_records",
-      "owner": "local-storage/offline_import and management-storage/offline_import",
+      "subject": "historical_quota_opening_marker",
+      "owner": "gateway/shared_redis/quota_balance",
       "audited_prefixes": [
-        "hiroute.imported-valuation-work",
-        "hiroute.offline-import-item",
-        "hiroute.offline-import-owner",
-        "hiroute.offline-import-source",
-        "hiroute.offline-import.sqlite-schema",
-        "hiroute.offline-import.sqlite-table",
-        "hiroute.offline-native-bindings",
-        "hiroute.offline-policy-identities",
-        "hiroute.offline-policy-summary",
-        "hiroute.offline-quota-hold",
         "hiroute.offline-quota-opening"
       ],
       "current_contracts": [
-        "hiroute.imported-valuation-work/v1",
-        "hiroute.offline-import-item/v1",
-        "hiroute.offline-import-owner/v1",
-        "hiroute.offline-import-source/v1",
-        "hiroute.offline-import.sqlite-schema/v1",
-        "hiroute.offline-import.sqlite-table/v1",
-        "hiroute.offline-native-bindings/v1",
-        "hiroute.offline-policy-identities/v1",
-        "hiroute.offline-policy-summary/v1",
-        "hiroute.offline-quota-hold/v1",
         "hiroute.offline-quota-opening/v1"
       ],
       "legacy_support": [],
-      "reason": "Register the already implemented explicit stopped-source import manifest, encrypted-item AAD, owner identity, SQLite evidence digests, native rebinding input, policy reconciliation, quota opening/hold and frozen pending-valuation work. These are current source/target records behind the explicit import path, not ordinary startup or fresh-deployment issuance. Registration alone supplies no old-source migration qualification or new supported-release promise.",
-      "removal_condition": "Retire only with the explicit import record boundary and any retained staged or pending work that still requires its exact identity and accounting semantics; source-only registration must not imply migration acceptance."
+      "reason": "The Gateway verifies this marker when reading balances for existing quota accounts.",
+      "removal_condition": "Retain while readable enterprise quota accounts can carry this marker."
     }
   ],
   "forbidden_contracts": [

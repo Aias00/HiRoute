@@ -10,12 +10,9 @@ mod test_common;
 pub mod backup_gate;
 pub mod compensation;
 mod config;
-mod import_fence;
 mod migration;
 mod observation_projection;
 pub mod observation_query;
-#[cfg(feature = "offline-import")]
-pub mod offline_import;
 mod pool;
 pub mod provider_secrets;
 pub mod quota_provision;

@@ -90,7 +90,7 @@ pub async fn prune_retired(
     claim: QuotaProvisionClaim,
     cursor: Option<&str>,
 ) -> Result<Receipt, Error> {
-    if claim.first_use || claim.imported.is_some() {
+    if claim.first_use {
         return Err(Error::InvalidInput);
     }
     let address = claim
