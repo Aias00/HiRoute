@@ -1,8 +1,8 @@
 //! Minimal management query for matching a supplier call to the request-pinned
 //! quote and reported token counts. Rows come only from a committed PG snapshot.
-use std::collections::BTreeMap;
+use std::{borrow::Borrow, collections::BTreeMap};
 
-use hiroute_control_protocol::v1::UsageStream;
+use hiroute_control_protocol::v1::{UsageRecord, UsageStream};
 use hiroute_domain::{ExecutionFactEnvelopeV1, ExecutionFactV1, ExecutionPricingEvidenceV1};
 use hiroute_integrations::gateway::project_execution_payload;
 use hiroute_observation::valuation::{
@@ -64,22 +64,36 @@ impl PgPool {
     }
 }
 
+fn bill_records(records: Vec<UsageRecord>) -> Result<Vec<BilledAttempt>, ReportError> {
+    bill_projected_facts(
+        records
+            .into_iter()
+            .filter(|record| record.stream == UsageStream::ExecutionFact as i32)
+            .map(|record| {
+                let fact = project_execution_payload(&record.envelope)
+                    .map_err(|_| ReportError::DataLoss)?;
+                Ok((
+                    fact,
+                    record.bundle_version.map(|bundle| bundle.bundle_revision),
+                ))
+            }),
+    )
+}
+
 /// The same immutable request billing projection serves the initial T94
-/// reconciliation endpoint and the full management query indexes.
-pub(crate) fn bill_records(
-    records: Vec<hiroute_control_protocol::v1::UsageRecord>,
+/// reconciliation endpoint and the full management query indexes. Each
+/// fact carries the revision from its source bundle, in storage order.
+pub(crate) fn bill_projected_facts<F: Borrow<ExecutionFactEnvelopeV1>>(
+    facts: impl IntoIterator<Item = Result<(F, Option<u64>), ReportError>>,
 ) -> Result<Vec<BilledAttempt>, ReportError> {
     let mut attempts = BTreeMap::new();
-    for record in records
-        .into_iter()
-        .filter(|r| r.stream == UsageStream::ExecutionFact as i32)
-    {
-        let envelope =
-            project_execution_payload(&record.envelope).map_err(|_| ReportError::DataLoss)?;
-        let Some(id) = envelope.attempt_id else {
+    for fact in facts {
+        let (envelope, bundle_revision) = fact?;
+        let envelope = envelope.borrow();
+        let Some(id) = &envelope.attempt_id else {
             continue;
         };
-        match envelope.fact {
+        match &envelope.fact {
             ExecutionFactV1::AttemptStarted {
                 request_model,
                 ordinal,
@@ -92,14 +106,11 @@ pub(crate) fn bill_records(
                     return Err(ReportError::DataLoss);
                 }
                 *start = Some(Started {
-                    model: request_model,
-                    ordinal,
-                    bundle_revision: record
-                        .bundle_version
-                        .ok_or(ReportError::DataLoss)?
-                        .bundle_revision,
-                    publication_revision: envelope.trust.gateway_publication_revision,
-                    pricing: envelope.pricing,
+                    model: request_model.clone(),
+                    ordinal: *ordinal,
+                    bundle_revision: bundle_revision.ok_or(ReportError::DataLoss)?,
+                    publication_revision: envelope.trust.gateway_publication_revision.clone(),
+                    pricing: envelope.pricing.clone(),
                 });
             }
             fact @ ExecutionFactV1::UsageAndCache { .. } => {
@@ -107,7 +118,7 @@ pub(crate) fn bill_records(
                     .entry(id.to_string())
                     .or_insert_with(|| (None, Vec::new()))
                     .1
-                    .push(fact);
+                    .push(fact.clone());
             }
             _ => {}
         }

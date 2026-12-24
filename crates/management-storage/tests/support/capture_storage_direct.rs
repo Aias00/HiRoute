@@ -51,6 +51,105 @@ async fn commit(pool: &PgPool, epoch: &str, _id: &str, records: &[UsageRecord], 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires an exclusive owned native PostgreSQL fixture"]
+async fn reordered_raw_history_keeps_the_start_bundle_and_first_receipt() {
+    let (pool, _, _, epoch) = setup("reordered-direct").await;
+    let workspace = WorkspaceId::DEFAULT;
+    let facts: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../management-rpc/tests/fixtures/usage_execution.json"
+    ))
+    .unwrap();
+    let start = record(&epoch, &facts[0]);
+    let request = start.request_id.as_str();
+    let mut usage = record(&epoch, &facts[1]);
+    usage.bundle_version.as_mut().unwrap().bundle_revision = 2;
+    let mut terminal = facts[1].clone();
+    terminal.as_object_mut().unwrap().remove("attempt_id");
+    terminal["event_id"] = json!("usage-event-4");
+    terminal["sequence"] = json!(4);
+    terminal["occurred_at_unix_nanos"] =
+        json!(terminal["occurred_at_unix_nanos"].as_u64().unwrap() + 1_000_000);
+    terminal["fact"] = json!({
+        "kind": "request_finished", "outcome": "accepted", "attempts_started": 1,
+        "attempts_finished": 1, "accepted_attempt_ordinal": 1, "facts_completeness": "partial",
+    });
+    let db = pool.get().await.unwrap();
+    let projection = async || {
+        db.query_one(
+            "SELECT receipt,receipt_id,summary::jsonb->>'receipt_id',billing
+             FROM observation_query_request WHERE workspace=$1 AND control_epoch=$2 AND request_id=$3",
+            &[&workspace, &epoch, &request],
+        ).await.unwrap()
+    };
+    commit(&pool, &epoch, "start", std::slice::from_ref(&start), 1).await;
+    let pending = projection().await;
+    for column in 0..3 {
+        assert!(pending.get::<_, Option<String>>(column).is_none());
+    }
+    // Claiming completeness with a missing route and finished attempt is corrupt.
+    let mut invalid_terminal = terminal.clone();
+    invalid_terminal["fact"]["facts_completeness"] = json!("complete");
+    let invalid = [record(&epoch, &invalid_terminal)];
+    let report = ReportUsageBatchRequest {
+        batch_id: hiroute_management_storage::tier1::content_addressed_batch_id(
+            workspace, &epoch, &invalid,
+        ),
+        control_epoch: epoch.clone(),
+        records: invalid.into(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        pool.commit_direct_tier1_batch(workspace, &epoch, &report)
+            .await,
+        Err(ReportError::DataLoss)
+    ));
+    // A retry at the same event identity succeeds with the corrected bytes.
+    commit(&pool, &epoch, "terminal", &[record(&epoch, &terminal)], 4).await;
+    let first = projection().await;
+    let frozen: String = first.get(0);
+    let receipt: RoutingReceiptV1 = serde_json::from_str(&frozen).unwrap();
+    assert_eq!(receipt.ordered_facts.len(), 2);
+    assert_eq!(first.get::<_, String>(1), request);
+    assert_eq!(first.get::<_, String>(2), request);
+
+    // Simulate historical SQL order differing from the logical envelope sequence.
+    // Move the stored start after the incoming usage without changing either payload.
+    let moved = db
+        .execute(
+            "UPDATE tier1_event SET sequence=3
+         WHERE workspace=$1 AND control_epoch=$2 AND event_id=$3",
+            &[&workspace, &epoch, &start.event_id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(moved, 1);
+    commit(&pool, &epoch, "late-usage", &[usage], 4).await;
+    let raw = pool
+        .tier1_request_records(workspace, &epoch, request)
+        .await
+        .unwrap();
+    assert_eq!(
+        raw.iter().map(|r| r.sequence).collect::<Vec<_>>(),
+        [2, 1, 4]
+    );
+    let after = projection().await;
+    assert_eq!(after.get::<_, String>(0), frozen);
+    assert_eq!(after.get::<_, String>(1), request);
+    assert_eq!(after.get::<_, String>(2), request);
+    let billed = pool
+        .tier1_request_billing(workspace, &epoch, request)
+        .await
+        .unwrap();
+    assert_eq!(billed.len(), 1);
+    assert_eq!(billed[0].bundle_revision, 1);
+    assert_eq!(billed[0].usage.input, Some(3));
+    assert_eq!(
+        after.get::<_, String>(3),
+        serde_json::to_string(&billed).unwrap()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an exclusive owned native PostgreSQL fixture"]
 async fn content_only_erasure_settles_late_usage_and_terminal_once() {
     let (pool, store, _, epoch) = setup("content-only-late-direct").await;
     let workspace = WorkspaceId::default();
@@ -282,7 +381,8 @@ async fn content_only_erasure_settles_late_usage_and_terminal_once() {
         .query_one(
             "SELECT finished_at_ms, accepted_ordinal, receipt IS NULL, timeline_facts,
             (SELECT count(*) FROM tier1_event WHERE workspace=$1 AND control_epoch=$2
-             AND octet_length(record)=0 AND retired_digest IS NOT NULL)
+             AND octet_length(record)=0 AND retired_digest IS NOT NULL),
+            receipt_id IS NULL AND (summary::jsonb->>'receipt_id') IS NULL
          FROM observation_query_request WHERE workspace=$1 AND control_epoch=$2 AND request_id=$3",
             &[&workspace.as_str(), &epoch, &request.as_str()],
         )
@@ -299,6 +399,7 @@ async fn content_only_erasure_settles_late_usage_and_terminal_once() {
             .contains("synthetic-late-credential")
     );
     assert_eq!(row.get::<_, i64>(4), 6);
+    assert!(row.get::<_, bool>(5));
     drop(db);
 
     spec.data_class = DeletionDataClass::FactsAndContent;

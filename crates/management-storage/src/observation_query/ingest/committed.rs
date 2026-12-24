@@ -1,5 +1,6 @@
 //! Read the full accounting history without repeating persisted safe-fact writes.
 use super::*;
+use crate::tier1::bill_projected_facts;
 use prost::Message;
 
 pub(super) struct Record {
@@ -84,6 +85,18 @@ pub(super) async fn load(
         }
     }
     Ok(Some(committed))
+}
+
+pub(super) fn bill(rows: &[Record]) -> Result<Vec<BilledAttempt>, ReportError> {
+    bill_projected_facts(rows.iter().filter_map(|row| {
+        let fact = row.fact.as_ref()?;
+        let bundle_revision = row
+            .record
+            .bundle_version
+            .as_ref()
+            .map(|b| b.bundle_revision);
+        Some(Ok((fact, bundle_revision)))
+    }))
 }
 
 /// One deletion-fenced lookup for all sessions in an incoming or retained batch.

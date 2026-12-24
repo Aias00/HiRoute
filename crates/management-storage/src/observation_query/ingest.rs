@@ -124,30 +124,29 @@ pub(crate) async fn refresh(
     let mut quality_changes = 0_i64;
     let mut memberships = Vec::new();
     let mut changed = false;
-    'requests: for (request, late) in requests {
+    for (request, late) in requests {
         let content_only = match erasure(tx, ws, epoch, request).await? {
             Some(RequestErasure::Full) => continue,
             Some(RequestErasure::ContentOnly) => true,
             None => false,
         };
-        let mut facts = Vec::new();
-        let mut records = Vec::new();
-        let retained = if content_only {
-            let Some((retained_facts, billing)) =
+        let (mut facts, billing) = if content_only {
+            let Some((facts, billing)) =
                 apply_late_accounting(tx, ws, epoch, request, late).await?
             else {
                 continue;
             };
-            facts = retained_facts;
-            Some(billing)
+            (facts, Ok(billing))
         } else {
             // Rebuild billing from the complete committed history while only
             // persisting facts whose safe projection is still missing.
             changed = true;
             let Some(committed) = committed::load(tx, ws, epoch, request).await? else {
-                continue 'requests;
+                continue;
             };
             committed::persist_missing(tx, ws, epoch, &committed).await?;
+            let billing = committed::bill(&committed);
+            let mut facts = Vec::new();
             for committed::Record { record, fact, .. } in committed {
                 if record.stream == UsageStream::RunRelation as i32 {
                     let link: RunObservationLink = serde_json::from_slice(&record.envelope)
@@ -172,10 +171,9 @@ pub(crate) async fn refresh(
                     tx.execute("INSERT INTO observation_query_relation(workspace,control_epoch,request_id,body,scope_digest,run_id) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(workspace,control_epoch,request_id) DO UPDATE SET conflicted=observation_query_relation.conflicted OR observation_query_relation.scope_digest<>excluded.scope_digest",&[&ws,&epoch,&request,&body,&scope,&link.run_id]).await?;
                 } else if let Some(fact) = fact {
                     facts.push(fact);
-                    records.push(record);
                 }
             }
-            None
+            (facts, billing)
         };
         if facts.is_empty() {
             continue;
@@ -195,14 +193,13 @@ pub(crate) async fn refresh(
             .unwrap_or(started);
         let mut summary = summary(&facts).map_err(|_| crate::tier1::ReportError::DataLoss)?;
         let complete = receipt::completeness_from_facts(&facts);
-        let billing = if let Some(retained) = retained {
-            rebill_retained_attempts(retained, &facts)?
+        let billing = billing?;
+        let billing = if content_only {
+            rebill_retained_attempts(billing, &facts)?
         } else {
-            crate::tier1::bill_records(records)?
+            billing
         };
-        let terminal = facts
-            .iter()
-            .any(|f| matches!(f.fact, ExecutionFactV1::RequestFinished { .. }));
+        let terminal = summary.outcome.is_some();
         let attempts = billing
             .iter()
             .filter_map(|a| a.valuation.clone())
@@ -281,7 +278,7 @@ pub(crate) async fn refresh(
         let session = summary.session_id.clone();
         let model = summary.final_native_model.clone();
         let outcome = summary.outcome.clone();
-        if content_only {
+        let receipt_json = if content_only {
             // The content eraser removed the receipt body. Keep only an ID that
             // already belonged to the retained request.
             summary.receipt_id = tx
@@ -292,7 +289,15 @@ pub(crate) async fn refresh(
                 )
                 .await?
                 .get(0);
-        }
+            None
+        } else if terminal {
+            let frozen = receipt::build_projected_receipt(&facts, complete)
+                .map_err(|_| ReportError::DataLoss)?;
+            summary.receipt_id = Some(frozen.receipt_id.to_string());
+            Some(serde_json::to_string(&frozen).map_err(|_| ReportError::DataLoss)?)
+        } else {
+            None
+        };
         let json =
             serde_json::to_string(&summary).map_err(|_| crate::tier1::ReportError::DataLoss)?;
         let value =
@@ -385,20 +390,6 @@ pub(crate) async fn refresh(
             }
             _ => None,
         };
-        let frozen_receipt = if terminal {
-            Some(
-                receipt::build_projected_receipt(&facts, complete)
-                    .map_err(|_| crate::tier1::ReportError::DataLoss)?,
-            )
-        } else {
-            None
-        };
-        let receipt_id = frozen_receipt.as_ref().map(|r| r.receipt_id.to_string());
-        let receipt_json = frozen_receipt
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(|_| crate::tier1::ReportError::DataLoss)?;
         let quality = serde_json::to_string(
             &facts
                 .iter()
@@ -435,7 +426,7 @@ pub(crate) async fn refresh(
             session_scope,
             plan_revision,
             turn_id,
-            receipt_id,
+            receipt_id: summary.receipt_id,
             receipt_json,
             capture_policy,
             new_request,
@@ -587,15 +578,12 @@ pub(super) fn summary(facts: &[ExecutionFactEnvelopeV1]) -> Result<ObservedReque
             _ => {}
         }
     }
-    let receipt = outcome.as_ref().and_then(|_| {
-        receipt::build_projected_receipt(facts, receipt::completeness_from_facts(facts)).ok()
-    });
     Ok(ObservedRequestSummary {
         session_id: first.correlation.conversation_id.to_string(),
         request_id: first.correlation.request_id.to_string(),
         started_at_ms: first.occurred_at_ms().map_err(storage)?,
         outcome,
-        receipt_id: receipt.map(|r| r.receipt_id.to_string()),
+        receipt_id: None,
         run_id: None,
         parent_context_ref: None,
         native_turn_id: None,

@@ -17,7 +17,7 @@ pub(crate) async fn request(
     source: &Map<String, Value>,
 ) -> Result<(), Error> {
     receipt::validate_projected_facts(facts)?;
-    let summary = ingest::summary(facts)?;
+    let mut summary = ingest::summary(facts)?;
     let first = facts.first().ok_or(Error::Corrupt)?;
     let request = first.correlation.request_id.as_str();
     let mut starts = BTreeMap::new();
@@ -78,9 +78,7 @@ pub(crate) async fn request(
     }
     billing.sort_by_key(|a| a.ordinal);
     let complete = receipt::completeness_from_facts(facts);
-    let terminal = facts
-        .iter()
-        .any(|f| matches!(f.fact, ExecutionFactV1::RequestFinished { .. }));
+    let terminal = summary.outcome.is_some();
     let amounts = aggregate_projected_amounts(
         &billing
             .iter()
@@ -118,11 +116,14 @@ pub(crate) async fn request(
             })
             .collect(),
     };
-    let frozen = terminal
-        .then(|| receipt::build_projected_receipt(facts, complete))
-        .transpose()?;
-    let receipt_id = frozen.as_ref().map(|r| r.receipt_id.to_string());
-    let receipt_json = frozen.as_ref().map(encode).transpose()?;
+    let receipt_json = if terminal {
+        let frozen = receipt::build_projected_receipt(facts, complete)?;
+        summary.receipt_id = Some(frozen.receipt_id.to_string());
+        Some(encode(&frozen)?)
+    } else {
+        None
+    };
+    let receipt_id = &summary.receipt_id;
     let plan = summary.routing_context.plan_id.clone();
     let plan_revision = match first.trust.route {
         ModelRequestRouteV2::Plan { revision, .. } => {
@@ -149,7 +150,7 @@ pub(crate) async fn request(
     let correlation =
         serde_json::to_value(first.correlation.correlation_provenance).map_err(storage)?;
     let capture_policy = content_state::capture_policy(facts);
-    tx.execute("INSERT INTO observation_query_request(workspace,control_epoch,request_id,session_id,turn_id,receipt_id,receipt,facts_completeness,started_at_ms,updated_at_ms,plan_id,plan_revision,finished_at_ms,outcome,native_model,agent_id,summary,valuation,billing,quality,timeline_facts,traffic_kind,session_scope,correlation,content_capture_enabled) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$20,$21,$22,$23,$24)",&[&ws,&epoch,&request,&first.correlation.conversation_id.as_str(),&first.correlation.turn_id.as_str(),&receipt_id,&receipt_json,&serde_json::to_value(complete).map_err(storage)?.as_str().ok_or(Error::Corrupt)?,&started,&updated,&plan,&plan_revision,&finished,&summary.outcome,&summary.final_native_model,&agent,&encode(&summary)?,&encode(&value)?,&encode(&billing)?,&encode(&facts)?,&traffic,&scope.as_str().ok_or(Error::Corrupt)?,&correlation.as_str().ok_or(Error::Corrupt)?,&capture_policy]).await.map_err(storage)?;
+    tx.execute("INSERT INTO observation_query_request(workspace,control_epoch,request_id,session_id,turn_id,receipt_id,receipt,facts_completeness,started_at_ms,updated_at_ms,plan_id,plan_revision,finished_at_ms,outcome,native_model,agent_id,summary,valuation,billing,quality,timeline_facts,traffic_kind,session_scope,correlation,content_capture_enabled) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$20,$21,$22,$23,$24)",&[&ws,&epoch,&request,&first.correlation.conversation_id.as_str(),&first.correlation.turn_id.as_str(),receipt_id,&receipt_json,&serde_json::to_value(complete).map_err(storage)?.as_str().ok_or(Error::Corrupt)?,&started,&updated,&plan,&plan_revision,&finished,&summary.outcome,&summary.final_native_model,&agent,&encode(&summary)?,&encode(&value)?,&encode(&billing)?,&encode(&facts)?,&traffic,&scope.as_str().ok_or(Error::Corrupt)?,&correlation.as_str().ok_or(Error::Corrupt)?,&capture_policy]).await.map_err(storage)?;
     for attempt in &billing {
         tx.execute("INSERT INTO observation_query_attempt_model(workspace,control_epoch,request_id,model) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",&[&ws,&epoch,&request,&attempt.model]).await.map_err(storage)?;
     }
