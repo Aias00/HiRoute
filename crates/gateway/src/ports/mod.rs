@@ -11,7 +11,3 @@ pub use runtime_state::*;
 pub use scope::*;
 pub(crate) use send_guard::outbound_guard;
 pub use spending::*;
-
-// T71 measures cancellation/await boundaries before replacing production ports.
-#[cfg(test)]
-mod async_migration_tests;

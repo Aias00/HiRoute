@@ -22,6 +22,8 @@ use crate::server::core_runtime::observation::{
 
 pub struct Tier2SenderOptions {
     pub content_directory: PathBuf,
+    // The existing Tier 2 TLS fixture still supplies this field.
+    #[cfg(all(test, feature = "e2e-test-control"))]
     pub capture_content: bool,
     pub managed_capture: bool,
     pub rpc_timeout: Duration,
@@ -60,20 +62,8 @@ impl GatewayLauncher {
         buffer: Arc<DirectUsageBuffer>,
         redis: Option<Arc<crate::shared_redis::SharedRedis>>,
         options: Tier2SenderOptions,
-        #[cfg(feature = "e2e-test-control")] test_control: Option<
-            crate::server::test_control::E2eControlOptions,
-        >,
     ) -> Result<(Self, Tier2SenderMonitor), GatewayLauncherError> {
-        Self::compose_remote_with_tier2(
-            listen,
-            launch_identity,
-            sync,
-            buffer,
-            redis,
-            options,
-            #[cfg(feature = "e2e-test-control")]
-            test_control,
-        )
+        Self::compose_remote_with_tier2(listen, launch_identity, sync, buffer, redis, options)
     }
 
     pub(super) fn compose_remote_with_tier2(
@@ -83,15 +73,7 @@ impl GatewayLauncher {
         buffer: Arc<DirectUsageBuffer>,
         redis: Option<Arc<crate::shared_redis::SharedRedis>>,
         options: Tier2SenderOptions,
-        #[cfg(feature = "e2e-test-control")] test_control: Option<
-            crate::server::test_control::E2eControlOptions,
-        >,
     ) -> Result<(Self, Tier2SenderMonitor), GatewayLauncherError> {
-        if options.capture_content && options.managed_capture {
-            return Err(GatewayLauncherError::Listener(
-                "legacy and managed Tier 2 content capture are mutually exclusive".into(),
-            ));
-        }
         if options.rpc_timeout.is_zero()
             || std::time::Instant::now()
                 .checked_add(options.rpc_timeout)
@@ -106,7 +88,7 @@ impl GatewayLauncher {
         let spill = Tier2ContentSpill::open_isolated(&options.content_directory, &replay.root)
             .map_err(|error| GatewayLauncherError::Listener(error.to_string()))?;
         let recovery = spill.recovery();
-        let provision_content = options.capture_content || options.managed_capture;
+        let provision_content = options.managed_capture;
         let (sink, lanes) = lanes(provision_content);
         let retired = sink.retired.clone();
         let mut observation =
@@ -130,9 +112,7 @@ impl GatewayLauncher {
             Some((sync, buffer)),
             Some(observation),
             redis,
-            Some((options.capture_content, scope)),
-            #[cfg(feature = "e2e-test-control")]
-            test_control,
+            Some(scope),
         )?;
         // Use the process identity minted by the installer, including its
         // actual process epoch, and the same committed configuration scope.

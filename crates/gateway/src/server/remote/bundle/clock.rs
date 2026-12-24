@@ -30,56 +30,6 @@ impl BundleClock for SystemBundleClock {
     }
 }
 
-#[cfg(feature = "e2e-test-control")]
-pub(crate) struct AdjustableBundleClock {
-    base: ClockSample,
-    advance_ms: std::sync::atomic::AtomicU64,
-}
-
-#[cfg(feature = "e2e-test-control")]
-impl AdjustableBundleClock {
-    pub(crate) fn new() -> Self {
-        Self {
-            base: SystemBundleClock.sample(),
-            advance_ms: std::sync::atomic::AtomicU64::new(0),
-        }
-    }
-
-    pub(crate) fn advance(&self, milliseconds: u64) -> Result<(), ()> {
-        use std::sync::atomic::Ordering;
-        self.advance_ms
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |previous| {
-                let next = previous.checked_add(milliseconds)?;
-                self.base.unix_ms.checked_add(next)?;
-                Instant::now().checked_add(Duration::from_millis(next))?;
-                Some(next)
-            })
-            .map(|_| ())
-            .map_err(|_| ())
-    }
-}
-
-#[cfg(feature = "e2e-test-control")]
-impl BundleClock for AdjustableBundleClock {
-    fn sample(&self) -> ClockSample {
-        let offset = self.advance_ms.load(std::sync::atomic::Ordering::Acquire);
-        let now = Instant::now();
-        let elapsed = u64::try_from(
-            now.saturating_duration_since(self.base.monotonic)
-                .as_millis(),
-        )
-        .unwrap_or(u64::MAX);
-        ClockSample {
-            unix_ms: self
-                .base
-                .unix_ms
-                .saturating_add(elapsed)
-                .saturating_add(offset),
-            monotonic: now + Duration::from_millis(offset),
-        }
-    }
-}
-
 pub(super) struct ReceiptClock {
     source: Arc<dyn BundleClock>,
     anchor: Mutex<ClockSample>,

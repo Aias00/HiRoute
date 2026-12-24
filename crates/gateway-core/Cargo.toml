@@ -46,7 +46,3 @@ harness = false
 [[bench]]
 name = "resource_paths"
 harness = false
-
-[[example]]
-name = "hop_completion_client"
-path = "examples/hop_completion_client.rs"

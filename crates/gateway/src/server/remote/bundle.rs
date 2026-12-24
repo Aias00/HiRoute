@@ -10,8 +10,6 @@ mod identity;
 mod pricing;
 mod validation;
 
-#[cfg(feature = "e2e-test-control")]
-pub(crate) use clock::AdjustableBundleClock;
 pub use clock::{BundleClock, ClockSample, SystemBundleClock};
 pub(crate) use context::RequestSnapshot;
 pub(crate) use identity::agent_scope;

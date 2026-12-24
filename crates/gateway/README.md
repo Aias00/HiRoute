@@ -77,10 +77,9 @@ externalizing native content cannot change Claude/Codex identity enrichment.
 
 The Tier 2 sender requires authenticated control-plane sync,
 `--tier2-content-directory`, and `--tier2-timeout-ms`. With those settings
-alone, the sender announces lifecycle. The existing `--tier2-capture-content`
-option explicitly selects legacy capture. Use `--tier2-managed-content` instead
-to provision and announce both streams from startup, including while capture
-policy is OFF. These options are mutually exclusive.
+alone, the sender announces lifecycle. Use `--tier2-managed-content` to provision
+and announce both streams from startup, including while capture policy is OFF.
+The legacy `--tier2-capture-content` flag has been retired.
 
 Managed capture samples the request's validated, pinned bundle once when
 observation starts. It requires an explicit ON value, a valid snapshot for the

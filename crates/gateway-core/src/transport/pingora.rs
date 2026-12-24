@@ -53,8 +53,6 @@ const SHUTDOWN_REQUEST_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 const UPSTREAM_READER_MAILBOX_CAPACITY: usize = 1;
 
 mod client;
-#[cfg(feature = "e2e-test-control")]
-mod completion_faults;
 mod completion_io;
 mod completion_witness;
 mod connector;

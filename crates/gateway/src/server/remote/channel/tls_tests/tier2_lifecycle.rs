@@ -135,12 +135,10 @@ async fn managed_tier2_retries_announcement_without_capture_and_stops_with_liste
         None,
         Tier2SenderOptions {
             content_directory: directory.0.join("content"),
-            capture_content: false,
             managed_capture: true,
             rpc_timeout: Duration::from_secs(5),
             port: port.clone(),
         },
-        None,
     )
     .unwrap();
     let crate::server::GatewayMode::Production { runtime, .. } = &launcher.mode else {

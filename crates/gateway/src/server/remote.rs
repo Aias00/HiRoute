@@ -129,9 +129,6 @@ impl GatewayLauncher {
         sync: Option<RemoteSyncOptions>,
         buffer: Option<Arc<DirectUsageBuffer>>,
         redis: Option<Arc<crate::shared_redis::SharedRedis>>,
-        #[cfg(feature = "e2e-test-control")] test_control: Option<
-            super::test_control::E2eControlOptions,
-        >,
     ) -> Result<Self, GatewayLauncherError> {
         if let Some(sync) = sync {
             return Self::standalone_authenticated_control_plane(
@@ -141,20 +138,9 @@ impl GatewayLauncher {
                 buffer.unwrap_or_default(),
                 redis,
                 None,
-                #[cfg(feature = "e2e-test-control")]
-                test_control,
             );
         }
-        Self::compose_remote(
-            listen,
-            launch_identity,
-            None,
-            None,
-            redis,
-            None,
-            #[cfg(feature = "e2e-test-control")]
-            test_control,
-        )
+        Self::compose_remote(listen, launch_identity, None, None, redis, None)
     }
 
     /// Assemble authenticated sync with direct Tier 1 delivery and optional Tier 2.
@@ -165,9 +151,6 @@ impl GatewayLauncher {
         buffer: Arc<DirectUsageBuffer>,
         redis: Option<Arc<crate::shared_redis::SharedRedis>>,
         tier2: Option<Tier2SenderOptions>,
-        #[cfg(feature = "e2e-test-control")] test_control: Option<
-            super::test_control::E2eControlOptions,
-        >,
     ) -> Result<Self, GatewayLauncherError> {
         if let Some(options) = tier2 {
             return Self::compose_remote_with_tier2(
@@ -177,8 +160,6 @@ impl GatewayLauncher {
                 buffer,
                 redis,
                 options,
-                #[cfg(feature = "e2e-test-control")]
-                test_control,
             )
             .map(|(launcher, _)| launcher);
         }
@@ -190,8 +171,6 @@ impl GatewayLauncher {
             Some(Arc::new(observation)),
             redis,
             None,
-            #[cfg(feature = "e2e-test-control")]
-            test_control,
         )
     }
 
@@ -201,26 +180,14 @@ impl GatewayLauncher {
         sync: Option<(RemoteSyncOptions, Arc<DirectUsageBuffer>)>,
         observation: Option<Arc<GatewayObservation>>,
         redis: Option<Arc<crate::shared_redis::SharedRedis>>,
-        tier2: Option<(bool, tier2_service::Tier2ScopePublisher)>,
-        #[cfg(feature = "e2e-test-control")] test_control: Option<
-            super::test_control::E2eControlOptions,
-        >,
+        tier2: Option<tier2_service::Tier2ScopePublisher>,
     ) -> Result<Self, GatewayLauncherError> {
-        #[cfg(feature = "e2e-test-control")]
-        let test_clock = test_control
-            .as_ref()
-            .map(|_| Arc::new(bundle::AdjustableBundleClock::new()));
         let clock: Arc<dyn bundle::BundleClock> = Arc::new(bundle::SystemBundleClock);
-        #[cfg(feature = "e2e-test-control")]
-        let clock = test_clock
-            .clone()
-            .map(|c| c as Arc<dyn bundle::BundleClock>)
-            .unwrap_or(clock);
         let workspace = sync
             .as_ref()
             .map(|(options, _)| options.workspace.clone())
             .unwrap_or_default();
-        let capture_content = tier2.as_ref().map(|(enabled, _)| *enabled);
+        let tier2_enabled = tier2.is_some();
         let (upstream_capture, upstream_worker) = if sync.is_some() {
             let (queue, worker) =
                 super::core_runtime::observation::upstream_capture::UpstreamCaptureQueue::new();
@@ -228,36 +195,8 @@ impl GatewayLauncher {
         } else {
             (None, None)
         };
-        let installer = new_installer(
-            workspace,
-            clock,
-            redis.clone(),
-            tier2.map(|(_, publisher)| publisher),
-            upstream_capture,
-        )?;
+        let installer = new_installer(workspace, clock, redis.clone(), tier2, upstream_capture)?;
         let ports = installer.production_ports().with_shared_redis(redis);
-        #[cfg(feature = "e2e-test-control")]
-        let (ports, test_control) = match test_control.zip(test_clock) {
-            Some((options, clock)) => {
-                use super::test_control::{E2eControlEndpoint, E2eControlError, E2eControlHandle};
-                let dispatcher = E2eControlHandle::for_bundle(installer.clone(), clock);
-                let endpoint = E2eControlEndpoint::new(options, dispatcher.clone())?;
-                if endpoint.listen() == listen {
-                    return Err(E2eControlError::ListenerCollision.into());
-                }
-                let mut ports = ports;
-                ports.runtime_state = dispatcher.wrap_runtime_state(ports.runtime_state);
-                (ports, Some(endpoint))
-            }
-            None => (ports, None),
-        };
-        // The sealed test endpoint historically honors its explicit observation fixture.
-        #[cfg(feature = "e2e-test-control")]
-        let observation = observation.or_else(|| {
-            test_control.as_ref().map(|_| {
-                Arc::new(super::core_runtime::observation::GatewayObservation::from_environment())
-            })
-        });
         let mut runtime = match observation.clone() {
             Some(observation) => {
                 ProductionGatewayRuntime::compose_control_plane_with_observation(ports, observation)
@@ -267,8 +206,8 @@ impl GatewayLauncher {
         if let Some(digest) = launch_identity.executable_sha256() {
             runtime = runtime.with_executable_sha256(Arc::clone(digest));
         }
-        if let Some(enabled) = capture_content {
-            runtime.set_content_capture(enabled);
+        if tier2_enabled {
+            runtime.set_content_capture(false);
         }
         let control_sync = sync
             .map(|(options, buffer)| {
@@ -286,7 +225,7 @@ impl GatewayLauncher {
             mode: super::GatewayMode::Production {
                 runtime: Arc::new(runtime),
                 #[cfg(feature = "e2e-test-control")]
-                test_control,
+                test_control: None,
             },
             launch_identity,
             listener_worker_threads: super::DEFAULT_LISTENER_WORKER_THREADS,
@@ -356,8 +295,6 @@ mod tests {
                 interval: Duration::from_secs(1),
             }),
             None,
-            None,
-            #[cfg(feature = "e2e-test-control")]
             None,
         )
         .unwrap();

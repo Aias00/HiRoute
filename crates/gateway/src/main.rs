@@ -73,15 +73,8 @@ struct Cli {
     /// Enable optional telemetry with a separate exclusive Content emptyDir.
     #[arg(long, requires_all = ["control_plane_ca_file", "tier2_timeout_ms"])]
     tier2_content_directory: Option<PathBuf>,
-    /// Capture permitted conversation content; lifecycle alone remains enabled otherwise.
-    #[arg(long, requires = "tier2_content_directory")]
-    tier2_capture_content: bool,
     /// Prepare the content sender and capture only when the pinned management policy permits it.
-    #[arg(
-        long,
-        requires = "tier2_content_directory",
-        conflicts_with = "tier2_capture_content"
-    )]
+    #[arg(long, requires = "tier2_content_directory")]
     tier2_managed_content: bool,
     /// Original per-call Tier 2 deadline in milliseconds.
     #[arg(long, requires = "tier2_content_directory", value_parser = clap::value_parser!(u64).range(1..))]
@@ -283,18 +276,12 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let launcher = match (cli.control_plane, cli.fixture) {
         (Some(_), None) => {
             eprintln!("gateway configuration source: control-plane");
-            #[cfg(feature = "e2e-test-control")]
-            let test_control = cli
-                .e2e_control_listen
-                .zip(cli.e2e_control_nonce_file)
-                .map(|(listen, nonce_file)| E2eControlOptions { listen, nonce_file });
             match sync {
                 Some(sync) => {
                     let tier2 =
                         cli.tier2_content_directory
                             .map(|content_directory| Tier2SenderOptions {
                                 content_directory,
-                                capture_content: cli.tier2_capture_content,
                                 managed_capture: cli.tier2_managed_content,
                                 rpc_timeout: Duration::from_millis(
                                     cli.tier2_timeout_ms
@@ -309,8 +296,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         direct.expect("authenticated usage buffer"),
                         redis,
                         tier2,
-                        #[cfg(feature = "e2e-test-control")]
-                        test_control,
                     )?
                 }
                 None => GatewayLauncher::standalone_control_plane(
@@ -319,8 +304,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     None,
                     None,
                     redis,
-                    #[cfg(feature = "e2e-test-control")]
-                    test_control,
                 )?,
             }
         }
@@ -481,7 +464,7 @@ mod tests {
     }
 
     #[test]
-    fn tier2_managed_content_requires_sender_and_conflicts_with_legacy_capture() {
+    fn tier2_managed_content_requires_sender_and_legacy_flag_is_rejected() {
         assert!(Cli::try_parse_from(["hirouted", "--tier2-managed-content"]).is_err());
         let sender = [
             "hirouted",
@@ -505,21 +488,13 @@ mod tests {
             "5000",
         ];
         let lifecycle = Cli::try_parse_from(sender).unwrap();
-        assert!(!lifecycle.tier2_managed_content && !lifecycle.tier2_capture_content);
-        let legacy =
-            Cli::try_parse_from(sender.into_iter().chain(["--tier2-capture-content"])).unwrap();
-        assert!(legacy.tier2_capture_content && !legacy.tier2_managed_content);
+        assert!(!lifecycle.tier2_managed_content);
         let managed =
             Cli::try_parse_from(sender.into_iter().chain(["--tier2-managed-content"])).unwrap();
-        assert!(managed.tier2_managed_content && !managed.tier2_capture_content);
-        assert!(
-            Cli::try_parse_from(
-                sender
-                    .into_iter()
-                    .chain(["--tier2-managed-content", "--tier2-capture-content",])
-            )
-            .is_err()
-        );
+        assert!(managed.tier2_managed_content);
+        let error =
+            Cli::try_parse_from(sender.into_iter().chain(["--tier2-capture-content"])).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 
     #[test]

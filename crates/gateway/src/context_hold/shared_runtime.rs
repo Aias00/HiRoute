@@ -139,7 +139,6 @@ impl SharedHoldSession {
                 if let Some((_, Some(base), true)) = state.as_ref() {
                     if base == &version {
                         *self.version.lock() = Some(version);
-                        receipt("recovered", key, false, false);
                         return;
                     }
                     self.conflict_rebuild = true;
@@ -159,23 +158,19 @@ impl SharedHoldSession {
                 } else {
                     self.unusable = true;
                 }
-                receipt("redis", key, false, self.conflict_rebuild);
             }
             Ok(None) => {
                 self.current_missing = true;
                 store.invalidate_shared(key, token);
                 *self.version.lock() = None;
-                receipt("missing", key, false, false);
             }
             Err(error) if is_outage(error) => {
                 *self.version.lock() = state.and_then(|(_, version, _)| version);
                 self.degraded = true;
-                receipt("local", key, false, false);
             }
             Err(_) => {
                 store.invalidate_shared(key, token);
                 self.unusable = true;
-                receipt("invalid", key, false, false);
             }
         }
     }
@@ -240,20 +235,13 @@ impl SharedHoldSession {
                     now,
                 );
                 *self.version.lock() = Some(version);
-                if completed && synced {
-                    receipt("delivered", ticket.key(), false, false);
-                }
                 synced
             }
             Ok(SharedHoldWrite::Conflict) => {
                 store.invalidate_shared(ticket.key(), Some(token));
-                receipt("conflict", ticket.key(), false, true);
                 false
             }
-            Err(_) => {
-                receipt("write_failed", ticket.key(), false, false);
-                false
-            }
+            Err(_) => false,
         }
     }
 }
@@ -280,16 +268,6 @@ pub(crate) async fn publish_checkpoint(store: &ContextHoldStore, ticket: &mut Ho
         ticket.cleaned_prefix_len = None;
         ticket.shared = None;
     }
-    receipt(
-        if shared.degraded {
-            "local_checked"
-        } else {
-            "redis_checked"
-        },
-        ticket.key(),
-        ticket.hint.is_some(),
-        shared.conflict_rebuild,
-    );
 }
 
 pub(crate) fn publish_completion(store: &Arc<ContextHoldStore>, ticket: &HoldTicket) {
@@ -376,19 +354,4 @@ fn authorized_preferences(
         }
     }
     preferences
-}
-
-pub(crate) fn record_ordered_continuity(key: &ContextHoldKey, proven: bool) {
-    receipt("local_checked", key, proven, false);
-}
-
-fn receipt(source: &str, key: &ContextHoldKey, fingerprint_checked: bool, conflict: bool) {
-    #[cfg(feature = "e2e-test-control")]
-    if std::env::var("HIROUTE_E2E_ENTERPRISE_IDENTITY_RECEIPTS").as_deref() == Ok("1") {
-        eprintln!(
-            "context hold {}",
-            serde_json::json!({"source":source,"key":key.scope_id(),"fingerprint_checked":fingerprint_checked,"conflict":conflict})
-        );
-    }
-    let _ = (source, key, fingerprint_checked, conflict);
 }

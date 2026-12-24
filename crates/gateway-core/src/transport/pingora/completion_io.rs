@@ -5,32 +5,10 @@ use super::*;
 pub(super) struct WitnessIo {
     inner: Stream,
     witness: Arc<WriteWitness>,
-    #[cfg(feature = "e2e-test-control")]
-    faults: Option<super::completion_faults::CompletionFaults>,
 }
 impl WitnessIo {
     pub(super) fn new(inner: Stream, witness: Arc<WriteWitness>) -> Self {
-        Self {
-            inner,
-            witness,
-            #[cfg(feature = "e2e-test-control")]
-            faults: super::completion_faults::CompletionFaults::configured(),
-        }
-    }
-    fn write_limit(&mut self, bytes: &[u8]) -> io::Result<Option<usize>> {
-        #[cfg(feature = "e2e-test-control")]
-        if let Some(faults) = self.faults.as_mut() {
-            return faults.write_limit(&self.witness, bytes);
-        }
-        let _ = bytes;
-        Ok(None)
-    }
-    fn observed(&mut self, bytes: &[u8]) {
-        self.witness.observe_written(bytes);
-        #[cfg(feature = "e2e-test-control")]
-        if let Some(faults) = self.faults.as_mut() {
-            faults.observe_written(bytes);
-        }
+        Self { inner, witness }
     }
 }
 impl std::fmt::Debug for WitnessIo {
@@ -61,17 +39,9 @@ impl AsyncWrite for WitnessIo {
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        let limit = match this.write_limit(bytes) {
-            Ok(limit) => limit.unwrap_or(bytes.len()),
-            Err(error) => {
-                this.witness.io_failed();
-                return Poll::Ready(Err(error));
-            }
-        };
-        let bytes = &bytes[..limit];
         match Pin::new(this.inner.as_mut()).poll_write(cx, bytes) {
             Poll::Ready(Ok(n)) => {
-                this.observed(&bytes[..n]);
+                this.witness.observe_written(&bytes[..n]);
                 Poll::Ready(Ok(n))
             }
             Poll::Ready(Err(error)) => {
@@ -87,33 +57,9 @@ impl AsyncWrite for WitnessIo {
         bytes: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        let first = bytes
-            .iter()
-            .find(|part| !part.is_empty())
-            .map_or(&[][..], |part| part.as_ref());
-        match this.write_limit(first) {
-            Ok(Some(limit)) => return Pin::new(this).poll_write(cx, &first[..limit]),
-            Err(error) => {
-                this.witness.io_failed();
-                return Poll::Ready(Err(error));
-            }
-            Ok(None) => {}
-        }
         match Pin::new(this.inner.as_mut()).poll_write_vectored(cx, bytes) {
             Poll::Ready(Ok(n)) => {
                 this.witness.observe_written_vectored(bytes, n);
-                #[cfg(feature = "e2e-test-control")]
-                if let Some(faults) = this.faults.as_mut() {
-                    let mut remaining = n;
-                    for part in bytes {
-                        let accepted = part.len().min(remaining);
-                        faults.observe_written(&part[..accepted]);
-                        remaining -= accepted;
-                        if remaining == 0 {
-                            break;
-                        }
-                    }
-                }
                 Poll::Ready(Ok(n))
             }
             Poll::Ready(Err(error)) => {
@@ -128,13 +74,6 @@ impl AsyncWrite for WitnessIo {
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        #[cfg(feature = "e2e-test-control")]
-        if let Some(faults) = this.faults.as_mut()
-            && let Err(error) = faults.flush_allowed(&this.witness)
-        {
-            this.witness.io_failed();
-            return Poll::Ready(Err(error));
-        }
         match Pin::new(this.inner.as_mut()).poll_flush(cx) {
             Poll::Ready(Ok(())) => {
                 this.witness.flushed();

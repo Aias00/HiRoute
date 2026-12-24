@@ -14,44 +14,19 @@ use crate::server::core_runtime::observation::direct_usage::{
     DirectUsageBuffer, DirectUsageReportPort, ReportErrorKind, ReportGeneration, ReporterDrain,
     run_direct_reporter_with_drain,
 };
-#[cfg(all(unix, debug_assertions, feature = "e2e-test-control"))]
-#[path = "usage_metadata.rs"]
-pub(super) mod metadata;
 
 impl ManagementChannel {
     async fn submit_usage_batch(
         &self,
         batch: ReportUsageBatchRequest,
     ) -> Result<ReportUsageBatchResponse, ReportErrorKind> {
-        #[cfg(all(unix, debug_assertions, feature = "e2e-test-control"))]
-        let observation = metadata::Observation::start(&batch);
-        let (mut client, request) = match self.prepare(batch).await {
-            Ok(value) => value,
-            Err(_) => {
-                #[cfg(all(unix, debug_assertions, feature = "e2e-test-control"))]
-                if let Some(observation) = observation {
-                    observation.finish("prepare_error", None, None);
-                }
-                return Err(ReportErrorKind::Retryable);
-            }
-        };
-        #[cfg(all(unix, debug_assertions, feature = "e2e-test-control"))]
-        if let Some(observation) = observation.as_ref() {
-            observation.dispatched();
-        }
-        let result = client.report_usage_batch(request).await;
-        #[cfg(all(unix, debug_assertions, feature = "e2e-test-control"))]
-        if let Some(observation) = observation {
-            match &result {
-                Ok(response) => {
-                    observation.finish("response_received", Some(response.get_ref()), None)
-                }
-                Err(error) => {
-                    observation.finish("rpc_error", None, Some(&format!("{:?}", error.code())))
-                }
-            }
-        }
-        result
+        let (mut client, request) = self
+            .prepare(batch)
+            .await
+            .map_err(|_| ReportErrorKind::Retryable)?;
+        client
+            .report_usage_batch(request)
+            .await
             .map(tonic::Response::into_inner)
             .map_err(|status| report_error_kind(status.code()))
     }

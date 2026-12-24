@@ -17,10 +17,6 @@ use tokio::sync::watch;
 use super::bundle::{BundleError, BundleInstaller};
 use super::channel::{ManagementChannel, ManagementChannelError};
 
-#[cfg(all(unix, debug_assertions, feature = "e2e-test-control"))]
-#[path = "sync_metadata.rs"]
-mod metadata;
-
 #[derive(Debug, Error)]
 #[error("local mirror clearing incomplete")]
 pub struct MirrorClearError;
@@ -139,44 +135,21 @@ impl SyncConfigClient {
         self.last_progress = None;
         let _ = self.clear_pending().await;
         let request = self.request();
-        #[cfg(all(unix, debug_assertions, feature = "e2e-test-control"))]
-        let observation = metadata::Observation::start(&request);
         let (mut client, request) = match self.channel.prepare(request).await {
             Ok(prepared) => prepared,
             Err(error) => {
-                #[cfg(all(unix, debug_assertions, feature = "e2e-test-control"))]
-                if let Some(observation) = observation {
-                    observation.fail("prepare_error", None);
-                }
                 self.mirrors.set_aligned(false);
                 return Err(error.into());
             }
         };
-        #[cfg(all(unix, debug_assertions, feature = "e2e-test-control"))]
-        if let Some(observation) = observation.as_ref() {
-            observation.dispatched();
-        }
         let response = match client.sync_config(request).await {
             Ok(response) => response.into_inner(),
             Err(status) => {
-                #[cfg(all(unix, debug_assertions, feature = "e2e-test-control"))]
-                if let Some(observation) = observation {
-                    observation.fail("rpc_error", Some(status.code()));
-                }
                 self.mirrors.set_aligned(false);
                 return Err(SyncConfigError::Rpc(status.code()));
             }
         };
-        #[cfg(all(unix, debug_assertions, feature = "e2e-test-control"))]
-        if let Some(observation) = observation.as_ref() {
-            observation.received(&response);
-        }
-        let result = self.accept_response(response).await;
-        #[cfg(all(unix, debug_assertions, feature = "e2e-test-control"))]
-        if let Some(observation) = observation {
-            observation.applied(result.is_ok(), self.installer.confirmed_version().as_ref());
-        }
-        result
+        self.accept_response(response).await
     }
 
     /// A received page can make progress while clearing is busy or a bundle is rejected.

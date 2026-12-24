@@ -171,25 +171,6 @@ impl WriteWitness {
         }
     }
 
-    /// Test-only I/O cut placement; this is not a completion proof.
-    #[cfg(feature = "e2e-test-control")]
-    pub(super) fn pending_terminal_payload(&self, stream_id: u32) -> Option<usize> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        (inner.mode == Mode::H2
-            && inner.remaining > 0
-            && inner
-                .frame_end
-                .is_some_and(|end| end.stream_id == stream_id))
-        .then_some(inner.remaining)
-    }
-
-    /// Test-only placement immediately before a terminal frame's actual flush.
-    #[cfg(feature = "e2e-test-control")]
-    pub(super) fn has_unflushed_terminal(&self, stream_id: u32) -> bool {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.mode == Mode::H2 && inner.ready.contains_key(&stream_id)
-    }
-
     /// A write/flush error, cancellation of the connection owner, or wrapper Drop
     /// fails pending proofs. Already flushed proofs remain immutable local facts.
     pub(super) fn failed(&self) {

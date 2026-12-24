@@ -1,6 +1,4 @@
 use hiroute_gateway_core::core::publication::InstallError;
-#[path = "enterprise.rs"]
-mod enterprise;
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 
@@ -30,13 +28,6 @@ pub(super) struct ControlRequestEnvelope {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum TestControlCommand {
-    EnterpriseSyncResponse {
-        protobuf_base64: String,
-    },
-    EnterpriseAdvanceClock {
-        milliseconds: u64,
-    },
-    EnterpriseStatus,
     PublicationUpdate {
         snapshot: GatewayPublicationSnapshotV3,
     },
@@ -51,17 +42,8 @@ enum TestControlCommand {
 /// typed command here and share this handle without opening a second socket.
 #[derive(Clone)]
 pub struct E2eControlHandle {
-    publications: PublicationSource,
+    publications: std::sync::Arc<GatewayPublicationInstaller>,
     runtime_state_faults: std::sync::Arc<RuntimeStateFaultControl>,
-}
-
-#[derive(Clone)]
-enum PublicationSource {
-    Files(std::sync::Arc<GatewayPublicationInstaller>),
-    Enterprise {
-        installer: std::sync::Arc<crate::server::remote::bundle::BundleInstaller>,
-        clock: std::sync::Arc<crate::server::remote::bundle::AdjustableBundleClock>,
-    },
 }
 
 impl std::fmt::Debug for E2eControlHandle {
@@ -75,7 +57,7 @@ impl std::fmt::Debug for E2eControlHandle {
 impl E2eControlHandle {
     pub fn new(publications: std::sync::Arc<GatewayPublicationInstaller>) -> Self {
         Self {
-            publications: PublicationSource::Files(publications),
+            publications,
             runtime_state_faults: Default::default(),
         }
     }
@@ -102,13 +84,6 @@ impl E2eControlHandle {
             );
         }
         match request.command {
-            TestControlCommand::EnterpriseSyncResponse { protobuf_base64 } => {
-                self.install_enterprise(request.request_id, protobuf_base64)
-            }
-            TestControlCommand::EnterpriseAdvanceClock { milliseconds } => {
-                self.advance_enterprise_clock(request.request_id, milliseconds)
-            }
-            TestControlCommand::EnterpriseStatus => self.enterprise_status(request.request_id),
             TestControlCommand::PublicationUpdate { snapshot } => {
                 self.update_publication(request.request_id, snapshot)
             }
@@ -145,12 +120,7 @@ impl E2eControlHandle {
         request_id: String,
         snapshot: GatewayPublicationSnapshotV3,
     ) -> ControlResponse {
-        let PublicationSource::Files(publications) = &self.publications else {
-            return ControlResponse::malformed(
-                "E2E_CONTROL_COMMAND_SOURCE_MISMATCH",
-                StatusCode::UNPROCESSABLE_ENTITY,
-            );
-        };
+        let publications = &self.publications;
         let proposed_revision = snapshot.publication_revision;
         let outcome = match publications.prepare(snapshot) {
             Ok(GatewayPrepareOutcome::Prepared(prepared)) => publications
@@ -206,8 +176,6 @@ pub(super) struct ControlResponse {
     runtime_state_operation: Option<RuntimeStateWriteOperation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     remaining_failures: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    enterprise: Option<enterprise::EnterpriseReceipt>,
 }
 
 impl ControlResponse {
@@ -229,7 +197,6 @@ impl ControlResponse {
             active: Some(active),
             runtime_state_operation: None,
             remaining_failures: None,
-            enterprise: None,
         }
     }
 
@@ -249,7 +216,6 @@ impl ControlResponse {
             active: None,
             runtime_state_operation: Some(operation),
             remaining_failures: Some(remaining_failures),
-            enterprise: None,
         }
     }
 
@@ -287,7 +253,6 @@ impl ControlResponse {
             active,
             runtime_state_operation: None,
             remaining_failures: None,
-            enterprise: None,
         }
     }
 }

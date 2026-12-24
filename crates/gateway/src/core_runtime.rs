@@ -471,15 +471,6 @@ impl ProductionGatewayRuntime {
             .request_snapshot()
             .map(|snapshot| Arc::clone(&snapshot.native_network))
             .or(native_network);
-        #[cfg(feature = "e2e-test-control")]
-        if std::env::var("HIROUTE_E2E_ENTERPRISE_PIN_RECEIPTS").as_deref() == Ok("1")
-            && let Some(snapshot) = authenticated.request_snapshot()
-        {
-            eprintln!(
-                "enterprise request pinned bundle_revision={}",
-                snapshot.version.bundle_revision
-            );
-        }
         let budget = match self.execution.allocate_bound_stream_budget() {
             Ok(budget) => budget,
             Err(_) => {
@@ -915,21 +906,6 @@ impl ProductionGatewayRuntime {
                 Some((&request.headers, routing_view.projection())),
             );
             let _observation_guard = ObservationRequestGuard(request_observation.clone());
-            #[cfg(feature = "e2e-test-control")]
-            if authorized.request_snapshot().is_some()
-                && std::env::var("HIROUTE_E2E_ENTERPRISE_IDENTITY_RECEIPTS").as_deref() == Ok("1")
-            {
-                eprintln!(
-                    "enterprise identity {}",
-                    serde_json::json!({
-                        "schema_version":"hiroute.gateway.identity-receipt/v1",
-                        "request_id":request_observation.metadata().request_id,
-                        "session_id":request_observation.metadata().conversation_id,
-                        "provenance":request_observation.metadata().correlation_provenance,
-                        "keys":request_observation.shared_identity(),
-                    })
-                );
-            }
             request_observation.record_pipeline_stages(
                 parse_elapsed,
                 externalize_elapsed,
@@ -1121,7 +1097,7 @@ impl ProductionGatewayRuntime {
                             if !shared.degraded {
                                 return true;
                             }
-                            let proven = prepared.ordered_mirror_continuity_proven(
+                            prepared.ordered_mirror_continuity_proven(
                                 &canonical_request,
                                 &replay,
                                 &authorized.request_snapshot().map_or_else(
@@ -1129,12 +1105,7 @@ impl ProductionGatewayRuntime {
                                     |snapshot| snapshot.fingerprint_mode(),
                                 ),
                                 Instant::now(),
-                            );
-                            crate::context_hold::shared_runtime::record_ordered_continuity(
-                                prepared.key(),
-                                proven,
-                            );
-                            proven
+                            )
                         })
                     })
                     .and_then(|prepared| self.context_holds.commit(prepared, Instant::now()))
@@ -2193,13 +2164,10 @@ impl GatewaySession for ReplayBodySession<'_> {
             && !prepared.attempted
         {
             prepared.attempted = true;
-            #[cfg(all(unix, debug_assertions, feature = "e2e-test-control"))]
-            let preparation_started = Instant::now();
             let scope = crate::ports::ExecutionScope::new(
                 (Instant::now() + std::time::Duration::from_millis(200)).min(prepared.deadline),
                 self.inner.cancellation_token().child_token(),
             );
-            let mut persisted = false;
             if let Some(output) = self
                 .response_capture
                 .request()
@@ -2212,30 +2180,11 @@ impl GatewaySession for ReplayBodySession<'_> {
                     .metadata()
                     .request_id
                     .clone();
-                persisted = prepared
+                prepared
                     .lease
                     .prepare(&prepared.ticket, &request_id, output.into_parts(), &scope)
                     .await;
             }
-            #[cfg(all(unix, debug_assertions, feature = "e2e-test-control"))]
-            {
-                eprintln!(
-                    "prepared boundary {}",
-                    serde_json::json!({
-                        "request_id":self.response_capture.request().metadata().request_id,
-                        "persisted":persisted,"elapsed_ms":preparation_started.elapsed().as_millis(),
-                    })
-                );
-                if let Some(path) =
-                    super::test_control::observation_marker("response-terminal-prepared.pause")
-                {
-                    let deadline = Instant::now() + std::time::Duration::from_secs(2);
-                    while path.exists() && Instant::now() < deadline {
-                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                    }
-                }
-            }
-            let _ = persisted;
         }
         let captured = body.clone();
         let reasoning = match end_stream.then(adapters::take_reasoning_delivery).flatten() {
