@@ -240,6 +240,7 @@ pub(crate) async fn record_failure_at(
                 key,
                 permit.generation,
                 RuntimeStateEntry {
+                    fallback: None,
                     generation: permit
                         .generation
                         .checked_add(1)
@@ -308,7 +309,22 @@ pub(crate) async fn validate_permit(
     scope: &ExecutionScope,
 ) -> Result<(), StateAccessError> {
     let current = scoped_read(store, key, scope).await?;
-    if current.generation != permit.generation
+    check_permit(&current, permit, false)
+}
+
+fn check_permit(
+    current: &RuntimeStateEntry,
+    permit: StatePermit,
+    completed: bool,
+) -> Result<(), StateAccessError> {
+    // The upstream result already exists. An unchanged fallback may deliver it,
+    // but must never authorize a send, a probe or a state mutation.
+    let unchanged_fallback = completed
+        && !permit.probe
+        && current
+            .fallback
+            .is_some_and(|copy| copy.matches(permit.generation, current.generation));
+    if (current.generation != permit.generation && !unchanged_fallback)
         || (permit.probe
             && current
                 .probe_lease_until
@@ -339,7 +355,8 @@ pub(crate) async fn confirm_success(
     scope: &ExecutionScope,
 ) -> Result<(), StateAccessError> {
     for (key, permit) in std::iter::once(permits.binding).chain(permits.credential) {
-        validate_permit(store, key, permit, scope).await?;
+        let current = scoped_read(store, key, scope).await?;
+        check_permit(&current, permit, true)?;
         if !permit.probe {
             continue;
         }
@@ -349,6 +366,7 @@ pub(crate) async fn confirm_success(
                     key,
                     permit.generation,
                     RuntimeStateEntry {
+                        fallback: None,
                         generation: permit
                             .generation
                             .checked_add(1)

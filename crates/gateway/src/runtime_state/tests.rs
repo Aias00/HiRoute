@@ -128,6 +128,7 @@ fn disconnected_circuit_does_not_inherit_another_replica_probe_lease() {
     store.remember_remote(
         &key,
         &RuntimeStateEntry {
+            fallback: None,
             generation: 2,
             health: RuntimeHealth::CoolingDown {
                 until: now - Duration::from_millis(1),
@@ -184,4 +185,100 @@ fn owned_probe_expiry_cleanup_is_bounded_and_does_not_replace_a_newer_owner() {
     assert_eq!(local.owned_probes[&key].generation, 4);
     local.finish_probe(&key, 4);
     assert!(local.probe_expiries.is_empty());
+}
+
+#[tokio::test]
+async fn completed_request_survives_only_an_unchanged_redis_fallback() {
+    use crate::ports::InMemoryRuntimeStateStore;
+    use crate::runtime::{
+        OwnedAttemptStatePermits, PermitAvailability, StateAccessError,
+        acquire_target_permit_status, confirm_success,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    let store = store().store("workspace/epoch").unwrap();
+    let scope = ExecutionScope::new(
+        Instant::now() + Duration::from_secs(2),
+        CancellationToken::new(),
+    );
+    let binding = RuntimeStateKey::binding("model");
+    let credential = RuntimeStateKey::credential("model", "ref", "key", 1);
+    let remote = RuntimeStateEntry {
+        generation: 7,
+        ..Default::default()
+    };
+    for key in [&binding, &credential] {
+        store.remember_remote(key, &remote);
+        let local = store.local_read(key).unwrap();
+        let recovered = store.remember_remote(key, &remote);
+        assert_eq!(store.remember_remote(key, &remote), recovered);
+        for (before, after) in [(&remote, &local), (&local, &recovered)] {
+            let view = InMemoryRuntimeStateStore::default();
+            view.insert(key.clone(), before.clone());
+            let permit = |k| acquire_target_permit_status(&view, k, &scope);
+            let PermitAvailability::Permit(b) = permit(&binding).await.unwrap() else {
+                panic!()
+            };
+            let PermitAvailability::Permit(c) = permit(&credential).await.unwrap() else {
+                panic!()
+            };
+            let permits = OwnedAttemptStatePermits::new(binding.clone(), b, credential.clone(), c);
+            view.insert(key.clone(), after.clone());
+            confirm_success(&view, permits.borrowed(), &scope)
+                .await
+                .unwrap();
+            assert_eq!(
+                view.entry(key),
+                *after,
+                "success cannot write across a fallback"
+            );
+            for changed in [
+                RuntimeStateEntry {
+                    generation: after.generation + 1,
+                    ..after.clone()
+                },
+                RuntimeStateEntry {
+                    health: RuntimeHealth::Disabled,
+                    ..after.clone()
+                },
+                RuntimeStateEntry {
+                    health: RuntimeHealth::CoolingDown {
+                        until: scope.deadline(),
+                    },
+                    ..after.clone()
+                },
+                RuntimeStateEntry {
+                    probe_lease_until: Some(scope.deadline()),
+                    ..after.clone()
+                },
+            ] {
+                view.insert(key.clone(), changed);
+                assert_eq!(
+                    confirm_success(&view, permits.borrowed(), &scope).await,
+                    Err(StateAccessError::Conflict)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn fallback_proof_expires_on_mutation_and_is_absent_on_a_cold_start() {
+    let store = store().store("workspace/epoch").unwrap();
+    let key = RuntimeStateKey::binding("model");
+    assert!(store.local_read(&key).unwrap().fallback.is_none());
+    let remote = RuntimeStateEntry::default();
+    store.remember_remote(&key, &remote);
+    let first = store.local_read(&key).unwrap();
+    assert!(first.fallback.is_some());
+    store.local.lock().entries.get_mut(&key).unwrap().generation += 1;
+    assert!(store.remember_remote(&key, &remote).fallback.is_none());
+    let second = store.local_read(&key).unwrap();
+    let pair = second.fallback.unwrap();
+    assert!(!pair.matches(first.generation, remote.generation));
+    let updated = RuntimeStateEntry {
+        generation: 1,
+        ..remote
+    };
+    assert!(store.remember_remote(&key, &updated).fallback.is_none());
 }

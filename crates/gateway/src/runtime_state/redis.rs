@@ -69,6 +69,7 @@ impl NamespaceStore {
             _ => return Err(RuntimeStateError::Rejected),
         };
         Ok(RuntimeStateEntry {
+            fallback: None,
             generation,
             health,
             probe_lease_until: if lease > 0 {

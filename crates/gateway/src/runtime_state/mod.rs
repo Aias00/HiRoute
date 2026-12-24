@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::ports::{
     CasOutcome, ExecutionScope, ProbeLeaseOutcome, RuntimeHealth, RuntimeStateEntry,
-    RuntimeStateError, RuntimeStateKey, RuntimeStateStore,
+    RuntimeStateError, RuntimeStateFallback, RuntimeStateKey, RuntimeStateStore,
 };
 use crate::shared_redis::{RedisScript, SharedRedis};
 
@@ -246,13 +246,23 @@ impl NamespaceStore {
                 .generation
                 .checked_add(1)
                 .ok_or(RuntimeStateError::Rejected)?;
-            let mut entry = local.entries.get(key).cloned().unwrap_or_default();
+            let cached = local.entries.get(key);
+            let mut entry = cached.cloned().unwrap_or_default();
+            // Only a known unchanged active state can confirm a completed response.
+            // A cold offline default has no evidence of the shared generation.
+            let origin = cached.filter(|state| {
+                state.health == RuntimeHealth::Active && state.probe_lease_until.is_none()
+            });
             // A shared lease can belong to another replica. Keep its observed
             // cooldown, but allocate independent probe ownership in this branch.
             entry.probe_lease_until = None;
             entry.generation = LOCAL_GENERATION
                 .checked_add(local.generation)
                 .ok_or(RuntimeStateError::Rejected)?;
+            entry.fallback = origin.map(|state| RuntimeStateFallback {
+                shared: state.generation,
+                local: entry.generation,
+            });
             local.entries.insert(key.clone(), entry);
         }
         let mut entry = local
@@ -272,14 +282,31 @@ impl NamespaceStore {
         Ok(entry)
     }
 
-    fn remember_remote(&self, key: &RuntimeStateKey, entry: &RuntimeStateEntry) {
+    fn remember_remote(
+        &self,
+        key: &RuntimeStateKey,
+        entry: &RuntimeStateEntry,
+    ) -> RuntimeStateEntry {
         let mut local = self.local.lock();
-        if local.entries.get(key).is_some_and(|current| {
+        let cached = local.entries.get(key);
+        if cached.is_some_and(|current| {
             current.generation < LOCAL_GENERATION && current.generation > entry.generation
         }) {
-            return;
+            return entry.clone();
         }
-        local.entries.insert(key.clone(), entry.clone());
+        // Keep only the latest unchanged pair. Concurrent reads of the same
+        // recovered generation must not strand other in-flight completions.
+        let mut observed = entry.clone();
+        observed.fallback = cached.and_then(|current| {
+            current.fallback.filter(|pair| {
+                pair.shared == entry.generation
+                    && (current.generation == pair.local || current.generation == pair.shared)
+                    && entry.health == RuntimeHealth::Active
+                    && entry.probe_lease_until.is_none()
+            })
+        });
+        local.entries.insert(key.clone(), observed.clone());
+        observed
     }
 
     fn remember_failed_mutation(
@@ -300,6 +327,7 @@ impl NamespaceStore {
             .generation
             .checked_add(1)
             .ok_or(RuntimeStateError::Rejected)?;
+        next.fallback = None;
         next.generation = LOCAL_GENERATION
             .checked_add(local.generation)
             .ok_or(RuntimeStateError::Rejected)?;
@@ -324,10 +352,7 @@ impl RuntimeStateStore for NamespaceStore {
             .ensure_active()
             .map_err(|_| RuntimeStateError::Rejected)?;
         match self.remote_read(key, scope).await {
-            Ok(entry) => {
-                self.remember_remote(key, &entry);
-                Ok(entry)
-            }
+            Ok(entry) => Ok(self.remember_remote(key, &entry)),
             Err(RuntimeStateError::Unavailable) => {
                 scope
                     .ensure_active()
@@ -381,6 +406,8 @@ impl RuntimeStateStore for NamespaceStore {
                 return Ok(CasOutcome::Conflict);
             }
             local.generation = local.generation.max(next.generation - LOCAL_GENERATION);
+            let mut next = next;
+            next.fallback = None;
             local.entries.insert(key.clone(), next.clone());
             return Ok(CasOutcome::Applied {
                 generation: next.generation,
@@ -467,6 +494,7 @@ impl RuntimeStateStore for NamespaceStore {
                 .generation
                 .checked_add(1)
                 .ok_or(RuntimeStateError::Rejected)?;
+            entry.fallback = None;
             entry.probe_lease_until = Some(
                 now.checked_add(lease_duration)
                     .ok_or(RuntimeStateError::Rejected)?,

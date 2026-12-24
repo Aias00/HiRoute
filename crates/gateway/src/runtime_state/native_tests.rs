@@ -126,6 +126,7 @@ fn key(name: &str) -> RuntimeStateKey {
 
 fn cooldown(generation: u64, duration: Duration) -> RuntimeStateEntry {
     RuntimeStateEntry {
+        fallback: None,
         generation,
         health: RuntimeHealth::CoolingDown {
             until: Instant::now() + duration,
@@ -486,4 +487,66 @@ async fn real_redis_own_probe_is_retained_offline_while_peer_can_probe_locally()
             .await,
     );
     fixture.evidence("owned-probe-outage", &history);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires exclusive owned TLS Redis fixture"]
+async fn real_redis_completed_response_survives_loss_and_recovery_without_writes() {
+    use crate::runtime::{
+        OwnedAttemptStatePermits, PermitAvailability, acquire_target_permit_status, confirm_success,
+    };
+    let _exclusive = EXCLUSIVE.lock().await;
+    let fixture = Fixture::load();
+    fixture.control("start").await;
+    let store = RedisRuntimeStateStore::new(fixture.client("gateway"));
+    let target = RuntimeStateKey::binding(format!("completed-{}", std::process::id()));
+    let acquire = || async {
+        let PermitAvailability::Permit(permit) =
+            acquire_target_permit_status(&store, &target, &scope())
+                .await
+                .unwrap()
+        else {
+            panic!("expected a healthy binding")
+        };
+        OwnedAttemptStatePermits::without_credential(target.clone(), permit)
+    };
+    let online = acquire().await;
+    let before = fixture.snapshot(&store, &target, "before").await;
+    fixture.control("stop").await;
+    confirm_success(&store, online.borrowed(), &scope())
+        .await
+        .unwrap();
+    let offline = acquire().await;
+    fixture.control("start").await;
+    assert!(store.read(&target, &scope()).await.unwrap().generation < LOCAL_GENERATION);
+    confirm_success(&store, offline.borrowed(), &scope())
+        .await
+        .unwrap();
+    let after = fixture.snapshot(&store, &target, "after").await;
+    assert_eq!(before["redis"], after["redis"]);
+
+    // A later shared state change must fence both earlier permits.
+    let current = store.read(&target, &scope()).await.unwrap();
+    let generation = current.generation + 1;
+    assert_eq!(
+        store
+            .compare_and_swap(
+                &target,
+                current.generation,
+                RuntimeStateEntry {
+                    generation,
+                    ..Default::default()
+                },
+                &scope(),
+            )
+            .await
+            .unwrap(),
+        CasOutcome::Applied { generation }
+    );
+    for permits in [&online, &offline] {
+        assert_eq!(
+            confirm_success(&store, permits.borrowed(), &scope()).await,
+            Err(crate::runtime::StateAccessError::Conflict)
+        );
+    }
 }

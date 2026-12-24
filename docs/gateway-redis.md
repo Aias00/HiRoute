@@ -57,6 +57,13 @@ During a Redis outage each replica uses its own circuit breaker. After recovery,
 admission reads shared state again. A result from a disconnected local attempt
 cannot publish its local generation or cooldown to Redis.
 
+Before sending upstream, the gateway requires the exact admission generations.
+After an ordinary upstream success, a switch between Redis and an unchanged
+local copy of the same active generation may deliver the result. A cold local
+default has no such evidence. Disabled or cooling targets, active leases, and
+different shared generations still fail confirmation. Probes and all writes
+always require their original generation.
+
 ## Store adapter contract
 
 The shared implementation uses the pinned redis-rs low-level multiplexed
