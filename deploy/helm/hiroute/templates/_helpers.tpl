@@ -98,15 +98,10 @@
 {{- end -}}
 {{- end -}}
 
-{{/* Older releases used a nonempty contentKeySecret as their only opt-in. */}}
 {{- define "hiroute.redisContentSecret" -}}
-{{- $legacy := .Values.redis.contentKeySecret | default "" -}}
 {{- $config := .Values.redis.contentEncryption | default dict -}}
-{{- if and $legacy $config.existingSecret (ne $legacy $config.existingSecret) -}}
-  {{- fail "redis.contentKeySecret and redis.contentEncryption.existingSecret disagree" -}}
-{{- end -}}
-{{- if or $config.enabled $legacy -}}
-  {{- required "set redis.contentEncryption.existingSecret when encryption is enabled" (coalesce $config.existingSecret $legacy) -}}
+{{- if $config.enabled -}}
+  {{- required "set redis.contentEncryption.existingSecret when encryption is enabled" $config.existingSecret -}}
 {{- end -}}
 {{- end -}}
 

@@ -266,7 +266,6 @@
     "hiroute.gateway.e2e-fixture/v2",
     "hiroute.gateway.error/v1",
     "hiroute.gateway.external-port-set/v2",
-    "hiroute.gateway.identity-receipt/v1",
     "hiroute.gateway.lifecycle-fact-envelope/v2",
     "hiroute.gateway.native-network-snapshot/v1",
     "hiroute.gateway.port.conversation-content/v3",

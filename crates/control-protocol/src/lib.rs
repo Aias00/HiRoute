@@ -9,13 +9,9 @@ pub mod bundles;
 pub mod snapshots;
 pub mod upstream_capture;
 
-/// Descriptor for tooling and cross-language interoperability checks.
-pub const FILE_DESCRIPTOR_SET: &[u8] = tonic::include_file_descriptor_set!("control");
-
 /// Optional internal Tier 2 service; the frozen control service is separate.
 pub mod tier2 {
     pub mod v1 {
         include!(concat!(env!("OUT_DIR"), "/tier2/hiroute.tier2.v1.rs"));
     }
-    pub const FILE_DESCRIPTOR_SET: &[u8] = tonic::include_file_descriptor_set!("tier2");
 }

@@ -3,7 +3,7 @@
 The Gateway and management service share [one schema](proto/hiroute/control/v1/control.proto). The generated client and server use
 `hiroute.control.v1.GatewayControl` with exactly the frozen `SyncConfig` and
 `ReportUsageBatch` unary RPCs. This crate
-contains the wire contract and interoperability samples. Business installation,
+contains the wire contract and generated RPC round-trip tests. Business installation,
 PostgreSQL commit, TokenReview and certificate lifecycle remain with their
 production owners.
 
@@ -27,9 +27,8 @@ cargo build --locked --offline -p hiroute-control-protocol --all-targets
 cargo test --locked --offline -p hiroute-control-protocol --test wire_roundtrip
 ```
 
-The build emits Rust client/server code and `control.bin` in Cargo OUT_DIR.
-`FILE_DESCRIPTOR_SET` exposes that generated descriptor. Preserve the compiler version,
-SHA-256 of its binary, descriptor and generated Rust with the run evidence.
+The build emits Rust client/server code in Cargo OUT_DIR. Preserve the compiler
+version, SHA-256 of its binary and generated Rust with the run evidence.
 The wire messages omit derived Debug because they can contain secret values.
 Do not log Protobuf payloads or serialize full configuration into evidence.
 
@@ -273,22 +272,20 @@ with fenced/unavailable sources so a failed source activation cannot be turned
 into a healthy remote projection. The captured environment and its credentials
 are absent from the serialized component.
 
-The synthetic [business samples](samples/snapshots/) are produced by
-`examples/generate_snapshot_samples.rs` through these encoders. They include a
+The [snapshot codec tests](tests/snapshot_codecs.rs) construct Rust messages
+through these encoders using [test support](tests/support/mod.rs). They include a
 known catalog price with unknown cache rates and Direct, Manual and Inherit
-routes. They contain no production credentials. Regenerate with the command
-below, then rerun it and require zero source diff.
+routes, then verify Protobuf round trips, business decoding and invalid inputs.
 
 ```sh
-cargo run --locked --offline -p hiroute-control-protocol \
-  --example generate_snapshot_samples -- crates/control-protocol/samples/snapshots
 cargo test --locked --offline -p hiroute-control-protocol --test snapshot_codecs
 ```
 
-The existing four RPC wire samples keep their deliberately unsupported business
-payloads. The business samples above separately establish normal component
-encoding and validation. Full atomic installation and request-level cross-version
-consistency are responsibilities of the Gateway runtime.
+The [RPC round-trip test](tests/wire_roundtrip.rs) constructs synthetic requests
+and responses and exchanges them over a loopback gRPC listener using the generated
+client and server. Its publication, pricing and network payloads use deliberately
+unsupported business schemas. Full atomic installation and request-level
+cross-version consistency are responsibilities of the Gateway runtime.
 
 ## SharedDecision source credential membership
 
@@ -331,15 +328,15 @@ and previous-read HmacKey values therefore carry exactly 32 bytes. An all-zero
 key or zero key_epoch is invalid. `snapshots::HMAC_KEY_BYTES` and
 `validate_hmac_key_material` expose that shared material contract. The installer
 still owns validity and key-epoch transition checks. Production material comes
-from a cryptographically secure random source. The wire sample uses a clearly
+from a cryptographically secure random source. The RPC test uses a clearly
 synthetic 32-byte value and declares one source credential pool for interoperability.
 
 ## Optional internal Tier 2 service
 
-`hiroute.tier2.v1.GatewayTier2` is compiled from its own proto and descriptor.
+`hiroute.tier2.v1.GatewayTier2` is compiled from its own proto.
 It adds `Announce` and `Receive` on the same management TLS/TokenReview listener
 only under explicit Tier 2 deployment configuration. `GatewayControl` retains
-exactly its two existing methods and its descriptor is unchanged.
+exactly its two existing methods.
 
 The carrier preserves exact existing content v3, lifecycle v2 and gap v1 bytes
 plus each record's original full `BundleVersion`. Feedback carries existing

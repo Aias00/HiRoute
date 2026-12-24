@@ -45,9 +45,7 @@ checks the resulting client response and provider request count on a live socket
 [Shared identity cases](../../crates/gateway/src/server/remote/bundle/identity_tests.rs)
 compare independent replicas and native header/body identity, preserve current-write /
 previous-read epochs, and cover first-user inference for observation with isolated execution state. The
-[identity contract](../gateway-shared-identity.md) separates addresses from later Store recovery.
-[Async migration spike](../../crates/gateway/src/ports/async_migration_tests.rs) holds real loopback
-ACKs while Tokio tasks progress and checks quota cancellation/Drop dispositions.
+[identity contract](../gateway-shared-identity.md) describes address derivation and key epochs.
 [Direct usage cases](../../crates/gateway/src/observation/direct_usage/tests.rs)
 cover the 32 MiB / 4096-batch buffer, immutable retry payloads, oldest-batch
 capacity loss and graceful deadline handling. [Source process checks](../../crates/gateway/tests/config_source.rs)

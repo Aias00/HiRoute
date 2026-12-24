@@ -217,16 +217,9 @@ not a migration of released Local SQLite budget data.
 
 ## Shared session invalidation
 
-Run the one-shot client with the management Redis account and a retained observation
-session ID. Use the workspace and control epoch from the same authorized deletion
-record. Supply a stable 64-character lowercase hexadecimal operation ID on retries.
-
-```sh
-hiroute-session-governance --redis-url "$REDIS_URL" --redis-username "$MANAGEMENT_USER" \
-  --redis-password-file "$PASSWORD_FILE" --redis-ca-file "$CA_FILE" --redis-prefix "$PREFIX" \
-  --workspace-id "$WORKSPACE" --control-epoch "$CONTROL_EPOCH" \
-  --session-id "$OBSERVATION_SESSION_ID" --operation-id "$OPERATION_ID"
-```
+The [enterprise session deletion consumer](management-session-deletion.md) uses
+the dedicated Management Redis account. It takes workspace, control epoch and
+session ID from the authorized deletion record and retries the same operation ID.
 
 During HMAC overlap a Gateway request links the observed identities before using
 shared state. Invalidation from either linked ID fences every linked namespace,
@@ -245,7 +238,7 @@ their Redis addresses. Changing the key or enabling encryption on an existing
 plaintext cache makes earlier payloads unavailable for history reuse. Existing
 data follows its usual expiry or explicit deletion.
 
-管理服务使用专用 Redis 账户，按上例传入已授权删除记录中的工作区、控制面代次与
+管理服务使用专用 Redis 账户，从已授权删除记录中读取工作区、控制面代次与
 观测会话 ID。重试沿用同一操作 ID。双代 HMAC 过渡期间，请求在访问共享状态前关联
 新旧身份。通过任一已关联的 ID 执行失效，都会先为关联代次设置持久屏障，再清理三个
 Store 的分支、辅助键和过渡索引。若旧密钥过期前没有请求建立关联，管理服务需分别失效已保留的各代观测 ID。回执只确认本次 Redis 操作，持久删除及离线副本

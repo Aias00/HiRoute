@@ -18,8 +18,7 @@ validated against the committed configuration and workload identity. Tier 2
 bindings are derived from that identity in PostgreSQL, with no operator-owned
 volume assignment or producer-registration file.
 
-The receiver's local admission fence drains admitted writes before recovery.
-PostgreSQL supplies the independent workspace/control-epoch fence. Configuration
+PostgreSQL supplies the workspace/control-epoch fence. Configuration
 snapshots remain memory-only at Gateway, and every new process must obtain a full
 valid snapshot before readiness.
 

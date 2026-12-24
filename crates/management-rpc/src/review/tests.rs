@@ -51,6 +51,15 @@ fn establishes_only_reviewed_workload_identity() {
 }
 
 #[test]
+fn token_review_leaves_process_epoch_validation_to_the_business_receiver() {
+    for process_epoch in [String::new(), "x".repeat(257), "process with space".into()] {
+        let mut instance = claimed();
+        instance.process_epoch = process_epoch;
+        result(review(), Some(&instance)).unwrap();
+    }
+}
+
+#[test]
 fn rejects_unauthenticated_error_and_missing_audience() {
     for change in [
         json!({"authenticated": false}),

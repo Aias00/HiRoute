@@ -1,8 +1,7 @@
 # Shared Gateway identity and key epochs (T24)
 
 Direct prerequisites are T08 (complete pinned memory snapshots) and T06
-([state contract](gateway-enterprise-state.md)). T71's asynchronous migration
-[inventory](gateway-async-migration.md) owns the later Store/Drop boundary.
+([state contract](gateway-enterprise-state.md)).
 
 ## Identity authority
 

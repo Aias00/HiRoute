@@ -62,4 +62,3 @@ redis:
   contentEncryption:
     enabled: false
     existingSecret: "" # Separate Secret containing content.key
-  # Deprecated: a nonempty 0.1.x contentKeySecret still opts in to encryption.

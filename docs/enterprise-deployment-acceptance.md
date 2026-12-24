@@ -1,17 +1,11 @@
 # Fresh enterprise deployment and acceptance reference
 
-For the evidence schema and cross-checks, see the [cluster verification guide](enterprise-cluster-verification.zh-CN.md) (Chinese).
+This is the source-bound operator reference for a **new** HiRoute management
+PostgreSQL database and two independent Gateways. Run the smoke against the
+same candidate and deployment that the evidence identifies.
 
-This is the source-bound operator/acceptance reference for a **new** HiRoute
-management database and two independent Gateways. It excludes local upgrade,
-standalone-file upgrade, offline import, Higress, Desktop and release packaging.
-The 43-task inventory is [enterprise-acceptance-plan.json](../scripts/enterprise-acceptance-plan.json).
-A two-request smoke is one entry in that inventory; it does not certify the other
-fault, recovery, capacity or contract cases.
-
-本文是全新 PG、一个企业管理端和两个独立 Gateway 的部署及验收参考，不包含
-T01/T02/T96、Higress、Desktop 或发布制品验收。43 项清单区分生产操作、协议/夹具
-检查和真实故障证据；两次调用的最小闭环不等于 43 项全部通过。
+本文是全新 PG、一个企业管理端和两个独立 Gateway 的部署及验收参考。核验结果须绑定
+实际候选版本及部署环境。
 
 For executable startup steps, use [Kubernetes deployment](enterprise-kubernetes.zh-CN.md),
 [Linux image preparation](enterprise-container-images.zh-CN.md) and
@@ -301,52 +295,28 @@ confirmation RPC or a durable usage ACK. Optional Tier2 Content uses its own
 
 ## 6. External smoke and final evidence / 外部验收入口
 
-Run [enterprise-acceptance.py](../scripts/enterprise-acceptance.py) from the
-management user's environment where the ordinary CLI can reach that management
-Local Control. It never starts a database/service, writes SQL, mints grants,
-installs fixture observations or changes price/Plan. It issues two paid model
-requests, one directly to each Gateway, after its wrong-token checks. Use an
-isolated fresh workspace with no other model traffic and synchronised clocks.
-The first run requires no prior persisted requests; a retry uses a new workspace,
-not erasure/reset of evidence.
+Use a fresh workspace with synchronized clocks and no unrelated model traffic.
+Record the candidate source SHA and hashes of the Management and Gateway
+artifacts. Keep the deployment evidence in a private directory.
 
-驱动消费部署结果而不代替部署者授权：两次真实模型调用会计入供应商用量。它通过
-正常 CLI 查实际持久会话/收据/逐页事实/费用，用原 producer 与请求时间窗关联，
-并检查两次读取的生效价格未变化。凭据从私有文件读，不进入 argv、输出或配置副本。
-原始 CLI 收据可能含业务元数据，整个输出目录保持私有，不默认公开上传。
+1. Record the two Gateway process identities, expected Plan, active publication,
+   binding, model and effective price. Confirm both processes have synced.
+2. Send one authorized model request directly to each Gateway. Use loopback,
+   port-forwarding or the deployment’s HTTPS endpoint. Record each response,
+   provider receipt, request time window and execution producer.
+3. Use the ordinary Management CLI from the management user's Local Control
+   environment to read persisted session and request facts, including every page.
+   Match each request by its observed producer and time window and check that it
+   has one accepted attempt. Correlate provider input and output usage with Tier 1
+   facts, the durable usage ACK and the cost at the stable effective price.
+   Retain unknown usage, price or cost as an evidence gap.
 
-Copy and populate the example [input](../scripts/enterprise-acceptance.example.json)
-from actual deployment receipts, then run:
+Provider HTTP request IDs and Responses body IDs have separate meanings. Verify
+any claim of zero or exactly one upstream call against independent provider
+records. Keep direct PostgreSQL checks, recovery, Redis, replica deletion and
+long-stream drain results with the same candidate's deployment evidence.
 
-```sh
-python3 scripts/enterprise-acceptance.py --config /private/fresh-acceptance.json --output /private/new-evidence-directory
-```
-
-For a direct non-loopback HTTP Gateway service, set `allow_plaintext_http: true`
-in that Gateway entry only when the deployment permits the existing internal HTTP
-model listener. Otherwise use loopback/port-forward or an actual HTTPS endpoint
-with its CA; the script never downgrades an HTTPS request. This choice does not
-change the independently mandatory TLS/TokenReview management RPC boundary.
-
-A `fresh_deployment_smoke_passed` result requires both distinct authenticated Gateway processes,
-expected Plan/publication/binding/model, one accepted attempt per request, complete
-fact pagination, foreground/recorded input-output usage agreement and known persisted
-cost equal to the stable effective price calculation. Unknown usage/price/cost fails
-this **complete-accounting** smoke; it is retained as a gap, never zero-filled.
-The driver neither reads nor asserts a full control BundleVersion on a Console DTO,
-and effective quote stability is not a fabricated per-attempt frozen-quote field.
-
-The source SHA is an operator-supplied deployment identity, not remote executable
-attestation. Retain exact artifact/source hashes and actual startup/Sync records
-separately. Provider HTTP request IDs can be absent and are distinct from Responses body IDs.
-The driver retains both without assuming equality, and uses the exact observed
-producer and isolated request window rather than inventing an identifier join. An HTTP401 alone does not prove zero supplier calls; an independent
-supplier ledger is required for that negative assertion. Persisted CLI projection
-is not direct PG full-wire-byte equality. Those stronger proofs keep their own
-receipts in the final 43-item inventory.
-
-正式完成43项还须收齐同一冻结源的协议、鉴权、PG故障/恢复、Redis双副本、额度、
-prepared/delivered、删除补偿、Tier2/精确丢失、容量和长SSE排空证据。
-`enterprise-acceptance-plan.json` 的每项都有所需证据，初始状态均为未执行；smoke
-不会把未执行项自动改成通过。真实集群投射身份和发布范围另行标记，禁止用本机
-受控issuer/目录冒称现场集群资格。
+使用无其他模型流量的新工作区，记录候选版本、产物摘要、两台 Gateway 的实际身份和
+同步结果。向两台 Gateway 分别发送一次授权模型请求。用 Management 的正常 CLI 逐页
+核对持久化事实、实际 producer、供应商用量、Direct ACK 与按生效价格计算的费用。
+缺少证据时记录缺口，并将凭据与业务回执保存在私有位置。

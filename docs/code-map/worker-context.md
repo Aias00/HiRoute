@@ -198,9 +198,7 @@ the existing local Worker CLI and does not become a Worker executor.
 
 Task/Run persistence belongs to [Local Runtime storage](../../crates/local-storage/src/runtime/delegation/mod.rs).
 The [enterprise composition](../../crates/daemon/src/control/enterprise.rs) does
-not install its task port. The [offline import boundary](../../crates/management-storage/src/offline_import/README.md)
-therefore retains Runtime rows without claiming that a terminal state or copied
-body supplies an enterprise task-history reader or transferred execution rights.
+not install its task port.
 
 The public Worker CLI submits autonomous runs with `approve-all`. Its input owner
 rejects explicit permission options before submission; the native profile owner

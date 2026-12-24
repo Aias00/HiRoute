@@ -1,4 +1,3 @@
-#[path = "../examples/support/mod.rs"]
 mod support;
 
 use hiroute_control_protocol::snapshots::{
@@ -20,12 +19,13 @@ fn environment() -> Result<NativeProxyEnvironmentV1, NativeNetworkErrorV1> {
 }
 
 fn pricing_sample() -> SnapshotComponent {
-    SnapshotComponent::decode(include_bytes!("../samples/snapshots/pricing.pb").as_slice()).unwrap()
+    let component = support::pricing().encode().unwrap();
+    SnapshotComponent::decode(component.encode_to_vec().as_slice()).unwrap()
 }
 
 fn network_sample() -> SnapshotComponent {
-    SnapshotComponent::decode(include_bytes!("../samples/snapshots/native-network.pb").as_slice())
-        .unwrap()
+    let component = support::native_network().encode().unwrap();
+    SnapshotComponent::decode(component.encode_to_vec().as_slice()).unwrap()
 }
 
 fn edit_payload(component: &mut SnapshotComponent, edit: impl FnOnce(&mut serde_json::Value)) {
@@ -39,12 +39,16 @@ fn edit_payload(component: &mut SnapshotComponent, edit: impl FnOnce(&mut serde_
 fn pricing_sample_rebuilds_exact_generation_and_production_quote() {
     let expected = support::pricing();
     let component = pricing_sample();
-    assert_eq!(
-        expected.encode().unwrap().encode_to_vec(),
-        component.encode_to_vec()
-    );
     let snapshot = PricingSnapshotV1::decode(&component, &WorkspaceId::default()).unwrap();
     assert_eq!(snapshot.generation_ref(), &expected.generation);
+    assert_eq!(
+        PricingSnapshotV1::from_snapshot(WorkspaceId::default(), &snapshot)
+            .unwrap()
+            .encode()
+            .unwrap()
+            .encode_to_vec(),
+        component.encode_to_vec()
+    );
     let target = expected.entries[0].target.clone();
     let quote = PriceSnapshotHandle::Available(Arc::new(snapshot))
         .freeze_execution_price(
@@ -67,10 +71,6 @@ fn pricing_sample_rebuilds_exact_generation_and_production_quote() {
 #[test]
 fn network_sample_uses_bound_policies_and_explicit_frozen_environment() {
     let component = network_sample();
-    assert_eq!(
-        support::native_network().encode().unwrap().encode_to_vec(),
-        component.encode_to_vec()
-    );
     let registry =
         NativeNetworkComponentV1::decode(&component, &WorkspaceId::default(), environment())
             .unwrap();

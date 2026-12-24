@@ -408,10 +408,6 @@ balance reset value for an existing account.
 
 ### Provision a limited Key ledger
 
-For a frozen local-to-PG migration, use the separate [execution opening consumer](management-budget-import.md)
-with an import-bound issuer grant. It preserves balance/reserved/spent and unresolved
-source holds; ordinary fresh provisioning is not a migration balance reset.
-
 Build the management commands from the same revision. A database migration owner
 first installs the current control repository and T07 Gateway sync schema, then
 the companion grant store in its separate schema. Use two distinct restricted

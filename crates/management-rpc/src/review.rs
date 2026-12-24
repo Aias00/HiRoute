@@ -43,6 +43,36 @@ pub struct WorkloadIdentity {
     pub pod_uid: String,
 }
 
+pub(crate) enum ProcessEpochValidation {
+    Unchecked,
+    Bounded,
+    Portable,
+}
+
+impl WorkloadIdentity {
+    pub(crate) fn matches_instance(
+        &self,
+        instance: &InstanceIdentity,
+        epoch: ProcessEpochValidation,
+    ) -> bool {
+        self.namespace == instance.namespace
+            && self.service_account == instance.service_account
+            && self.pod_name == instance.pod_name
+            && self.pod_uid == instance.pod_uid
+            && match epoch {
+                ProcessEpochValidation::Unchecked => true,
+                ProcessEpochValidation::Bounded | ProcessEpochValidation::Portable => {
+                    !instance.process_epoch.is_empty()
+                        && instance.process_epoch.len() <= 256
+                        && (matches!(epoch, ProcessEpochValidation::Bounded)
+                            || !instance.process_epoch.chars().any(|character| {
+                                character.is_control() || character.is_whitespace()
+                            }))
+                }
+            }
+    }
+}
+
 pub struct KubeReviewConfig {
     /// HTTPS origin of kube-apiserver, for example https://kubernetes.default.svc.
     pub api_server: String,
@@ -354,19 +384,16 @@ fn validate_review(
     let pod_name = pod_extra(&status.user.extra, POD_NAME)?;
     let pod_uid = pod_extra(&status.user.extra, POD_UID)?;
     let claimed = claimed.ok_or_else(|| Status::unauthenticated("workload identity required"))?;
-    if claimed.namespace != allowed.namespace
-        || claimed.service_account != allowed.service_account
-        || claimed.pod_name != pod_name
-        || claimed.pod_uid != pod_uid
-    {
-        return Err(Status::permission_denied("workload identity mismatch"));
-    }
-    Ok(WorkloadIdentity {
+    let identity = WorkloadIdentity {
         namespace: allowed.namespace.clone(),
         service_account: allowed.service_account.clone(),
         pod_name: pod_name.to_owned(),
         pod_uid: pod_uid.to_owned(),
-    })
+    };
+    if !identity.matches_instance(claimed, ProcessEpochValidation::Unchecked) {
+        return Err(Status::permission_denied("workload identity mismatch"));
+    }
+    Ok(identity)
 }
 
 fn pod_extra<'a>(extras: &'a BTreeMap<String, Vec<String>>, key: &str) -> Result<&'a str, Status> {

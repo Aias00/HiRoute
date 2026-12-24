@@ -22,9 +22,6 @@ use crate::server::core_runtime::observation::{
 
 pub struct Tier2SenderOptions {
     pub content_directory: PathBuf,
-    // The existing Tier 2 TLS fixture still supplies this field.
-    #[cfg(all(test, feature = "e2e-test-control"))]
-    pub capture_content: bool,
     pub managed_capture: bool,
     pub rpc_timeout: Duration,
     pub port: Arc<dyn Tier2ReportPort>,

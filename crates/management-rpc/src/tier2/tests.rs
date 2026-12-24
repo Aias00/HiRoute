@@ -81,6 +81,20 @@ fn direct_tier2_still_requires_the_reviewed_pod_identity() {
         process_epoch: "process".into(),
     };
     check_instance(&caller, &instance).unwrap();
+    for process_epoch in [
+        String::new(),
+        "x".repeat(257),
+        "process with space".into(),
+        "process\n".into(),
+    ] {
+        instance.process_epoch = process_epoch;
+        assert_eq!(
+            check_instance(&caller, &instance).unwrap_err().code(),
+            Code::PermissionDenied
+        );
+    }
+    instance.process_epoch = "x".repeat(256);
+    check_instance(&caller, &instance).unwrap();
     instance.pod_uid = "another".into();
     assert_eq!(
         check_instance(&caller, &instance).unwrap_err().code(),

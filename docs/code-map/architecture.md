@@ -349,11 +349,6 @@ The optional capacity threshold uses the
 Exact workspace/request indexes bound payload, link and native-root cleanup even
 when the selected request has no remaining rows; [request-key regressions](../../crates/observation/src/store/capacity/request_index_tests.rs)
 cover unrelated history, current-store reopen and resumable committed cleanup.
-[Stopped-source capacity mapping](../../crates/management-storage/src/offline_import/capacity_pending.rs)
-preserves committed retirement barriers and hands destination-only projections to
-the [PG maintenance consumer](../../crates/management-storage/src/observation_query/capacity_import.rs).
-It does not replay monetary archiving or delete source files; shared bodies retain
-their actual destination reference checks.
 Background orphan discovery uses a bounded keyset scan in
 [`store/blob_gc`](../../crates/observation/src/store/blob_gc.rs); deletion authority
 remains with the existing transactional reference recheck in

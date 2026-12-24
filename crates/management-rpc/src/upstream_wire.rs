@@ -1,5 +1,5 @@
 //! TokenReview-authorized workload authentication for optional upstream diagnostic bodies.
-use crate::{AuthBoundary, WorkloadIdentity};
+use crate::{AuthBoundary, review::ProcessEpochValidation};
 use hiroute_control_protocol::tier2::v1::{
     UploadWireCaptureReceipt, UploadWireCaptureRequest,
     gateway_wire_capture_server::{GatewayWireCapture, GatewayWireCaptureServer},
@@ -93,16 +93,6 @@ where
         })
     }
 }
-fn matches_identity(caller: &WorkloadIdentity, request: &UploadWireCaptureRequest) -> bool {
-    request.instance.as_ref().is_some_and(|instance| {
-        instance.namespace == caller.namespace
-            && instance.service_account == caller.service_account
-            && instance.pod_name == caller.pod_name
-            && instance.pod_uid == caller.pod_uid
-            && !instance.process_epoch.is_empty()
-            && instance.process_epoch.len() <= 256
-    })
-}
 fn status(error: Error) -> Status {
     match error {
         Error::Unauthorized => Status::permission_denied("upstream capture not authorized"),
@@ -128,7 +118,9 @@ impl GatewayWireCapture for UpstreamWireRpc {
             .auth
             .check(&request, request.get_ref().instance.as_ref())
             .await?;
-        if !matches_identity(&caller, request.get_ref()) {
+        if !request.get_ref().instance.as_ref().is_some_and(|instance| {
+            caller.matches_instance(instance, ProcessEpochValidation::Bounded)
+        }) {
             return Err(Status::permission_denied(
                 "upstream capture workload mismatch",
             ));
@@ -140,17 +132,7 @@ impl GatewayWireCapture for UpstreamWireRpc {
         let source = value
             .source
             .ok_or_else(|| Status::invalid_argument("missing upstream capture source"))?;
-        let guard = tokio::time::timeout_at(deadline, self.receiver.usage.wire_capture_authority())
-            .await
-            .map_err(|_| Status::deadline_exceeded("upstream capture deadline elapsed"))?;
-        if *guard {
-            return Err(Status::failed_precondition(
-                "upstream capture generation quarantined",
-            ));
-        }
-        self.receiver
-            .usage
-            .direct_wire_admitted(&caller, &instance, &source)?;
+        self.receiver.usage.authorize_wire_source(&source)?;
         let authorize_origin = |record: &hiroute_control_protocol::v1::UsageRecord| {
             record.bundle_version.as_ref().is_some_and(|version| {
                 version.workspace_id == source.workspace_id

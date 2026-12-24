@@ -1,6 +1,6 @@
 use super::*;
 use UsageStream::{ExecutionFact, NativeContinuation, RunRelation};
-use hiroute_control_protocol::v1::{UsageRecord, UsageStream};
+use hiroute_control_protocol::v1::{InstanceIdentity, UsageRecord, UsageStream};
 use tonic::Code;
 fn pod(uid: &str) -> WorkloadIdentity {
     WorkloadIdentity {
@@ -63,13 +63,19 @@ fn direct_admission_requires_reviewed_instance_identity_and_bounded_process_epoc
         Code::PermissionDenied
     );
     batch.instance.as_mut().unwrap().pod_uid = caller.pod_uid.clone();
-    batch.instance.as_mut().unwrap().process_epoch = "x".repeat(257);
-    assert_eq!(
-        authorize_direct(&caller, &batch, "accounting-epoch")
-            .unwrap_err()
-            .code(),
-        Code::PermissionDenied
-    );
+    for process_epoch in [String::new(), "x".repeat(257)] {
+        batch.instance.as_mut().unwrap().process_epoch = process_epoch;
+        assert_eq!(
+            authorize_direct(&caller, &batch, "accounting-epoch")
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+    }
+    for process_epoch in ["x".repeat(256), "process with space".into()] {
+        batch.instance.as_mut().unwrap().process_epoch = process_epoch;
+        authorize_direct(&caller, &batch, "accounting-epoch").unwrap();
+    }
     batch.instance.as_mut().unwrap().process_epoch = "process".into();
     batch.control_epoch = "old-epoch".into();
     assert_eq!(

@@ -178,16 +178,9 @@ python3 scripts/test-enterprise-kind-entry.py --probe 18317 --host ::1 --expect 
 python3 scripts/test-enterprise-kind-entry.py
 ```
 
-真实计费验收使用 [独立的正常业务验收](enterprise-deployment-acceptance.md#6-external-smoke-and-final-evidence--外部验收入口)。
-准备其输入文件，把 A/B 的 `origin` 指向上述 18417、18418，并填写实际观察到的
-execution producer、Plan、模型与生效价格等字段。验收脚本从私有文件读取真实员工
-凭据，发两次付费请求，各经过一个指定副本。填入最终候选 SHA，使用无其它流量的
-新工作区进行核验：
-
-```bash
-python3 scripts/enterprise-acceptance.py --config "$PRIVATE_ACCEPTANCE_INPUT" \
-  --output "$PRIVATE_NEW_EVIDENCE_DIR"
-```
+真实计费按[独立业务验收步骤](enterprise-deployment-acceptance.md#6-external-smoke-and-final-evidence--外部验收入口)
+执行。对上述 18417、18418 各发一次授权请求，记录最终候选 SHA、实际 execution
+producer、Plan、模型与生效价格，并使用无其他流量的新工作区。
 
 要求两条不同请求分别只有一个最终 attempt 和一组 provider completion usage，
 完整 Tier 1 事实与持久化费用按生效价格一致。另从受控上游的独立到达记录核对

@@ -360,10 +360,23 @@ fn epoch_change_requires_reset_and_reset_still_requires_exact_after_cursor() {
 
 #[test]
 fn canonical_wire_sample_accepts_cold_reset_zero_anchor() {
-    let response = hiroute_control_protocol::bundles::decode_sync_response(include_bytes!(
-        "../../../../../control-protocol/samples/sync-response.pb"
-    ))
-    .unwrap();
+    let encoded = hiroute_control_protocol::bundles::encode_sync_response(&SyncConfigResponse {
+        target_version: Some(hiroute_control_protocol::v1::BundleVersion {
+            workspace_id: "personal/default".into(),
+            control_epoch: "enterprise-control-a".into(),
+            bundle_revision: 1,
+            bundle_sha256: vec![0xaa; 32],
+        }),
+        deletions: Some(DeletionPage {
+            after: Some(cursor(0)),
+            next: Some(cursor(0)),
+            has_more: false,
+            reset_required: true,
+            barriers: Vec::new(),
+        }),
+        ..Default::default()
+    });
+    let response = hiroute_control_protocol::bundles::decode_sync_response(&encoded).unwrap();
     let target = response.target_version.unwrap();
     let page = response.deletions.unwrap();
     assert!(page.reset_required);

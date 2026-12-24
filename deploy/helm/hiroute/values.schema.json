@@ -134,7 +134,6 @@
             "existingSecret": {"$ref": "#/definitions/optionalName"}
           }
         },
-        "contentKeySecret": {"$ref": "#/definitions/optionalName"},
         "contentEncryption": {
           "type": "object",
           "additionalProperties": false,

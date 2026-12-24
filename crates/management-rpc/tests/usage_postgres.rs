@@ -448,13 +448,6 @@ async fn failed_commit_has_no_ack_lost_ack_retry_and_restart_are_exactly_once() 
         .await
         .unwrap();
     assert!(after == first);
-    recovered_receiver.fence().await;
-    let fenced = recovered_receiver
-        .report_usage_batch(caller(), request)
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(fenced.code(), tonic::Code::FailedPrecondition);
     let counts = reopened
         .get()
         .await
@@ -510,8 +503,7 @@ async fn failed_commit_has_no_ack_lost_ack_retry_and_restart_are_exactly_once() 
             "durable_record_count_before_retry":committed_before_retry.len()},
         "retry":{"identical_ack":first == retry,"watermarks":watermarks},
         "restart":{"operation":"actual fixture stop/start","record_count":records.len(),
-            "records":reopened_identities,"identical_ack":after == first,"dedup_query":counts,
-            "fenced_rpc_code":format!("{:?}",fenced.code())},
+            "records":reopened_identities,"identical_ack":after == first,"dedup_query":counts},
         "billing_attempts":billing,"run_relation":relation,"native_continuation":native});
     if let Ok(path) = std::env::var("HIROUTE_USAGE_RECEIPT") {
         std::fs::write(path, serde_json::to_vec_pretty(&receipt).unwrap()).unwrap();

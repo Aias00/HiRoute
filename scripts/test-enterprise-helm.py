@@ -592,7 +592,7 @@ class ChartTest(unittest.TestCase):
         self.assertEqual(pg["connect_timeout_ms"], 2000)
 
     def test_stateless_direct_usage_deployment(self):
-        base = self.values("external", "stateless") + list(IMAGES) + [
+        base = self.values("external", "workloads") + list(IMAGES) + [
             "--is-upgrade", "--set", "phase=serving,gateway.replicas=3,"
             "management.storage.existingClaim=held-management"
         ]
@@ -633,7 +633,7 @@ class ChartTest(unittest.TestCase):
                 bootstrap = pod(job["Job", "hiroute-bootstrap-r1"])
                 for encrypted in (False, True):
                     with self.subTest(pg=mode, nonroot=nonroot, encrypted=encrypted):
-                        # A stored new-style Secret name alone must never enable history encryption.
+                        # A Secret name alone does not enable history encryption.
                         args = (f"phase=serving,{identity},"
                                 f"redis.contentEncryption.enabled={str(encrypted).lower()},"
                                 "redis.contentEncryption.existingSecret=history-key")
@@ -681,13 +681,6 @@ class ChartTest(unittest.TestCase):
                             self.assertNotIn("redis-content-key", mounts)
                             self.assertNotIn("history-key", json.dumps(gateway))
                             self.assertNotIn("redis-content", json.dumps(flags))
-
-    def test_legacy_content_secret_keeps_encryption_on_upgrade(self):
-        base = self.values("external", "workloads") + list(IMAGES) + ["--is-upgrade", "--set"]
-        legacy = self.render(*base, "phase=gateway,redis.contentKeySecret=old-key")
-        current = self.render(*base, "phase=gateway,redis.contentEncryption.enabled=true,"
-                              "redis.contentEncryption.existingSecret=old-key")
-        self.assertEqual(legacy["Deployment", "hiroute-gateway"], current["Deployment", "hiroute-gateway"])
 
     def test_maintenance_can_outlast_gateway_lease_and_restore_configured_replicas(self):
         base = self.values("bundled", "workloads") + list(IMAGES) + [
@@ -763,9 +756,9 @@ class ChartTest(unittest.TestCase):
             ("reused history key", base + ["--set", "phase=gateway,redis.contentEncryption.enabled=true,"
                                            "redis.contentEncryption.existingSecret=hiroute-redis-gateway"],
              "separate Secret objects"),
-            ("ambiguous history key", base + ["--set", "phase=gateway,redis.contentKeySecret=old-key,"
-                                               "redis.contentEncryption.existingSecret=new-key"],
-             "disagree"),
+            ("retired history key setting", base + ["--is-upgrade", "--set",
+                                                   "phase=gateway,redis.contentKeySecret=old-key"],
+             "Additional property contentKeySecret"),
             ("string content switch", base + ["--set-string", "redis.contentEncryption.enabled=false"],
              "redis.contentEncryption.enabled"),
             ("string security switch", base + ["--set-string", "securityContext.runAsNonRoot=false"],

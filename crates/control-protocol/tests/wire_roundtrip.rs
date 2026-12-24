@@ -2,17 +2,135 @@ use hiroute_control_protocol::snapshots::{HMAC_KEY_BYTES, validate_hmac_key_mate
 use hiroute_control_protocol::v1::gateway_control_client::GatewayControlClient;
 use hiroute_control_protocol::v1::gateway_control_server::{GatewayControl, GatewayControlServer};
 use hiroute_control_protocol::v1::{
-    ReportUsageBatchRequest, ReportUsageBatchResponse, SyncConfigRequest, SyncConfigResponse,
+    BundleManifest, BundleVersion, CredentialLease, DecisionSourceCredentials, DeletionCursor,
+    DeletionPage, DurableWatermark, HmacKey, InstanceIdentity, ReportUsageBatchRequest,
+    ReportUsageBatchResponse, SnapshotComponent, SyncConfigRequest, SyncConfigResponse,
+    UsageRecord, UsageStream, Validity, sync_config_response,
 };
 use prost::Message;
 use tokio::sync::oneshot;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status};
 
-const SYNC_REQUEST: &[u8] = include_bytes!("../samples/sync-request.pb");
-const SYNC_RESPONSE: &[u8] = include_bytes!("../samples/sync-response.pb");
-const REPORT_REQUEST: &[u8] = include_bytes!("../samples/report-request.pb");
-const REPORT_RESPONSE: &[u8] = include_bytes!("../samples/report-response.pb");
+fn instance(process_epoch: &str) -> InstanceIdentity {
+    InstanceIdentity {
+        namespace: "hiroute".into(),
+        service_account: "hiroute-gateway".into(),
+        pod_name: "gateway-0".into(),
+        pod_uid: "sample-pod-uid".into(),
+        process_epoch: process_epoch.into(),
+    }
+}
+
+fn version() -> BundleVersion {
+    BundleVersion {
+        workspace_id: "sample-workspace".into(),
+        control_epoch: "sample-control-epoch".into(),
+        bundle_revision: 1,
+        bundle_sha256: b"00000000000000000000000000000000".to_vec(),
+    }
+}
+
+fn validity(expires_at_unix_ms: u64) -> Validity {
+    Validity {
+        issued_at_unix_ms: 1_800_000_000_000,
+        expires_at_unix_ms,
+    }
+}
+
+fn component(schema_version: &str) -> SnapshotComponent {
+    SnapshotComponent {
+        schema_version: schema_version.into(),
+        payload: b"{}".to_vec(),
+        ..Default::default()
+    }
+}
+
+fn sync_request() -> SyncConfigRequest {
+    SyncConfigRequest {
+        instance: Some(instance("00000000000000000000000000000001")),
+        workspace_id: "sample-workspace".into(),
+        ..Default::default()
+    }
+}
+
+fn sync_response() -> SyncConfigResponse {
+    let cursor = DeletionCursor {
+        control_epoch: "sample-control-epoch".into(),
+        sequence: 0,
+    };
+    SyncConfigResponse {
+        target_version: Some(version()),
+        configuration: Some(sync_config_response::Configuration::FullBundle(
+            BundleManifest {
+                version: Some(version()),
+                validity: Some(validity(1_800_000_060_000)),
+                publication: Some(component("wire-sample/publication")),
+                pricing: Some(component("wire-sample/pricing")),
+                native_network: Some(component("wire-sample/network")),
+                credentials: vec![CredentialLease {
+                    credential_ref: "sample-credential".into(),
+                    key_id: "sample-key".into(),
+                    generation: 1,
+                    authorization_header: "authorization".into(),
+                    authorization_value: b"Bearer SYNTHETIC-NO-ACCESS".to_vec(),
+                    validity: Some(validity(1_800_000_030_000)),
+                }],
+                write_hmac_key: Some(HmacKey {
+                    key_epoch: 1,
+                    key: b"0123456789abcdef0123456789abcdef".to_vec(),
+                    validity: Some(validity(1_800_000_060_000)),
+                }),
+                decision_source_credentials: vec![DecisionSourceCredentials {
+                    source_id: "sample-source".into(),
+                    source_lineage_digest:
+                        "sha256:658597935154f9327d06d4317d20e26cf76a51a3b5b091ecaa20c77aa624e200"
+                            .into(),
+                    credential_refs: vec!["sample-credential".into()],
+                }],
+                ..Default::default()
+            },
+        )),
+        deletions: Some(DeletionPage {
+            after: Some(cursor.clone()),
+            next: Some(cursor),
+            reset_required: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn report_request() -> ReportUsageBatchRequest {
+    ReportUsageBatchRequest {
+        instance: Some(instance("00000000000000000000000000000002")),
+        control_epoch: "sample-control-epoch".into(),
+        batch_id: "sample-batch-1".into(),
+        records: vec![UsageRecord {
+            producer_epoch: "sample-old-process-epoch".into(),
+            stream: UsageStream::ExecutionFact.into(),
+            sequence: 1,
+            event_id: "sample-event-1".into(),
+            request_id: "sample-request-1".into(),
+            bundle_version: Some(version()),
+            envelope_schema: "wire-sample/execution-fact".into(),
+            envelope: b"{}".to_vec(),
+            ..Default::default()
+        }],
+    }
+}
+
+fn report_response() -> ReportUsageBatchResponse {
+    ReportUsageBatchResponse {
+        control_epoch: "sample-control-epoch".into(),
+        batch_id: "sample-batch-1".into(),
+        committed: vec![DurableWatermark {
+            producer_epoch: "sample-old-process-epoch".into(),
+            stream: UsageStream::ExecutionFact.into(),
+            through_sequence: 1,
+        }],
+    }
+}
 
 #[test]
 fn upstream_capture_optional_field_preserves_absence_and_authenticates_presence() {
@@ -81,26 +199,21 @@ impl GatewayControl for WirePeer {
         &self,
         request: Request<SyncConfigRequest>,
     ) -> Result<Response<SyncConfigResponse>, Status> {
-        // Protoc produced the fixture. The generated server must preserve its wire meaning.
-        assert_eq!(request.into_inner().encode_to_vec(), SYNC_REQUEST);
-        Ok(Response::new(
-            SyncConfigResponse::decode(SYNC_RESPONSE).unwrap(),
-        ))
+        assert!(request.into_inner() == sync_request());
+        Ok(Response::new(sync_response()))
     }
 
     async fn report_usage_batch(
         &self,
         request: Request<ReportUsageBatchRequest>,
     ) -> Result<Response<ReportUsageBatchResponse>, Status> {
-        assert_eq!(request.into_inner().encode_to_vec(), REPORT_REQUEST);
-        Ok(Response::new(
-            ReportUsageBatchResponse::decode(REPORT_RESPONSE).unwrap(),
-        ))
+        assert!(request.into_inner() == report_request());
+        Ok(Response::new(report_response()))
     }
 }
 
 #[tokio::test]
-async fn generated_client_and_server_exchange_both_protoc_samples() {
+async fn generated_client_and_server_exchange_both_rpc_messages() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (shutdown, stopped) = oneshot::channel();
@@ -117,11 +230,11 @@ async fn generated_client_and_server_exchange_both_protoc_samples() {
         .await
         .unwrap();
     let sync = client
-        .sync_config(SyncConfigRequest::decode(SYNC_REQUEST).unwrap())
+        .sync_config(sync_request())
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(sync.encode_to_vec(), SYNC_RESPONSE);
+    assert!(sync == sync_response());
     let Some(hiroute_control_protocol::v1::sync_config_response::Configuration::FullBundle(bundle)) =
         &sync.configuration
     else {
@@ -142,11 +255,11 @@ async fn generated_client_and_server_exchange_both_protoc_samples() {
     assert_eq!(hmac.key.len(), HMAC_KEY_BYTES);
     validate_hmac_key_material(hmac).unwrap();
     let report = client
-        .report_usage_batch(ReportUsageBatchRequest::decode(REPORT_REQUEST).unwrap())
+        .report_usage_batch(report_request())
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(report.encode_to_vec(), REPORT_RESPONSE);
+    assert!(report == report_response());
     shutdown.send(()).unwrap();
     server.await.unwrap();
 }

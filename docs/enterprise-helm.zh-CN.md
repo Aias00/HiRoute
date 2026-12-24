@@ -47,8 +47,6 @@ redis:
 - `redis.contentEncryption.enabled: false` 时，Gateway 不挂载内容密钥，也不传入 `--redis-content-key-file`。Redis 连接始终使用 `rediss://`、密码和 CA。
 - 若希望对共享 AgentHistory 的主记录与 prepared 内容使用 AES-256-GCM，将上面的 `enabled` 改成 `true`，并将 `existingSecret` 设为已有独立 Secret 的名称，例如 `hiroute-redis-content-key`。两台 Gateway 会只读挂载同一份密钥。此开关不改变会话采集、上游报文采集或 PostgreSQL 存储策略。
 
-**从 0.1.x 升级**时保留原来的 values。非空的旧字段 `redis.contentKeySecret` 仍表示启用加密，即使新开关取默认值 `false`。新旧 Secret 名不一致时渲染失败。迁移到新写法时，先显式设置 `enabled: true` 和原有密钥的 Secret 名，同时从所有合并的 values 中移除旧字段，使用 `--reuse-values` 时显式清空旧字段。若要关闭加密，须确认旧字段也已清空。不要用新示例覆盖部署现场的旧密钥引用。
-
 **已有数据的环境**先检查 Management 卷属主、共享 Redis 缓存与密钥。改变 UID 可能使管理卷不可读，变更加密模式或密钥会使旧缓存无法复用。在维护窗口先排空请求，按实际部署约束更新身份与密钥，并确认全部 Gateway 使用相同配置后再开放流量。Gateway 使用滚动更新，新模板在替换 Pod 后生效。
 
 ## Management 的 Redis 共享删除消费者
@@ -120,7 +118,7 @@ k get pods -l app.kubernetes.io/name=hiroute-gateway -o wide
 
 核对两个实际 Ready Pod 及其节点分布。分别对这两个 Pod 端口转发并发送受控授权模型请求，按同一 request ID 核对实际发布 digest、上游结果和管理端 PostgreSQL 事实、计费及回执。验收会产生真实供应商费用；缺少价格时保留未知费用。HTTP 成功、TCP 探针和 Ready 状态均不能代替这些记录。管理端同时启用 managed Tier 2 接收，正文采集仍由工作区策略决定，新工作区默认为 OFF。
 
-Gateway 自动异步上报用量，内存队列上限固定为 32 MiB、4096 批，无需在[部署配置](../deploy/helm/hiroute/examples/stateless.yaml)中设置。进程崩溃、缓冲耗尽以及关闭期间管理端不可达都可能丢失待投递用量。已经提交到 PG 的记录保持持久化和幂等语义；进程内队列不能提供跨进程重放保证。
+Gateway 自动异步上报用量，内存队列上限固定为 32 MiB、4096 批，无需在部署配置中设置。进程崩溃、缓冲耗尽以及关闭期间管理端不可达都可能丢失待投递用量。已经提交到 PG 的记录保持持久化和幂等语义；进程内队列不能提供跨进程重放保证。
 
 只有逐 Pod 的模型调用和账务验收通过后才能运行 `serve --accepted`。该参数是操作人对验收结果的确认。脚本会复核 release、两个 Deployment 的就绪状态和关闭中的 Service，但无法代替业务验收。该阶段在 Pod 模板上设置 `hiroute.io/traffic: accepted`，Deployment 滚动替换后由 Service 自动选择 Ready Pod，后续正常替换也会继承该标签，无需手工修改 Pod。
 

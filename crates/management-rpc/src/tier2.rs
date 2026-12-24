@@ -10,10 +10,10 @@ use hiroute_control_protocol::v1::InstanceIdentity;
 use hiroute_management_storage::observation_query::tier2::{
     IngestOutcome, PgTier2Store, Tier2Channel, Tier2HolderGrant, Tier2Record,
 };
-use tokio::sync::{RwLock, Semaphore};
+use tokio::sync::Semaphore;
 use tonic::Status;
 
-use crate::WorkloadIdentity;
+use crate::{WorkloadIdentity, review::ProcessEpochValidation};
 pub mod wire;
 
 /// All limits are explicit deployment inputs; no production calibration is
@@ -32,7 +32,7 @@ pub struct InvalidTier2Configuration;
 #[derive(Clone)]
 pub struct Tier2Receiver {
     store: Arc<PgTier2Store>,
-    admission: Arc<RwLock<Admission>>,
+    authority: Arc<Authority>,
     limits: Arc<Limits>,
 }
 
@@ -46,18 +46,6 @@ struct Limits {
 struct Authority {
     workspace: String,
     epoch: String,
-}
-enum Admission {
-    Active(Authority),
-    Fenced,
-}
-impl Admission {
-    fn authority(&self) -> Result<&Authority, Status> {
-        match self {
-            Self::Active(authority) => Ok(authority),
-            Self::Fenced => Err(quarantined()),
-        }
-    }
 }
 impl Tier2Receiver {
     pub fn new_direct_managed(
@@ -76,7 +64,7 @@ impl Tier2Receiver {
         let authority = Authority::new(store.workspace().as_str(), store.control_epoch())?;
         Ok(Self {
             store,
-            admission: Arc::new(RwLock::new(Admission::Active(authority))),
+            authority: Arc::new(authority),
             limits: Arc::new(Limits {
                 records: limits.max_batch_records,
                 bytes: limits.max_batch_bytes,
@@ -86,14 +74,8 @@ impl Tier2Receiver {
         })
     }
 
-    /// Withdraw all local clones and wait for their admitted commits to finish.
-    /// Recovery must also fence other processes before replacing the PG epoch.
-    pub async fn fence(&self) {
-        *self.admission.write().await = Admission::Fenced;
-    }
-
-    /// A future transport can forward its original inbound deadline. Fence
-    /// admission and the actual PG commit consume the same budget. Overload
+    /// A future transport can forward its original inbound deadline. Admission
+    /// and the actual PG commit consume the same budget. Overload
     /// rejects immediately instead of retaining unbounded waiting batch bodies.
     pub async fn receive_before(
         &self,
@@ -142,12 +124,8 @@ impl Tier2Receiver {
                     }
                 })?;
             check_deadline(deadline)?;
-            // Tokio's writer-preferring lock prevents new batches barging past
-            // a queued generation withdrawal. Keep this read guard through commit.
-            let guard = self.admission.read().await;
-            let authority = guard.authority()?;
             let grants = {
-                authority.validate_direct_records(&records, deadline)?;
+                self.authority.validate_direct_records(&records, deadline)?;
                 let mut by_channel: HashMap<Tier2Channel, Tier2HolderGrant> = HashMap::new();
                 let mut grants = Vec::with_capacity(records.len());
                 for record in &records {
@@ -170,7 +148,7 @@ impl Tier2Receiver {
                 }
                 grants
             };
-            let result = self
+            self
                 .store
                 .receive_for_instance(&records, &instance, &grants, deadline)
                 .await
@@ -191,9 +169,7 @@ impl Tier2Receiver {
                     };
                     eprintln!("management Tier2 receive: stage=store_receive error={category}");
                     Status::unavailable("Tier2 commit unconfirmed")
-                });
-            drop(guard);
-            result
+                })
         };
         let result = tokio::time::timeout_at(deadline.into(), admitted)
             .await
@@ -239,12 +215,7 @@ impl Authority {
     }
 }
 fn check_instance(caller: &WorkloadIdentity, instance: &InstanceIdentity) -> Result<(), Status> {
-    if !portable(&instance.process_epoch)
-        || instance.namespace != caller.namespace
-        || instance.service_account != caller.service_account
-        || instance.pod_name != caller.pod_name
-        || instance.pod_uid != caller.pod_uid
-    {
+    if !caller.matches_instance(instance, ProcessEpochValidation::Portable) {
         return Err(Status::permission_denied(
             "Tier2 workload identity mismatch",
         ));
@@ -308,9 +279,8 @@ impl Tier2Receiver {
                 .permits
                 .try_acquire()
                 .map_err(|_| Status::resource_exhausted("Tier2 receiver busy"))?;
-            let guard = self.admission.read().await;
-            let authority = guard.authority()?;
-            if anchor.workspace_id != authority.workspace || anchor.control_epoch != authority.epoch
+            if anchor.workspace_id != self.authority.workspace
+                || anchor.control_epoch != self.authority.epoch
             {
                 return Err(quarantined());
             }
@@ -359,7 +329,6 @@ impl Tier2Receiver {
                 )
                 .await
                 .map_err(|_| Status::unavailable("Tier2 announcement unconfirmed"))?;
-            drop(guard);
             Ok(())
         };
         tokio::time::timeout_at(deadline.into(), admitted)

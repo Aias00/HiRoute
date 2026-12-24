@@ -1,142 +1,27 @@
-# Isolated management PostgreSQL recovery drill
+# Management PostgreSQL backup and recovery
 
-Run the drill on a Unix host with Python 3, OpenSSL and the PostgreSQL 16.16
-tool directory used by the [management fixture](management-postgres.md#isolated-local-verification).
-Each invocation provisions its own short-lived server under a new private directory
-in `/tmp`. The command accepts no existing fixture, database address, service name
-or credentials. Keep the results and the stopped fixture private. `fixture-root.txt`
-identifies the owned data directory and logs for that invocation.
-
-## Back up, fail a migration and restore
-
-Run from the repository root. Set `PG_BIN` to the absolute tool directory and
-`RUN` to a new results path whose parent exists.
-
-```sh
-python3 -B scripts/test-management-pg-recovery.py -v
-python3 -B scripts/management-pg-recovery.py demo --pg-bin-dir "$PG_BIN" --output "$RUN"
-```
-
-The source uses the current repository, publication and Tier 1 table definitions.
-It includes a compensated operation and committed-prefix coordinates in three
-streams. Synthetic instance, ledger, body and tombstone data live in `t17_demo`.
-The ledger contains two USD entries totalling 1,000,000 micros. The Tier 1
-rows exercise preservation of record bytes and coordinates. Their payloads are
-test vectors and do not exercise the management receiver or valuation API.
-
-1. Admit a last transaction, close new ordinary connections with a database
-   connection limit of zero, and observe that the open session prevents backup.
-   Let it commit and disconnect. Require that its final write is visible, that
-   no other client or prepared transaction remains and that the fixture operator
-   is the only login superuser. Only the drill controls that operator.
-2. Record the source cluster/database identities, schema markers, table counts,
-   sorted row digests, definitions, grants, sequences, domain versions, ledger
-   totals and per-workspace/epoch/producer/stream ACK watermarks. Run a complete
-   custom-format `pg_dump`, read its table of contents and recheck the cut.
-   The held admission fence keeps these reads aligned with the dump snapshot.
-3. Inject an error after transactional DDL and a version update. Require rollback
-   of both, a refused writer connection and zero returned watermarks.
-4. Verify the manifest and archive SHA-256, create a fresh database with closed
-   admission, restore in one transaction and compare the full inventory. The
-   source remains fenced through the last comparison. The sole `receipt.json`
-   is published after the owned PostgreSQL process stops. An interrupted or
-   failed attempt has no passing receipt. Retry with a fresh output path.
-
-Keep `manifest.sha256` from the successful cut separately from the backup.
-The archive contains database data and executable SQL. Replay only a trusted cut.
-A standalone schema rollback exercise restores the same verified bytes into
-another newly provisioned cluster:
-
-```sh
-python3 -B scripts/management-pg-recovery.py restore \
-  --pg-bin-dir "$PG_BIN" --packet "$RUN/backup" \
-  --manifest-sha256 "$(cat "$RUN/manifest.sha256")" --output "$REPLAY"
-```
-
-## Rehearse the retained application
-
-For an application rollback, retain the pre-migration `hirouted` binary, its
-independently recorded SHA-256 and its matching console directory. Supply that
-pair **before the backup** and again on replay. For example, set `APP_RUN` and
-`APP_REPLAY` to two new results paths:
-
-```sh
-python3 -B scripts/management-pg-recovery.py demo \
-  --pg-bin-dir "$PG_BIN" --output "$APP_RUN" \
-  --hirouted "$OLD_HIROUTED" --hirouted-sha256 "$OLD_SHA256" --console-assets "$OLD_CONSOLE"
-python3 -B scripts/management-pg-recovery.py restore \
-  --pg-bin-dir "$PG_BIN" --output "$APP_REPLAY" --packet "$APP_RUN/backup" \
-  --manifest-sha256 "$(cat "$APP_RUN/manifest.sha256")" \
-  --hirouted "$OLD_HIROUTED" --hirouted-sha256 "$OLD_SHA256" --console-assets "$OLD_CONSOLE"
-```
-
-The manifest binds both binary and asset digests. Only after the schema and data
-comparison succeeds does the drill admit the isolated runtime role on the
-restored database. It starts the old management process with fresh storage and
-HOME, observes successful startup, reads `GetSystemStatus` through Local Control
-and requires the last committed workspace revision (31) from
-`enterprise/t17-rollback` before a clean shutdown. Recovering a deployment also requires the matching
-workspace publication files, credentials and configuration. A database-only
-run records `application: unexercised`.
-
-## Production integration prerequisites
-
-The backup executor is limited to its owned cluster. A production caller needs
-the following evidence at the cut and through any decision to resume service.
-
-| Boundary | Required integration evidence |
-| --- | --- |
-| Writer fence | One durable generation closes admission on every management replica, including restarted replicas, for configuration, publication, instances, accounting/body, tombstones, compensation and background writers. Reconcile unknown commit outcomes, close pools, and drain prepared and in-flight transactions. The fixture's connection limit relies on sole operator ownership. |
-| T12 ACK delivery | Await `UsageReceiver::fence()` on every receiver generation. Also drain responses admitted before the cut, including committed responses still in transport. Exercise new and replayed requests via the authenticated RPC after backup and after failure. Require no ACK response and unchanged durable coordinates. |
-| T16 migration and rollback range | Hold the coordinator's migration exclusion on its owning connection across the handoff. Tie its lifetime, fenced generation, database identity and checkpoint to the migration and recovery decision. Revalidate after an owner disconnect or restart. The independent T16 delivery's `check-rollback --target-version 1` admits only v1. This base uses control repository v2 with publication tables. Resolve that range with the schema owner before a production rollback. |
-| Restoration and reopening | Restore into an isolated target, compare the actual instance/body/tombstone owners and production billing projection, retain the failed database, and check the old binary's admitted schema range. Reconcile local workspace material, producer lineage, epochs, ACKs and writer ownership before promoting a restored generation. A comparison mismatch keeps service fenced. |
-
-## 中文操作说明
-
-`demo` 新建专属临时 PG，在最后一笔事务提交并断连后备份，随后注入迁移错误，检查
-版本回滚和写入拒绝，再在隔离库核对表计数、内容摘要、版本、账务及三条流的 ACK
-水位。`restore` 使用独立保管的清单摘要，在新建集群重放同一备份。两条命令都不接收
-现有库地址。应用演练需要在备份和重放时提供同一旧程序、已知 SHA-256 和控制台资源。
-回执中保留应用就绪结果和退出状态，未传程序时只验数据库。
-
-生产接入仍需全副本停写并排尽 ACK 发送、对齐 T16 的回滚范围与当前 v2 schema，
-以及使用真实领域数据和旧工作区材料复验。集成前，回执的适用范围限于隔离库。
+Use the [production freeze and cut](#production-management-freeze-and-cut) to
+make a complete management backup after all replicas have drained. Store the
+backup privately and retain its manifest SHA-256 independently. For rollback,
+retain the matching management binary, console assets, workspace publication
+files, credentials and configuration. Check that the binary admits the restored
+schema before starting it on an isolated target.
 
 ## Promote a restored management epoch
 
-Use `scripts/management-epoch-recovery.py` with an independently pinned T17
-packet containing the actual management workspace, initialized Gateway sync
-schema and Tier 1 tables. The isolated demo above has no initialized Gateway
-epoch. The coordinator shares T17's archive verifier and inventory format.
-It requires PostgreSQL 16.16 or a later 16.x patch with one login superuser per
-cluster. Use two trusted libpq service profiles for the current database and a
-separately provisioned, empty target created from template0. The current
-implementation handles one serving Gateway workspace per database.
+Keep the current source and isolated target closed to ordinary admission. Drain
+all writers and outstanding responses before acquiring the T16 exclusive
+migration lock on each retained operator connection. Verify the checkpoint's
+archive and inventory against the independent pin and check the exact physical
+identities of both databases.
 
-The deployment owner closes ordinary admission on both databases (connection
-limit zero), stops all writers and drains outstanding responses. Keep the
-source and target under the operator's exclusive control through cutover.
-The coordinator checks physical identities, sessions and prepared transactions
-and holds the T16 migration lock on each selected connection. Set `RECOVERY_ID`
-to a fresh UUID and retain it for retries. Supply the epoch currently served
-by the source, which may differ from the epoch in the backup.
-
-```sh
-epoch_args=(--pg-bin-dir "$PG_BIN" --source-service "$SOURCE_SERVICE"
-  --target-service "$TARGET_SERVICE" --schema "$SCHEMA" --workspace "$WORKSPACE"
-  --old-control-epoch "$SERVING_EPOCH" --recovery-id "$RECOVERY_ID"
-  --packet "$PACKET" --manifest-sha256 "$PIN")
-python3 -B scripts/management-epoch-recovery.py prepare "${epoch_args[@]}" > prepared.json
-```
-
-The source records its final watermarks, withdraws its epoch and binds the
-recovery to the target. On the retained target connection one transaction
-restores the checked archive, compares its inventory and stages a fresh epoch
-with `recovery_ready=false`. It clears the active bundle pointer. The plan
-contains the selected checkpoint's watermarks, source quarantine watermarks,
-target identity, epoch-scoped deletion barriers, budget periods and T34
-pending work. A retry with the same inputs returns the committed plan. A
-failed target transaction leaves the source fenced and can be retried.
+Target qualification takes a protected recovery plan produced by the recovery
+owner. The plan binds the source's revoked serving epoch, its final ACK
+watermarks, the restored checkpoint, target identity and new control epoch.
+The prepared target remains closed with `recovery_ready=false` until the recovery
+owner has verified the new namespace, deletion and observation state and all
+required owner receipts. Use the backup tool's [production commands](#production-management-freeze-and-cut)
+to capture the source drain receipt and to release a verified ready target.
 
 ### Owner handoff during closed admission
 
@@ -263,88 +148,15 @@ frozen. Owner preparation takes place in the deployment and Redis. On ready,
 the coordinator rechecks the prepared PG inventory. Plan field hashes use
 SHA-256 over sorted-key compact JSON as in `transition.digest`.
 
-### Rebuild the Redis quota namespace
+### Redis quota evidence
 
-`scripts/management-redis-recovery.py` supplies the actual
-`redis_namespace_rebuilt` owner effect. Capture financial state with `capture
---phase checkpoint` while the real T17 freeze and T16 operator session hold the
-source closed. After `prepare` and the real old-writer/response drain, use
-`capture --phase withdrawn --prepared prepared.json --drain-receipt
-old_writers_and_responses_drained.json`. Rebuild from this latest withdrawn
-capture; post-checkpoint spending and Unknown occupancy must survive recovery.
-The module's `capture` and `rebuild` functions also accept existing
-`OperatorDatabase` objects to reuse a retained exclusive backend.
-
-Each capture/rebuild command takes `--pg-bin-dir`, `--source-service`, `--schema`,
-`--workspace`, `--old-control-epoch`, `--source-redis` and a new private `--output`
-directory. The Redis JSON config contains `endpoint` (`rediss://`, without inline
-credentials), `prefix`, `username`, absolute `password_file`, `ca_file`,
-`redis_cli` and its `redis_cli_sha256`. Optional positive
-`connection_timeout_ms` and `operation_timeout_ms` bound individual commands.
-Config files, plan, captures, drain receipt and password must be private files.
-The password is passed through `REDISCLI_AUTH`; raw command replies and timestamped
-command/hash records stay under the private output directory.
-
-```sh
-python3 scripts/management-redis-recovery.py rebuild \
-  --pg-bin-dir "$PG_BIN" --source-service "$SOURCE_SERVICE" \
-  --target-service "$TARGET_SERVICE" --schema "$SCHEMA" --workspace "$WORKSPACE" \
-  --old-control-epoch "$OLD_EPOCH" --source-redis "$SOURCE_REDIS_CONFIG" \
-  --target-redis "$TARGET_REDIS_CONFIG" --prepared "$PREPARED" \
-  --withdrawn-snapshot "$WITHDRAWN_CAPTURE" --drain-receipt "$DRAIN_RECEIPT" \
-  --output "$NEW_PRIVATE_REDIS_RESULTS"
-```
-
-The adapter verifies the source's completed budget owner, original claimed issuer
-grant, policy/period and actual Redis conservation and indexes. It preserves exact
-grant authority, spent amounts, all reservations (including Sent/Unknown),
-reconciliation flags and absence of TTLs. Only account addresses and index member
-references change for the new epoch. A different checkpoint policy/period,
-target conflict or source drift refuses completion; policy limits
-never supply an opening balance. It validates every account before writes, checks
-exact readback and rechecks source/target before publishing the receipt. An
-interrupted attempt can retry exact matching state only while the target has
-never been ready. The adapter makes no PG business/readiness writes.
-
-T07 selects the highest `budget_epoch` for each budget with a current definition.
-Only that period is restored to the new epoch's `quota:` address. Earlier periods,
-including expired periods or a removed budget's final period, retain their entire
-ledger and Sent/Unknown evidence under `recovery:financial:`. These archives have
-no Gateway admission address. Their original definition comes from the original
-claimed grant's completed V6 Operation, rather than today's policy. No old amount
-is transferred to the current period. Every original expiry is unchanged;
-an expired current period still fails the ordinary T07/Gateway admission checks.
-
-For a previously restored source, supply each prior original owner file with
-repeated `--previous-owner-receipt` options. The module API takes their original
-file bytes in `prior_receipts`. The source PG's durable ready record must pin
-each exact file SHA-256 and prepared-plan binding. The original grant address
-then follows the proven source/target account mappings; the last mapping also
-requires its real no-TTL Redis marker. This permits repeated recovery and proven
-endpoint/prefix relocation without modifying the immutable grant. A missing,
-changed or unready receipt, broken chain or missing marker refuses capture before
-any rebuild write. Retain these original files with the deployment's recovery
-evidence; a reserialized JSON copy does not match its recorded file digest.
-When an older checkpoint omits intermediate recovery journals, a ready-pinned
-later owner file retains the exact ancestor hashes in each account's
-`prior_owner_chain`; those original ancestor files remain required to prove the
-complete address path.
-
-Run this owner before other owners populate the new session/runtime realms: those
-realms must be empty, and no old cache is copied. T34's numeric floors, pending
-jobs and replica-clearance obligations still require their separate owners.
-Place the resulting `redis_namespace_rebuilt.json` beside the other receipts and
-include its exact file digest in `owners.json`.
-
-中文操作要点：在真实 T17 冻结时保留 Redis 金融快照；撤销旧代次并真实排尽写入和响应后，
-再次捕获最新资产。恢复使用撤销时的余额、累计花费、Sent/Unknown 占用和原始已认领授权，
-不得用策略上限开账或回滚到检查点余额。新代次仅重新寻址账本与索引，不复制旧会话缓存。
-策略或期间不同、目标曾就绪、账本冲突、源变化均拒绝成功回执。完成全部 owner 链后，
-仍由既有 `ready` 协调器检查和开放服务；空命名空间不代表 T34 已完成。
-仅当前最高预算代次进入新 `quota:` 地址；旧期间整账本保留在 `recovery:financial:`，
-不得把过期余额挪到新期间。再次恢复或更换 Redis 坐标时，提供前次 owner 原始文件，
-由源 PG ready 中锁定的文件摘要与真实 Redis marker 证明原授权到当前地址的映射链。
-缺少证明即拒绝，不改原始授权，也不重设其余额或截止时间。
+The Redis owner records the financial state after old writers and responses have
+drained. The restored namespace must preserve the exact claimed grants, spent
+amounts, unresolved reservations and expiry boundaries. Use the live drained
+state to account for spending after the checkpoint. Match the source and target
+policy and period and verify that expired periods cannot supply credit to the
+current period. Keep old session and runtime cache entries scoped to the old
+epoch. The owner receipt binds the exact prepared plan and the rebuilt namespace.
 
 ### Complete the remaining owner handoff
 
@@ -373,24 +185,12 @@ Place `owners.json` beside these files. Set `format` to
 and add an object for each required receipt key containing `complete: true`
 and `evidence_sha256` over the exact sibling file bytes.
 
-```sh
-python3 -B scripts/management-epoch-recovery.py ready "${epoch_args[@]}" \
-  --owner-receipts "$RECEIPTS/owners.json" \
-  --target-redis /run/operator/target-redis.json > sync-ready.json
-```
-
-The first `ready` call reads the target Redis namespace using the same private
-operator configuration as the rebuild. While the target PG lock and never-ready
-fence are held, it compares the current period set, exact financial key/value
-snapshots, persistent recovery markers and empty session/runtime namespaces with
-the owner receipt. The receipt must bind the prepared epoch inputs, checkpoint,
-recovery ID, source-state digest and target Redis identity. Missing or changed
-Redis state rejects readiness and leaves admission closed. Financial balances and
-reservation closure are also checked against the restored PG claimed grant,
-including `available + occupied + spent = opening_micros`; a rewritten receipt
-cannot authorize new credit. A successful `ready`
-retry with the same receipts replays the committed result without comparing Redis
-with its pre-service balances, because valid requests may have changed them.
+Before opening admission, verify durable readiness against the exact prepared
+plan and owner receipts. Check the unchanged prepared PostgreSQL inventory,
+target Redis identity, financial values and new session/runtime namespaces.
+Financial balances and reservation closure must match the restored claimed grant,
+including `available + occupied + spent = opening_micros` before serving begins.
+Failed checks keep target admission closed.
 
 After `sync_ready`, the deployment owner opens admission on the target alone,
 binds management to it with matching protection keys and authenticated new-epoch process
@@ -400,11 +200,10 @@ authenticated process after confirmed sync. The receiver holds the PG admission
 lock through the existing durable commit. Retain both generation receipts and
 watermarks with the actual Gateway and supplier evidence.
 
-中文操作要点：使用实际业务库的完整 T17 包、独立清单摘要、现役代次和空的隔离目标库。
-先排尽旧连接及发送中的 ACK，再执行 `prepare` 并保管计划。Redis、补偿和观察查询
-分别依据该计划确认新命名空间、备份待办和历史可见性。用这些回执执行 `ready`。
-只将新管理进程接到恢复库，保留旧库围栏。供应商凭据的实际效力由供应商侧核验。
-
+中文操作要点：使用实际业务库的完整备份、独立保管的清单摘要和隔离目标库。
+先排尽旧连接及发送中的 ACK，再由恢复负责人核对受保护的计划、Redis 命名空间、
+补偿待办、观测历史和各方回执。目标就绪证据通过后才解除目标库冻结并重启管理端，
+源库保持冻结。
 
 ## Production management freeze and cut
 
@@ -468,15 +267,11 @@ python3 scripts/management-backup-cut.py cut \
 
 The packet stays `hiroute.isolated-pg-backup/v1`, with the original archive SHA,
 complete table/schema/sequence inventory and actual production version/ACK
-coordinates. It does not require or seed `t17_demo`. The old demo-only offline
-comparison retains its original fixture input contract; production comparison uses
-T18's existing full-inventory checkpoint reader, without inventing demo versions
-or charges. Keep `manifest.sha256`
-independently. `production-drain.json` is a separate source-cut evidence sidecar;
-it is not itself a T18 restore-owner receipt. The existing T18 coordinator,
-checkpoint validation, owner receipts and isolated source/target protocol remain
-unchanged. Optional `--hirouted`, `--hirouted-sha256`, `--console-assets` retain
-the original manifest's application pairing, without claiming a native rehearsal.
+coordinates. Keep `manifest.sha256` independently. Save `production-drain.json`
+with the source cut evidence. For a recovery owner receipt, use the protected
+prepared plan with the `owner-receipt` command below. Optional `--hirouted`,
+`--hirouted-sha256` and `--console-assets` bind the retained binary and console
+assets to the manifest.
 
 A normal backup can reopen only after the exact freeze owner explicitly releases
 it; the command rechecks all boot drain and the T16 lock. It refuses any current

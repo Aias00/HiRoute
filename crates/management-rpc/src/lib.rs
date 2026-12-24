@@ -84,32 +84,6 @@ pub struct InternalServices {
     pub upstream_wire: Option<upstream_wire::UpstreamWireReceiver>,
 }
 
-/// Serve the T05 generated service on an already bound socket until graceful shutdown.
-/// The TLS watcher is scoped to this future. No plaintext router is exported.
-pub async fn serve<H, F>(
-    listener: TcpListener,
-    tls: Arc<ProjectedTls>,
-    reload_interval: Duration,
-    auth: AuthBoundary,
-    handlers: H,
-    shutdown: F,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
-where
-    H: ManagementHandlers,
-    F: Future<Output = ()>,
-{
-    serve_with_internal(
-        listener,
-        tls,
-        reload_interval,
-        auth,
-        handlers,
-        InternalServices::default(),
-        shutdown,
-    )
-    .await
-}
-
 /// Optional internal evidence services share the exact TLS stream, token-review
 /// permits, request arrival/deadline stamping and process shutdown.
 pub async fn serve_with_internal<H, F>(
