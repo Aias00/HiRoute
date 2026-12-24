@@ -184,3 +184,54 @@ async fn historical_session_tombstone_blocks_projection_after_a_fresh_late_recor
     assert_eq!(row.get::<_, i64>(2), 1);
     assert_eq!(row.get::<_, i64>(3), 0);
 }
+
+/// Two concurrent producers deliver separate requests for the same session.
+/// Every committed transaction must contribute exactly once to the shared
+/// revision and leave the numeric and session projections consistent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires isolated PG16.16 and the direct Gateway usage input"]
+async fn concurrent_same_session_batches_publish_consistent_receipts() {
+    let epoch = format!("shared-session-{}", nonce());
+    let (pg, _) = fixture().await;
+    let original = records(&epoch);
+    let source = &original[0].request_id;
+    let start = project_execution_payload(&original[0].envelope)
+        .unwrap()
+        .occurred_at_ms()
+        .unwrap();
+    let ws = WorkspaceId::DEFAULT;
+    let make = |index: i64| {
+        let request = format!("shared-{index}");
+        let items =
+            observation_replay::new_request(&original, source, &request, start + 1000 * index);
+        assert!(items.len() <= 32);
+        batch(&epoch, items)
+    };
+    let count = 24;
+    let mut events = 0_i64;
+    for i in (0..count).step_by(2) {
+        let a = make(i);
+        let b = make(i + 1);
+        events += (a.records.len() + b.records.len()) as i64;
+        let (one, two) = tokio::join!(
+            pg.commit_direct_tier1_batch(ws, &epoch, &a),
+            pg.commit_direct_tier1_batch(ws, &epoch, &b),
+        );
+        assert_eq!(one.unwrap().batch_id, a.batch_id);
+        assert_eq!(two.unwrap().batch_id, b.batch_id);
+    }
+    let db = pg.get().await.unwrap();
+    let row = db.query_one(
+        "SELECT revision,
+         (SELECT count(receipt_id) FROM observation_query_request WHERE workspace=$1 AND control_epoch=$2),
+         (SELECT count(*) FROM observation_query_legacy_session WHERE workspace=$1 AND control_epoch=$2 AND facts_completeness='complete'),
+         (SELECT count(*) FROM observation_query_fact WHERE workspace=$1 AND control_epoch=$2),
+         (SELECT count(*) FROM observation_query_numeric_dirty WHERE workspace=$1 AND control_epoch=$2),
+         (SELECT count(*) FROM observation_query_numeric_version WHERE workspace=$1 AND control_epoch=$2 AND superseded_at IS NULL)
+         FROM observation_query_meta WHERE workspace=$1 AND control_epoch=$2",
+         &[&ws,&epoch],
+    ).await.unwrap();
+    for (column, expected) in [count, count, 1, events, 0, count].into_iter().enumerate() {
+        assert_eq!(row.get::<_, i64>(column), expected, "column {column}");
+    }
+}
