@@ -1,4 +1,5 @@
 use super::*;
+use bundle::{ActiveBundleMeta, validity_covers};
 use hiroute_control_protocol::{
     bundles::{MAX_CONTROL_RESPONSE_BYTES, same_version},
     v1::{
@@ -12,6 +13,57 @@ use prost::Message;
 // a first barrier. Actual variable-sized pages are checked again before commit.
 const SYNC_METADATA_RESERVE: usize = 4096;
 
+/// Proof for one immutable bundle and its versioned dependencies. This holds
+/// identifiers, digests and timestamps only, and is checked under the PG fence.
+pub(super) struct VerifiedActiveMeta {
+    active: ActiveBundleMeta,
+    material_min_expires_at_ms: u64,
+    write_hmac_validity: Option<Validity>,
+}
+
+impl VerifiedActiveMeta {
+    fn from_verified(bundle: &FrozenGatewayBundle, version: v1::BundleVersion) -> Option<Self> {
+        let write_hmac_validity = bundle.manifest.write_hmac_key.as_ref()?.validity;
+        let write = write_hmac_validity?;
+        let material_min_expires_at_ms = bundle
+            .manifest
+            .credentials
+            .iter()
+            .map(|lease| lease.validity)
+            .chain(
+                bundle
+                    .manifest
+                    .previous_read_hmac_key
+                    .iter()
+                    .map(|key| key.validity),
+            )
+            .try_fold(write.expires_at_unix_ms, |earliest_expiry, validity| {
+                let validity = validity?;
+                // The cached HMAC issuance must bound every lease's issuance,
+                // including if a later heartbeat samples an earlier time.
+                (validity.issued_at_unix_ms <= write.issued_at_unix_ms)
+                    .then_some(earliest_expiry.min(validity.expires_at_unix_ms))
+            })?;
+        Some(Self {
+            active: ActiveBundleMeta {
+                version,
+                publication_revision: bundle.publication_revision,
+                publication_digest: bundle.current_stamp.publication_digest.clone(),
+                configuration_digest: bundle.configuration_digest.clone(),
+                material_revision: bundle.material_revision,
+            },
+            material_min_expires_at_ms,
+            write_hmac_validity,
+        })
+    }
+
+    fn allows_unchanged(&self, active: &ActiveBundleMeta, now_ms: u64) -> bool {
+        self.active == *active
+            && now_ms < self.material_min_expires_at_ms
+            && validity_covers(self.write_hmac_validity.as_ref(), now_ms)
+    }
+}
+
 struct Session {
     fresh: bool,
     epoch_changed: bool,
@@ -22,6 +74,26 @@ struct Session {
     delivered: u64,
     cleared: u64,
     reset: Option<u64>,
+}
+
+impl Session {
+    fn is_unchanged(
+        &self,
+        request: &SyncConfigRequest,
+        target: &v1::BundleVersion,
+        known_confirmation: bool,
+    ) -> bool {
+        !self.fresh
+            && known_confirmation
+            && request
+                .confirmed_version
+                .as_ref()
+                .is_some_and(|version| same_version(version, target))
+            && request
+                .rejected_version
+                .as_ref()
+                .is_none_or(|version| !same_version(version, target))
+    }
 }
 
 async fn session(
@@ -164,6 +236,7 @@ impl PgGatewaySnapshots {
         let workspace = self.workspace().clone();
         let key = self.protection.clone();
         let repository = self.repository.clone();
+        let verified_active_meta = self.verified_active_meta.clone();
         self.repository.run(move|pool|async move{
             let mut client=pool.get().await.map_err(|_|unavailable("snapshot.pg.acquire"))?;let tx=client.build_transaction().isolation_level(tokio_postgres::IsolationLevel::ReadCommitted).start().await.map_err(database)?;
             super::super::records::share_workspace(&tx,&schema,workspace.as_str()).await?;
@@ -174,19 +247,49 @@ impl PgGatewaySnapshots {
             let last_contact_at_ms=repository.fence_sync_instance(&tx,&instance,request.confirmed_version.as_ref()).await?;
             let context=context::read(&tx,&schema,&workspace,&key).await?;
             let state=state::read(&tx,&schema,workspace.as_str(),&key).await?.ok_or_else(||unavailable("snapshot.workspace.uninitialized"))?;
-            let mut bundle=bundle::read_active_in(&tx,&schema,&workspace,&key,context).await?.ok_or_else(||unavailable("snapshot.bundle.needs_publish"))?;
-            if !bundle.matches_current_dependencies(){return Err(unavailable("snapshot.bundle.dependencies_changed"));}
-            let target=bundle.manifest.version.clone().ok_or_else(||corrupt("snapshot.bundle.version"))?;
+            let active = bundle::read_active_meta_in(&tx, &schema, &workspace, &context.stamp).await?;
             let mut session=session(&tx,&schema,workspace.as_str(),&state.epoch,&instance).await?;
             let known_confirmation=request.confirmed_version.as_ref().is_some_and(|version|version.control_epoch==state.epoch && ((Some(version.bundle_revision)==session.offered && Some(&version.bundle_sha256)==session.offered_digest.as_ref()) || (Some(version.bundle_revision)==session.confirmed && Some(&version.bundle_sha256)==session.confirmed_digest.as_ref())));
-            let unchanged=!session.fresh && known_confirmation && request.confirmed_version.as_ref().is_some_and(|version|same_version(version,&target)) && request.rejected_version.as_ref().is_none_or(|version|!same_version(version,&target));
-            let recovery=if let Some(previous)=request.confirmed_version.as_ref().filter(|version|version.control_epoch!=state.epoch){
+            let previous = request.confirmed_version.as_ref().filter(|version| version.control_epoch != state.epoch);
+            let cached_target = active.filter(|active| {
+                previous.is_none()
+                    && session.is_unchanged(&request, &active.version, known_confirmation)
+                    && verified_active_meta.lock().is_ok_and(|cached| {
+                        cached.as_ref().is_some_and(|meta| meta.allows_unchanged(active, now_ms))
+                    })
+                    && active.matches_stamp(&context.stamp)
+            });
+            let (target, bundle) = if let Some(active) = cached_target {
+                (active.version, None)
+            } else {
+                let full = async {
+                    let bundle = bundle::read_active_in(&tx, &schema, &workspace, &key, context)
+                        .await?.ok_or_else(|| unavailable("snapshot.bundle.needs_publish"))?;
+                    if !bundle.matches_current_dependencies() {
+                        return Err(unavailable("snapshot.bundle.dependencies_changed"));
+                    }
+                    let version = bundle.manifest.version.clone().ok_or_else(|| corrupt("snapshot.bundle.version"))?;
+                    Ok((version, bundle))
+                }.await;
+                let verified = full.as_ref().ok().and_then(|(version, bundle)| {
+                    VerifiedActiveMeta::from_verified(bundle, version.clone())
+                });
+                if let Ok(mut cached) = verified_active_meta.lock() {
+                    *cached = verified;
+                }
+                let (version, bundle) = full?;
+                (version, Some(bundle))
+            };
+            let unchanged = session.is_unchanged(&request, &target, known_confirmation);
+            let recovery=if let Some(previous)=previous {
                 let row=tx.query_one(&format!("SELECT previous_control_epoch,recovery_id,recovery_ready FROM \"{schema}\".gateway_control_epochs WHERE workspace_id=$1 AND control_epoch=$2"),&[&workspace.as_str(),&state.epoch]).await.map_err(database)?;
                 if field::<Option<String>>(&row,0)?.as_deref()!=Some(previous.control_epoch.as_str()) || !field::<bool>(&row,2)?{return Err(conflict("snapshot.recovery.unproven"));}
                 let recovery_id=field::<Option<String>>(&row,1)?.filter(|id|!id.is_empty()).ok_or_else(||conflict("snapshot.recovery.unproven"))?;
                 Some(RecoveryTransition{previous_control_epoch:previous.control_epoch.clone(),next_control_epoch:state.epoch.clone(),recovery_id})
             }else{None};
-            if !bundle.has_live_material(now_ms){return Err(unavailable("snapshot.bundle.material_expired"));}
+            if bundle.as_ref().is_some_and(|bundle| !bundle.has_live_material(now_ms)) {
+                return Err(unavailable("snapshot.bundle.material_expired"));
+            }
             let cleared_before=session.cleared;
             if !session.fresh && let Some(ack)=request.cleared_through.as_ref().filter(|ack|ack.control_epoch==state.epoch){
                 if ack.sequence>session.delivered{return Err(conflict("snapshot.deletion.unoffered_ack"));}
@@ -198,7 +301,9 @@ impl PgGatewaySnapshots {
             if session.cleared>cleared_before {
                 crate::compensation::production::acknowledge_sync(&tx,&schema,crate::compensation::Scope{workspace:workspace.as_str(),control_epoch:&state.epoch},&crate::compensation::Replica{pod_uid:instance.pod_uid.clone(),process_epoch:instance.process_epoch.clone()},session.cleared,session.delivered).await.map_err(|_|corrupt("snapshot.deletion.compensation_ack"))?;
             }
-            if unchanged && bundle.manifest.write_hmac_key.as_ref().and_then(|key|key.validity.as_ref()).is_none_or(|validity|now_ms<validity.issued_at_unix_ms || now_ms>=validity.expires_at_unix_ms){return Err(unavailable("snapshot.bundle.hmac_expired"));}
+            if unchanged && bundle.as_ref().is_some_and(|bundle| !validity_covers(bundle.manifest.write_hmac_key.as_ref().and_then(|key| key.validity.as_ref()), now_ms)) {
+                return Err(unavailable("snapshot.bundle.hmac_expired"));
+            }
             let page=deletion::page(&tx,&schema,workspace.as_str(),&state,deletion::PageRequest{cursor:request.deletion_cursor.as_ref(),delivered:session.delivered,fresh:session.fresh,force_reset:recovery.is_some() || session.epoch_changed || session.reset.is_some(),page_size}).await?;
             let validity = Validity { issued_at_unix_ms: now_ms, expires_at_unix_ms: expires };
             let configuration = if unchanged {
@@ -207,6 +312,7 @@ impl PgGatewaySnapshots {
                     validity: Some(validity),
                 })
             } else {
+                let mut bundle = bundle.ok_or_else(|| corrupt("snapshot.bundle.version"))?;
                 bundle.manifest.validity = Some(validity);
                 Configuration::FullBundle(bundle.manifest)
             };
@@ -264,6 +370,127 @@ fn fit_deletion_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hiroute_domain::{CanonicalDigest, GatewayPublicationRevision, RevisionSetV1};
+
+    fn lease(issued_at_unix_ms: u64, expires_at_unix_ms: u64) -> Option<Validity> {
+        Some(Validity {
+            issued_at_unix_ms,
+            expires_at_unix_ms,
+        })
+    }
+
+    fn verified_bundle() -> FrozenGatewayBundle {
+        let stamp = SnapshotStamp {
+            control_epoch: "epoch".into(),
+            configuration: RevisionSetV1 {
+                target: 1,
+                dependencies: Default::default(),
+            },
+            material_revision: 3,
+            content_capture_enabled: false,
+            upstream_capture_enabled: false,
+            upstream_capture_limits: Default::default(),
+            publication_revision: GatewayPublicationRevision::new(1).unwrap(),
+            publication_digest: CanonicalDigest::of_bytes(b"publication"),
+            active_bundle_revision: Some(4),
+            key_epoch: 2,
+            previous_key_epoch: Some(1),
+            previous_read_until_ms: Some(70),
+        };
+        FrozenGatewayBundle {
+            manifest: v1::BundleManifest {
+                version: Some(v1::BundleVersion {
+                    workspace_id: "workspace".into(),
+                    control_epoch: stamp.control_epoch.clone(),
+                    bundle_revision: stamp.active_bundle_revision.unwrap(),
+                    bundle_sha256: vec![1; 32],
+                }),
+                credentials: vec![v1::CredentialLease {
+                    validity: lease(15, 60),
+                    ..Default::default()
+                }],
+                write_hmac_key: Some(v1::HmacKey {
+                    validity: lease(20, 80),
+                    ..Default::default()
+                }),
+                previous_read_hmac_key: Some(v1::HmacKey {
+                    validity: lease(10, 70),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            publication_revision: stamp.publication_revision,
+            configuration_digest: CanonicalDigest::of(&stamp.configuration).unwrap(),
+            material_revision: stamp.material_revision,
+            current_stamp: stamp,
+        }
+    }
+
+    #[test]
+    fn verified_active_cache_requires_the_exact_row_and_stamp() {
+        let bundle = verified_bundle();
+        let version = bundle.manifest.version.clone().unwrap();
+        let meta = || VerifiedActiveMeta::from_verified(&bundle, version.clone()).unwrap();
+        let cached = meta();
+        let mut fresh = meta().active;
+        assert!(cached.allows_unchanged(&fresh, 20));
+        assert!(fresh.matches_stamp(&bundle.current_stamp));
+
+        let changes: [fn(&mut ActiveBundleMeta); 8] = [
+            |row| row.version.workspace_id = "another".into(),
+            |row| row.version.control_epoch = "next-epoch".into(),
+            |row| row.version.bundle_revision += 1,
+            |row| row.version.bundle_sha256[0] ^= 1,
+            |row| row.publication_revision = GatewayPublicationRevision::new(2).unwrap(),
+            |row| row.publication_digest = CanonicalDigest::of_bytes(b"new publication"),
+            |row| row.configuration_digest = CanonicalDigest::of_bytes(b"new configuration"),
+            |row| row.material_revision += 1,
+        ];
+        for change in changes {
+            change(&mut fresh);
+            assert!(!cached.allows_unchanged(&fresh, 20));
+            fresh = meta().active;
+        }
+
+        let mut stamp = bundle.current_stamp.clone();
+        stamp.material_revision += 1;
+        assert!(!fresh.matches_stamp(&stamp));
+        stamp.material_revision -= 1;
+        stamp.configuration.target += 1;
+        assert!(!fresh.matches_stamp(&stamp));
+    }
+
+    #[test]
+    fn verified_active_cache_respects_all_material_validity_windows() {
+        let mut bundle = verified_bundle();
+        let version = bundle.manifest.version.clone().unwrap();
+        let cached = VerifiedActiveMeta::from_verified(&bundle, version.clone()).unwrap();
+        assert!(!cached.allows_unchanged(&cached.active, 19));
+        assert!(cached.allows_unchanged(&cached.active, 20));
+        assert!(cached.allows_unchanged(&cached.active, 59));
+        assert!(!cached.allows_unchanged(&cached.active, 60));
+
+        bundle.manifest.credentials.clear();
+        let cached = VerifiedActiveMeta::from_verified(&bundle, version.clone()).unwrap();
+        assert!(cached.allows_unchanged(&cached.active, 69));
+        assert!(!cached.allows_unchanged(&cached.active, 70));
+
+        bundle.manifest.previous_read_hmac_key = None;
+        let mut cached = VerifiedActiveMeta::from_verified(&bundle, version.clone()).unwrap();
+        assert_eq!(cached.material_min_expires_at_ms, 80);
+        // Test the HMAC check independently of the shared expiry bound.
+        cached.material_min_expires_at_ms = 100;
+        assert!(cached.allows_unchanged(&cached.active, 79));
+        assert!(!cached.allows_unchanged(&cached.active, 80));
+        cached.write_hmac_validity = None;
+        assert!(!cached.allows_unchanged(&cached.active, 20));
+
+        bundle.manifest.credentials.push(v1::CredentialLease {
+            validity: lease(21, 60),
+            ..Default::default()
+        });
+        assert!(VerifiedActiveMeta::from_verified(&bundle, version).is_none());
+    }
 
     #[test]
     fn sync_budget_counts_full_envelope_and_reserves_metadata() {

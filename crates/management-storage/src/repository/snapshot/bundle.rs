@@ -12,6 +12,7 @@ use hiroute_domain::{
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+use tokio_postgres::Row;
 
 pub struct FrozenGatewayBundle {
     pub manifest: BundleManifest,
@@ -42,9 +43,7 @@ impl FrozenGatewayBundle {
     }
 
     pub fn has_live_material(&self, now: u64) -> bool {
-        let live = |value: Option<&Validity>| {
-            value.is_some_and(|v| v.issued_at_unix_ms <= now && now < v.expires_at_unix_ms)
-        };
+        let live = |value| validity_covers(value, now);
         self.manifest
             .write_hmac_key
             .as_ref()
@@ -60,6 +59,89 @@ impl FrozenGatewayBundle {
                 .iter()
                 .all(|k| live(k.validity.as_ref()))
     }
+}
+
+pub(super) fn validity_covers(validity: Option<&Validity>, now_ms: u64) -> bool {
+    validity.is_some_and(|v| v.issued_at_unix_ms <= now_ms && now_ms < v.expires_at_unix_ms)
+}
+
+#[derive(PartialEq)]
+pub(super) struct ActiveBundleMeta {
+    pub version: BundleVersion,
+    pub publication_revision: hiroute_domain::GatewayPublicationRevision,
+    pub publication_digest: CanonicalDigest,
+    pub configuration_digest: CanonicalDigest,
+    pub material_revision: u64,
+}
+
+impl ActiveBundleMeta {
+    fn from_row(
+        row: &Row,
+        workspace: &hiroute_domain::WorkspaceId,
+        stamp: &SnapshotStamp,
+        active: u64,
+    ) -> PortResult<Option<Self>> {
+        if number(field(row, 0)?)? != stamp.publication_revision.get()
+            || field::<String>(row, 1)? != stamp.publication_digest.as_str()
+        {
+            return Ok(None);
+        }
+        let configuration_digest = digest(&field::<String>(row, 2)?)?;
+        let material_revision = unsigned(field(row, 3)?)?;
+        Ok(Some(Self {
+            version: BundleVersion {
+                workspace_id: workspace.to_string(),
+                control_epoch: stamp.control_epoch.clone(),
+                bundle_revision: active,
+                bundle_sha256: field(row, 4)?,
+            },
+            publication_revision: stamp.publication_revision,
+            publication_digest: stamp.publication_digest.clone(),
+            configuration_digest,
+            material_revision,
+        }))
+    }
+
+    pub fn matches_stamp(&self, stamp: &SnapshotStamp) -> bool {
+        self.version.control_epoch == stamp.control_epoch
+            && Some(self.version.bundle_revision) == stamp.active_bundle_revision
+            && self.publication_revision == stamp.publication_revision
+            && self.publication_digest == stamp.publication_digest
+            && self.material_revision == stamp.material_revision
+            && CanonicalDigest::of(&stamp.configuration)
+                .is_ok_and(|digest| digest == self.configuration_digest)
+    }
+}
+
+async fn active_row<C: GenericClient + Sync>(
+    db: &C,
+    schema: &str,
+    workspace: &hiroute_domain::WorkspaceId,
+    stamp: &SnapshotStamp,
+    include_ciphertext: bool,
+) -> PortResult<Option<(u64, Row)>> {
+    let Some(active) = stamp.active_bundle_revision else {
+        return Ok(None);
+    };
+    let encrypted_columns = if include_ciphertext {
+        ",nonce,ciphertext"
+    } else {
+        ""
+    };
+    let row = db.query_opt(&format!("SELECT publication_revision::text,publication_digest,configuration_digest,material_revision,bundle_sha256{encrypted_columns} FROM \"{schema}\".gateway_bundle_versions WHERE workspace_id=$1 AND control_epoch=$2 AND bundle_revision=$3::text::numeric"),&[&workspace.as_str(),&stamp.control_epoch,&active.to_string()]).await.map_err(database)?.ok_or_else(||corrupt("snapshot.bundle.active_missing"))?;
+    Ok(Some((active, row)))
+}
+
+pub(super) async fn read_active_meta_in<C: GenericClient + Sync>(
+    db: &C,
+    schema: &str,
+    workspace: &hiroute_domain::WorkspaceId,
+    stamp: &SnapshotStamp,
+) -> PortResult<Option<ActiveBundleMeta>> {
+    let Some((active, row)) = active_row(db, schema, workspace, stamp, false).await? else {
+        return Ok(None);
+    };
+    ActiveBundleMeta::from_row(&row, workspace, stamp, active)
 }
 
 fn references(manifest: &BundleManifest) -> BTreeSet<(String, String, u64)> {
@@ -367,7 +449,7 @@ impl PgGatewaySnapshots {
         let schema = self.repository.schema().to_owned();
         let workspace = self.workspace().clone();
         let key = self.protection.clone();
-        self.repository.run(move |pool| async move {
+        let result = self.repository.run(move |pool| async move {
             let mut client = pool
                 .get()
                 .await
@@ -383,7 +465,14 @@ impl PgGatewaySnapshots {
             let result = read_active_in(&tx, &schema, &workspace, &key, context).await?;
             tx.commit().await.map_err(database)?;
             Ok(result)
-        })
+        });
+        // A failed full read invalidates any earlier verification in this process.
+        if !matches!(&result, Ok(Some(_)))
+            && let Ok(mut cached) = self.verified_active_meta.lock()
+        {
+            *cached = None;
+        }
+        result
     }
 }
 
@@ -394,34 +483,22 @@ pub(super) async fn read_active_in<C: GenericClient + Sync>(
     key: &SnapshotProtectionKey,
     context: SnapshotReadContext,
 ) -> PortResult<Option<FrozenGatewayBundle>> {
-    let Some(active) = context.stamp.active_bundle_revision else {
+    let Some((active, row)) = active_row(db, schema, workspace, &context.stamp, true).await? else {
         return Ok(None);
     };
-    let row=db.query_opt(&format!("SELECT publication_revision::text,publication_digest,configuration_digest,material_revision,bundle_sha256,nonce,ciphertext FROM \"{schema}\".gateway_bundle_versions WHERE workspace_id=$1 AND control_epoch=$2 AND bundle_revision=$3::text::numeric"),&[&workspace.as_str(),&context.stamp.control_epoch,&active.to_string()]).await.map_err(database)?.ok_or_else(||corrupt("snapshot.bundle.active_missing"))?;
-    if number(field(&row, 0)?)? != context.stamp.publication_revision.get()
-        || field::<String>(&row, 1)? != context.stamp.publication_digest.as_str()
-    {
+    let Some(meta) = ActiveBundleMeta::from_row(&row, workspace, &context.stamp, active)? else {
         return Ok(None);
-    }
-    let configuration_digest = digest(&field::<String>(&row, 2)?)?;
-    let material_revision = unsigned(field(&row, 3)?)?;
-    let sha: Vec<u8> = field(&row, 4)?;
-    let version = BundleVersion {
-        workspace_id: workspace.to_string(),
-        control_epoch: context.stamp.control_epoch.clone(),
-        bundle_revision: active,
-        bundle_sha256: sha,
     };
     let mut decoded = stored::Scope {
         schema,
         key,
-        publication: context.stamp.publication_digest.as_str(),
-        configuration: configuration_digest.as_str(),
-        material: material_revision,
+        publication: meta.publication_digest.as_str(),
+        configuration: meta.configuration_digest.as_str(),
+        material: meta.material_revision,
     }
     .open(
         db,
-        &version,
+        &meta.version,
         &field::<Vec<u8>>(&row, 5)?,
         &field::<Vec<u8>>(&row, 6)?,
     )
@@ -445,9 +522,9 @@ pub(super) async fn read_active_in<C: GenericClient + Sync>(
     verify_references(db, schema, workspace.as_str(), key, &manifest).await?;
     Ok(Some(FrozenGatewayBundle {
         manifest,
-        publication_revision: context.stamp.publication_revision,
-        configuration_digest,
-        material_revision,
+        publication_revision: meta.publication_revision,
+        configuration_digest: meta.configuration_digest,
+        material_revision: meta.material_revision,
         current_stamp: context.stamp,
     }))
 }

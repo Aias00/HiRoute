@@ -115,4 +115,30 @@ fn real_pg_sync_pods_share_workspace_fence_and_keep_per_name_and_writer_exclusio
         assert!(writer_wait && writer_still_blocks);
         assert!(matches!(reply.configuration, Some(Configuration::Unchanged(_))));
     });
+
+    fixture.runtime().block_on(async {
+        let pool = PgPool::open(fixture.config("migrate")).await.unwrap();
+        let mut client = pool.get().await.unwrap();
+        let tx = client.transaction().await.unwrap();
+        tx.batch_execute("LOCK TABLE hiroute.gateway_bundle_materials IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        // A warm heartbeat should complete even when the full verification
+        // query would block. Release the lock before joining a timed-out call.
+        let mut heartbeat =
+            tokio::task::spawn_blocking(move || store.sync_reply(&a, "pod-uid", 1400, 500, 2));
+        let result = tokio::time::timeout(Duration::from_secs(2), &mut heartbeat).await;
+        tx.rollback().await.unwrap();
+        let reply = match result {
+            Ok(reply) => reply.unwrap().unwrap(),
+            Err(_) => {
+                let _ = heartbeat.await;
+                panic!("warm SyncConfig waited on the bundle material links");
+            }
+        };
+        assert!(matches!(
+            reply.configuration,
+            Some(Configuration::Unchanged(_))
+        ));
+    });
 }

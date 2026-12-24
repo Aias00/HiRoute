@@ -27,11 +27,13 @@ pub use tier2::Tier2ContentAuthority;
 
 use super::{PgControlRepository, sql::*};
 use hiroute_domain::PortResult;
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
 pub struct PgGatewaySnapshots {
     pub(super) repository: PgControlRepository,
     pub(super) protection: SnapshotProtectionKey,
+    verified_active_meta: Arc<Mutex<Option<sync::VerifiedActiveMeta>>>,
 }
 
 impl PgGatewaySnapshots {
@@ -52,6 +54,7 @@ impl PgGatewaySnapshots {
         Ok(Self {
             repository,
             protection,
+            verified_active_meta: Arc::default(),
         })
     }
 
