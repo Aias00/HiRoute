@@ -291,6 +291,14 @@ quality, native graph and numeric projections take a single ordered turn under
 Larger reports take the exclusive path to bound advisory lock use. These are
 internal lock modes. The tables, payload format and ACK boundary are unchanged.
 
+Within a stream, the writer groups up to 32 events per SQL operation. It
+checks event identities in bulk and verifies skipped inserts against the exact
+record or its retained digest. If a session deletion covers an incoming event,
+the writer checks execution facts in order so a late event can retire earlier
+records in that transaction. Projections reuse existing safe facts and fill gaps
+from raw history after checking session deletions. Billing still uses the full
+retained history.
+
 A PG transaction commits every received record, including records after a missing
 sequence, and projects them without waiting for an unavailable prefix. Scoped event
 IDs and stored payload digests make identical retries idempotent; conflicting
@@ -729,6 +737,12 @@ background compaction. The receiver retains original feedback and replay evidenc
 across conversion. The operations guide gives the migration order and database
 queries for backlog and physical allocation. [PostgreSQL Tier 2 receipt storage](../crates/management-storage/src/observation_query/tier2/README.md#postgresql-tier-2-receipt-storage)
 
+The scheduled worker checks for work before taking the exclusive deletion
+fence. If writers hold the fence, the worker yields and retries. After 60 seconds
+of continuous contention it queues a blocking pass to prevent starvation.
+Explicit deletion still waits for the fence. The worker rechecks eligibility
+inside the locked transaction before making changes.
+
 Each maintenance pass retires up to 64 expired request details and processes
 capture expiry for up to 64 requests in the current epoch. The recovery sweep
 uses a separate detail budget and rotates capture cleanup across authorized
@@ -841,7 +855,9 @@ local ownership/runtime directories and the existing mutation-writer contract.
 使用同键。epoch 来自 T07 的 PG 持久状态，保护根来自原 SyncConfig 配置；不复用
 Gateway HMAC，也不允许手填 epoch。PG 只保存分域校验凭据，错误密钥或挂载在监听
 启动前拒绝；恢复正确挂载后可重开，不清空或重建数据来适配错误密钥。迁移身份预装
-schema，运行身份只做查询和有界后台保留清理；退出先停止维护，再释放数据库运行时。
+schema，运行身份只做查询和有界后台保留清理。定时维护先检查是否有待处理工作，
+遇到上报写入占用删除围栏时先让步，持续争用满 60 秒后排队执行。显式删除仍等待围栏。
+退出时先停止维护，再释放数据库运行时。
 
 
 ## Gateway instance registry
