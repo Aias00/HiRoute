@@ -1,4 +1,4 @@
-//! Shared management transport. Every RPC reopens projected credential paths.
+//! Shared management transport with metadata-validated projected credentials.
 
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -8,13 +8,16 @@ use std::time::Duration;
 use hiroute_control_protocol::bundles::MAX_CONTROL_RESPONSE_BYTES;
 use hiroute_control_protocol::v1::gateway_control_client::GatewayControlClient;
 use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
-use tokio::sync::Mutex;
+use tokio::sync::RwLock;
 use tonic::Request;
 use tonic::metadata::{Ascii, MetadataValue};
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
 use zeroize::Zeroizing;
 
 use super::ControlPlaneOrigin;
+
+mod credentials;
+use credentials::{CachedToken, CredentialStamp};
 
 /// Clones share one connection, including with other management RPC producers.
 /// Call `prepare` immediately before each RPC and retain its client for that call.
@@ -29,12 +32,14 @@ struct ManagementTransport {
     ca_path: PathBuf,
     token_path: PathBuf,
     timeout: Duration,
-    connection: Mutex<Option<TrustedConnection>>,
+    connection: RwLock<Option<TrustedConnection>>,
 }
 
 struct TrustedConnection {
     ca_bundle: Vec<u8>,
     channel: Channel,
+    ca_stamp: Option<CredentialStamp>,
+    token: Option<CachedToken>,
 }
 
 /// Bounded diagnostics omit credential contents and transport error payloads.
@@ -89,7 +94,7 @@ impl ManagementChannel {
                 ca_path,
                 token_path,
                 timeout,
-                connection: Mutex::new(None),
+                connection: RwLock::new(None),
             }),
         })
     }
@@ -99,7 +104,7 @@ impl ManagementChannel {
         self.inner.timeout.saturating_mul(2)
     }
 
-    /// Reopens both files so projected-volume symlink replacement is visible.
+    /// Checks both paths so projected-volume symlink replacement is visible.
     /// The entire CA bundle replaces the previous trust set on any byte change.
     pub async fn prepare<T>(
         &self,
@@ -123,48 +128,96 @@ impl ManagementChannel {
         &self,
         message: T,
     ) -> Result<(Channel, Request<T>), ManagementChannelError> {
-        // Serialize file reads with replacement of the cached channel. A delayed
-        // concurrent reader must never restore an earlier trust generation.
-        let mut connection = self.inner.connection.lock().await;
-        let ca_bundle = match tokio::fs::read(&self.inner.ca_path).await {
-            Ok(ca_bundle) => ca_bundle,
+        let (ca_stamp, token_stamp) = tokio::join!(
+            CredentialStamp::read(&self.inner.ca_path),
+            CredentialStamp::read(&self.inner.token_path),
+        );
+        if let (Ok(ca_stamp), Ok(token_stamp)) = (&ca_stamp, &token_stamp) {
+            let connection = self.inner.connection.read().await;
+            if let Some(cached) = connection.as_ref()
+                && cached.ca_stamp.as_ref() == Some(ca_stamp)
+                && let Some(token) = cached.token.as_ref()
+                && token.stamp == *token_stamp
+            {
+                return Ok((
+                    cached.channel.clone(),
+                    self.request(message, token_metadata(&token.bytes)?),
+                ));
+            }
+        }
+
+        // Only a changed credential needs exclusive access. Recheck metadata
+        // after acquiring it so a delayed reader cannot restore older trust.
+        let mut connection = self.inner.connection.write().await;
+        let ca_stamp = match CredentialStamp::read(&self.inner.ca_path).await {
+            Ok(stamp) => stamp,
             Err(_) => {
                 *connection = None;
                 return Err(ManagementChannelError::TrustBundleRead);
             }
         };
-        let trust_changed = connection
+        if connection
             .as_ref()
-            .is_none_or(|cached| cached.ca_bundle != ca_bundle);
-        if trust_changed {
-            // Retiring old roots also retires their live HTTP/2 connection before
-            // validating the replacement, including an invalid replacement.
-            *connection = None;
-            let channel = self
-                .endpoint(&ca_bundle)?
-                .connect()
-                .await
-                .map_err(|_| ManagementChannelError::Connect)?;
-            *connection = Some(TrustedConnection { ca_bundle, channel });
+            .is_none_or(|cached| cached.ca_stamp.as_ref() != Some(&ca_stamp))
+        {
+            let ca_bundle = match tokio::fs::read(&self.inner.ca_path).await {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    *connection = None;
+                    return Err(ManagementChannelError::TrustBundleRead);
+                }
+            };
+            if connection
+                .as_ref()
+                .is_none_or(|cached| cached.ca_bundle != ca_bundle)
+            {
+                // Retire the old connection before validating replacement roots.
+                *connection = None;
+                let channel = self
+                    .endpoint(&ca_bundle)?
+                    .connect()
+                    .await
+                    .map_err(|_| ManagementChannelError::Connect)?;
+                *connection = Some(TrustedConnection {
+                    ca_bundle,
+                    channel,
+                    ca_stamp: None,
+                    token: None,
+                });
+            }
+            connection.as_mut().expect("connected above").ca_stamp = Some(ca_stamp);
         }
-        let token = Zeroizing::new(
-            tokio::fs::read_to_string(&self.inner.token_path)
-                .await
-                .map_err(|_| ManagementChannelError::TokenRead)?,
-        );
-        let authorization = token_metadata(&token)?;
-        let channel = connection
+        let cached = connection.as_mut().expect("connected above");
+        let token_stamp = CredentialStamp::read(&self.inner.token_path)
+            .await
+            .map_err(|_| ManagementChannelError::TokenRead)?;
+        if cached
+            .token
             .as_ref()
-            .expect("connected above")
-            .channel
-            .clone();
-        drop(connection);
+            .is_none_or(|token| token.stamp != token_stamp)
+        {
+            let bytes = Zeroizing::new(
+                tokio::fs::read_to_string(&self.inner.token_path)
+                    .await
+                    .map_err(|_| ManagementChannelError::TokenRead)?,
+            );
+            token_metadata(&bytes)?;
+            cached.token = Some(CachedToken {
+                stamp: token_stamp,
+                bytes: Arc::new(bytes),
+            });
+        }
+        let authorization = token_metadata(&cached.token.as_ref().expect("loaded above").bytes)?;
+        Ok((cached.channel.clone(), self.request(message, authorization)))
+    }
+
+    fn request<T>(&self, message: T, authorization: MetadataValue<Ascii>) -> Request<T> {
         let mut request = Request::new(message);
         request
             .metadata_mut()
             .insert("authorization", authorization);
         request.set_timeout(self.inner.timeout);
-        Ok((channel, request))
+        request
     }
 
     fn endpoint(&self, ca_bundle: &[u8]) -> Result<Endpoint, ManagementChannelError> {
@@ -213,6 +266,9 @@ fn token_metadata(token: &str) -> Result<MetadataValue<Ascii>, ManagementChannel
     metadata.set_sensitive(true);
     Ok(metadata)
 }
+
+#[cfg(test)]
+mod cache_tests;
 
 #[cfg(test)]
 mod tests {

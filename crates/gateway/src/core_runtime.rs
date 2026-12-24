@@ -94,7 +94,6 @@ pub struct ProductionGatewayRuntime {
     agent_turn_history: Arc<AgentTurnHistoryStore>,
     replay: Arc<OnceLock<Option<ReplayManager>>>,
     mirror_gate: Option<Arc<local_mirrors::MirrorGate>>,
-    shared_mirrors_enabled: bool,
     readiness_requires_publication: bool,
     executable_sha256: Option<Arc<str>>,
     capture_observation_content: bool,
@@ -225,7 +224,6 @@ impl ProductionGatewayRuntime {
             agent_turn_history: Arc::new(AgentTurnHistoryStore::default()),
             replay: Arc::new(replay),
             mirror_gate: None,
-            shared_mirrors_enabled: true,
             readiness_requires_publication,
             executable_sha256: None,
             capture_observation_content: true,
@@ -353,6 +351,16 @@ impl ProductionGatewayRuntime {
         &self,
         session: &mut dyn GatewaySession,
         request: GatewayRequestHead,
+    ) -> Result<SessionReuse, TransportError> {
+        self.process_request_with_mirrors(session, request, true)
+            .await
+    }
+
+    async fn process_request_with_mirrors(
+        &self,
+        session: &mut dyn GatewaySession,
+        request: GatewayRequestHead,
+        shared_mirrors_enabled: bool,
     ) -> Result<SessionReuse, TransportError> {
         let path = request
             .path_and_query
@@ -572,9 +580,10 @@ impl ProductionGatewayRuntime {
         };
         let run_diagnostics = authenticated.run_diagnostics();
         drop(authenticated);
+        let runtime = local_mirrors::RequestRuntime::new(self, shared_mirrors_enabled);
         super::dispatch::with_run_diagnostics(
             run_diagnostics,
-            self.process_authorized(
+            runtime.process_authorized(
                 session,
                 Box::new(request),
                 protocol,
@@ -589,7 +598,7 @@ impl ProductionGatewayRuntime {
     }
 }
 
-impl ProductionGatewayRuntime {
+impl local_mirrors::RequestRuntime<'_> {
     #[allow(clippy::too_many_arguments)] // The frozen ingress boundary is intentionally explicit.
     fn process_authorized<'a>(
         &'a self,
@@ -855,7 +864,7 @@ impl ProductionGatewayRuntime {
                 native_user_unavailable,
                 retry_setup,
             } = crate::context_hold::shared_runtime::prepare_context(
-                &self.context_holds,
+                self.context_holds(),
                 &authorized.request_snapshot().map_or_else(
                     || self.observation.correlation_key(),
                     |snapshot| snapshot.correlation_key(),
@@ -945,7 +954,7 @@ impl ProductionGatewayRuntime {
                     .await;
                 };
                 let capture_scope = self
-                    .context_holds
+                    .context_holds()
                     .digest_key_for_request(&authorized)
                     .and_then(|key| {
                         decision_history::CaptureScope::authorized(
@@ -1108,11 +1117,11 @@ impl ProductionGatewayRuntime {
                             )
                         })
                     })
-                    .and_then(|prepared| self.context_holds.commit(prepared, Instant::now()))
+                    .and_then(|prepared| self.context_holds().commit(prepared, Instant::now()))
                     .map(Box::new);
                 if let Some(ticket) = hold_ticket.as_mut() {
                     crate::context_hold::shared_runtime::publish_checkpoint(
-                        &self.context_holds,
+                        self.context_holds(),
                         ticket,
                     )
                     .await;
@@ -1146,8 +1155,8 @@ impl ProductionGatewayRuntime {
             drop(routing_view);
             set_phase(LocalPhase::Prepare);
             let reasoning = crate::responses_reasoning::ResponsesReasoningReplay::prepare(
-                &self.responses_reasoning,
-                &self.context_holds,
+                || self.responses_reasoning(),
+                self.context_holds(),
                 &authorized,
                 &identity,
                 &canonical_request,
@@ -1241,7 +1250,7 @@ impl ProductionGatewayRuntime {
                 if let Some(guard) = agent_turn_guard.as_ref() {
                     guard.withhold_pending_affinity(&mut hold_ticket, &mut planner_input);
                     request_observation.bind_agent_turn_output(
-                        Arc::clone(&self.agent_turn_history),
+                        Arc::clone(self.agent_turn_history()),
                         guard.ticket().clone(),
                     );
                 }
@@ -1594,7 +1603,7 @@ impl ProductionGatewayRuntime {
                 && let Some(guard) = agent_turn_guard.as_mut()
             {
                 guard.tool_handoff = self
-                    .agent_turn_history
+                    .agent_turn_history()
                     .register_tool_handoff(guard.ticket());
             }
             let active_continuation =
@@ -1633,7 +1642,7 @@ impl ProductionGatewayRuntime {
             }
             let route_context = ProductionRouteContext {
                 ingress: protocol,
-                context_holds: Arc::clone(&self.context_holds),
+                context_holds: Arc::clone(self.context_holds()),
                 switch_fallback,
                 reasoning_cleanup,
                 admission_preparation_failure,
@@ -1735,11 +1744,14 @@ impl ProductionGatewayRuntime {
                 && let Some(ticket) = ordered_hold_output.as_ref()
             {
                 if let Some(evidence) = request_observation.finish_hold_response().await {
-                    self.context_holds
-                        .record_delivered_response(ticket, evidence, Instant::now());
+                    self.context_holds().record_delivered_response(
+                        ticket,
+                        evidence,
+                        Instant::now(),
+                    );
                 }
                 crate::context_hold::shared_runtime::publish_completion(
-                    &self.context_holds,
+                    self.context_holds(),
                     ticket,
                 );
             }
@@ -1797,7 +1809,7 @@ impl ProductionGatewayRuntime {
                 if guard
                     .finish_deferred_decision(planner_input.classification_decision.as_ref())
                     .is_ok()
-                    && let Ok(completed) = self.agent_turn_history.finish_request(
+                    && let Ok(completed) = self.agent_turn_history().finish_request(
                         guard.ticket(),
                         request_observation.metadata().request_id.clone(),
                         status,

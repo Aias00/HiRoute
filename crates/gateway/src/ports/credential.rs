@@ -256,6 +256,7 @@ impl CredentialLease {
             Arc::clone(authority),
             scope.clone(),
             authority.reservation_id(self.key_id())?,
+            estimate.cloned(),
         )?;
         let reservation = match authority
             .reserve(&guard.id, self.key_id(), self.generation(), estimate, scope)

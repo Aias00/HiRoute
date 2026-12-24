@@ -91,62 +91,24 @@ pub(super) fn batch_id(workspace: &str, epoch: &str, records: &[UsageRecord]) ->
     digest.update(b"\0");
     digest.update(epoch.as_bytes());
     digest.update(b"\0");
+    let mut encoded = Vec::new();
     for record in records {
-        let encoded = encode(record);
+        hiroute_control_protocol::bundles::encode_usage_record_into(record, &mut encoded);
         digest.update((encoded.len() as u64).to_be_bytes());
-        digest.update(encoded);
+        digest.update(&encoded);
     }
     format!("{:x}", digest.finalize())
 }
 
-/// Deterministic proto3 encoding of the frozen UsageRecord wire message. Fields
-/// follow control.proto tag order, including omission of default scalar values.
+pub(super) fn wire_len(record: &UsageRecord) -> usize {
+    hiroute_control_protocol::bundles::usage_record_encoded_len(record)
+}
+
+#[cfg(test)]
 pub(super) fn encode(record: &UsageRecord) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    field(1, record.producer_epoch.as_bytes(), &mut bytes);
-    scalar(2, record.stream as u64, &mut bytes);
-    scalar(3, record.sequence, &mut bytes);
-    field(4, record.event_id.as_bytes(), &mut bytes);
-    field(5, record.request_id.as_bytes(), &mut bytes);
-    if let Some(version) = &record.bundle_version {
-        let mut bundle = Vec::new();
-        field(1, version.workspace_id.as_bytes(), &mut bundle);
-        field(2, version.control_epoch.as_bytes(), &mut bundle);
-        scalar(3, version.bundle_revision, &mut bundle);
-        field(4, &version.bundle_sha256, &mut bundle);
-        varint(6 << 3 | 2, &mut bytes);
-        varint(bundle.len() as u64, &mut bytes);
-        bytes.extend_from_slice(&bundle);
-    }
-    field(7, record.envelope_schema.as_bytes(), &mut bytes);
-    field(8, &record.envelope, &mut bytes);
-    field(9, &record.envelope_sha256, &mut bytes);
-    bytes
-}
-
-fn field(tag: u64, value: &[u8], output: &mut Vec<u8>) {
-    if value.is_empty() {
-        return;
-    }
-    varint(tag << 3 | 2, output);
-    varint(value.len() as u64, output);
-    output.extend_from_slice(value);
-}
-
-fn scalar(tag: u64, value: u64, output: &mut Vec<u8>) {
-    if value == 0 {
-        return;
-    }
-    varint(tag << 3, output);
-    varint(value, output);
-}
-
-fn varint(mut value: u64, output: &mut Vec<u8>) {
-    while value >= 128 {
-        output.push((value as u8 & 127) | 128);
-        value >>= 7;
-    }
-    output.push(value as u8);
+    let mut output = Vec::new();
+    hiroute_control_protocol::bundles::encode_usage_record_into(record, &mut output);
+    output
 }
 
 /// Retained heap payload accounting, independent of protobuf wire limits.

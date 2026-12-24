@@ -200,7 +200,7 @@ impl DirectUsageBuffer {
         };
         let workspace = version.workspace_id.clone();
         let epoch = version.control_epoch.clone();
-        let wire_bytes = record::encode(&usage).len();
+        let wire_bytes = record::wire_len(&usage);
         let heap_bytes = record::heap_bytes(&usage);
         let batch_memory = batch_header_bytes(&workspace, &epoch)
             .saturating_add(std::mem::size_of::<UsageRecord>())

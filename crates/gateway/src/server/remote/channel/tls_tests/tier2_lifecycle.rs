@@ -103,9 +103,11 @@ async fn managed_tier2_retries_announcement_without_capture_and_stops_with_liste
         Duration::from_secs(5),
     )
     .unwrap();
-    *management.inner.connection.lock().await = Some(TrustedConnection {
+    *management.inner.connection.write().await = Some(TrustedConnection {
         ca_bundle: root.pem(),
         channel: connection.channel.clone(),
+        ca_stamp: None,
+        token: None,
     });
     *connection.expected_token.lock().unwrap() = Some("Bearer projected-v1".into());
     let usage_buffer = Arc::new(DirectUsageBuffer::default());

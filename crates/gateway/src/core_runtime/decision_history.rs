@@ -1,8 +1,10 @@
 //! Optional history admission, separate from each request's routing authority.
 
+#[cfg(test)]
+use super::ProductionGatewayRuntime;
 use super::{
-    AgentTurnBegin, AgentTurnHistoryError, AgentTurnRequestGuard, PlanSnapshot,
-    ProductionGatewayRuntime, RequestObservation, model_ir, profiles,
+    AgentTurnBegin, AgentTurnHistoryError, AgentTurnRequestGuard, PlanSnapshot, RequestObservation,
+    model_ir, profiles,
 };
 use crate::agent_turn_history::{
     AgentTurnHistorySnapshot, CurrentInputPosition, TurnDecisionInputs,
@@ -45,6 +47,7 @@ pub(super) struct HistoryInput<'a> {
     pub(super) current_input_unavailable: bool,
 }
 
+#[cfg(test)]
 impl ProductionGatewayRuntime {
     #[cfg(test)]
     pub(super) fn begin_decision_history(
@@ -94,7 +97,8 @@ impl ProductionGatewayRuntime {
         use std::future::Future;
         use std::task::{Context, Poll, Waker};
 
-        let mut future = std::pin::pin!(self.begin_authorized_decision_history_after_handoff(
+        let runtime = super::local_mirrors::RequestRuntime::new(self, true);
+        let mut future = std::pin::pin!(runtime.begin_authorized_decision_history_after_handoff(
             observation,
             plan,
             capture,
@@ -110,7 +114,9 @@ impl ProductionGatewayRuntime {
         };
         result
     }
+}
 
+impl super::local_mirrors::RequestRuntime<'_> {
     pub(super) async fn begin_authorized_decision_history_after_handoff(
         &self,
         observation: &RequestObservation,
@@ -143,7 +149,7 @@ impl ProductionGatewayRuntime {
                 )
             }
             _ => match self
-                .agent_turn_history
+                .agent_turn_history()
                 .scope_key("authorized-context", &capture.scope_id)
             {
                 Ok(key) => key,
@@ -151,11 +157,11 @@ impl ProductionGatewayRuntime {
             },
         };
         let gap_key = key.clone();
-        let mut shared_history = if !self.shared_mirrors_enabled {
+        let mut shared_history = if !self.shared_mirrors_enabled() {
             None
         } else if let Some(redis) = self.ports.shared_redis.as_ref() {
             let Some(identity) = observation.shared_identity() else {
-                self.agent_turn_history.note_capture_gap(&key);
+                self.agent_turn_history().note_capture_gap(&key);
                 return Ok(DecisionHistory::detached());
             };
             let execution = crate::ports::ExecutionScope::new(
@@ -167,15 +173,15 @@ impl ProductionGatewayRuntime {
                 .await
                 .is_err()
             {
-                self.agent_turn_history.note_capture_gap(&key);
+                self.agent_turn_history().note_capture_gap(&key);
                 return Ok(DecisionHistory::detached());
             }
             let Some(lease) = self
-                .agent_turn_history
+                .agent_turn_history()
                 .checkout_shared(redis.clone(), identity.current(), &key, &execution)
                 .await
             else {
-                self.agent_turn_history.note_capture_gap(&key);
+                self.agent_turn_history().note_capture_gap(&key);
                 return Ok(DecisionHistory::detached());
             };
             Some(lease)
@@ -191,7 +197,7 @@ impl ProductionGatewayRuntime {
             let mut analyzed = if let Some(lease) = shared_history.as_ref() {
                 lease.prepare_takeover_input(request, replay, retry_setup, &fingerprint_mode)?
             } else {
-                self.agent_turn_history.prepare_scoped_request_with_mode(
+                self.agent_turn_history().prepare_scoped_request_with_mode(
                     &key,
                     request,
                     replay,
@@ -234,7 +240,7 @@ impl ProductionGatewayRuntime {
                 return Err(AgentTurnHistoryError::TurnContextUnavailable);
             }
             if let Some(handoff) = self
-                .agent_turn_history
+                .agent_turn_history()
                 .pending_tool_predecessor(&key, &plan, &analyzed, &inputs)
             {
                 // Only a uniquely matched callback can ask the predecessor to
@@ -243,7 +249,7 @@ impl ProductionGatewayRuntime {
                 let deadline = deadline.min(Instant::now() + Duration::from_secs(1));
                 let _ = tokio::time::timeout_at(deadline.into(), handoff.closed.cancelled()).await;
             }
-            self.agent_turn_history.begin_with_admission(
+            self.agent_turn_history().begin_with_admission(
                 key,
                 plan,
                 analyzed,
@@ -265,7 +271,7 @@ impl ProductionGatewayRuntime {
                 | AgentTurnHistoryError::Resource
                 | AgentTurnHistoryError::NoUserTurn,
             ) => {
-                self.agent_turn_history.note_capture_gap(&gap_key);
+                self.agent_turn_history().note_capture_gap(&gap_key);
                 return Ok(DecisionHistory::detached());
             }
         };
@@ -309,7 +315,7 @@ impl ProductionGatewayRuntime {
             }
         };
         if let Some(admission) = self
-            .agent_turn_history
+            .agent_turn_history()
             .bind_request(&ticket, observation.logical_request_id())
         {
             observation.agent_turn_admitted(&admission);
@@ -318,7 +324,7 @@ impl ProductionGatewayRuntime {
         let predecessor_input_count = ticket.proven_predecessor_message_count;
         // Sampling-only requests can prove a delivered turn, not provider affinity.
         let allow_affinity = ticket.allow_affinity && !request.native_only_for_chat_sampling;
-        let mut guard = AgentTurnRequestGuard::new(self.agent_turn_history.clone(), ticket);
+        let mut guard = AgentTurnRequestGuard::new(self.agent_turn_history().clone(), ticket);
         guard.shared_history = shared_history;
         // Affinity is subordinate to execution capture. A stale or busy cache
         // can only lose its hint, never the admitted request or its snapshot.
@@ -332,7 +338,7 @@ impl ProductionGatewayRuntime {
             && let Some(shared) = prepared.shared.clone()
             && let Some(key) = prepared.key().branch_key(&branch_digest)
         {
-            prepared.shared = Some(shared.on_branch(&self.context_holds, &key).await);
+            prepared.shared = Some(shared.on_branch(self.context_holds(), &key).await);
         }
         let mut hold_ticket = prepared_hold
             .filter(|prepared| {
@@ -347,7 +353,7 @@ impl ProductionGatewayRuntime {
                     .as_ref()
                     .is_some_and(|shared| shared.degraded)
                 {
-                    self.context_holds.commit_on_branch_degraded(
+                    self.context_holds().commit_on_branch_degraded(
                         prepared,
                         &branch_digest,
                         request,
@@ -356,7 +362,7 @@ impl ProductionGatewayRuntime {
                         Instant::now(),
                     )
                 } else {
-                    self.context_holds.commit_on_branch(
+                    self.context_holds().commit_on_branch(
                         prepared,
                         &branch_digest,
                         request,
@@ -366,7 +372,7 @@ impl ProductionGatewayRuntime {
                 }
             });
         if let Some(ticket) = hold_ticket.as_mut() {
-            crate::context_hold::shared_runtime::publish_checkpoint(&self.context_holds, ticket)
+            crate::context_hold::shared_runtime::publish_checkpoint(self.context_holds(), ticket)
                 .await;
         }
         if let Some(completed) = completed {

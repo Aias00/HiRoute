@@ -42,6 +42,210 @@ impl Submission {
     }
 }
 
+/// A batch uses only its constituent commands, preserving read-only ACLs.
+pub(super) enum Command {
+    Single(redis::Cmd),
+    Pipeline(redis::Pipeline),
+}
+
+type PendingReply = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<(Command, Reply), tokio::time::error::Elapsed>>
+            + Send,
+    >,
+>;
+
+enum Reply {
+    Command(redis::RedisResult<redis::Value>),
+    Loaded(redis::RedisResult<String>),
+}
+
+struct Operation {
+    client: Arc<SharedRedis>,
+    connection: Arc<Connection>,
+    script: Option<RedisScript>,
+    scope: ExecutionScope,
+    deadline: Instant,
+    probe: bool,
+    submitted: Submission,
+    started: bool,
+    pending: PendingReply,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+fn query(connection: &Connection, command: Command, deadline: Instant) -> PendingReply {
+    let mut multiplexed = connection.multiplexed.clone();
+    Box::pin(tokio::time::timeout_at(
+        tokio::time::Instant::from_std(deadline),
+        async move {
+            let result = match &command {
+                Command::Single(command) => command.query_async(&mut multiplexed).await,
+                Command::Pipeline(pipeline) => pipeline.query_async(&mut multiplexed).await,
+            };
+            (command, Reply::Command(result))
+        },
+    ))
+}
+
+impl Operation {
+    fn finish(&self, result: Result<redis::Value, RedisError>) -> Result<redis::Value, RedisError> {
+        match result {
+            Ok(value) => {
+                self.client.success(self.probe, &self.connection);
+                Ok(value)
+            }
+            Err(error) => {
+                if matches!(
+                    error.code,
+                    RedisErrorCode::Timeout
+                        | RedisErrorCode::Unavailable
+                        | RedisErrorCode::Tls
+                        | RedisErrorCode::Protocol
+                ) {
+                    self.client.invalidate(&self.connection);
+                }
+                self.client.failure(error);
+                Err(error)
+            }
+        }
+    }
+}
+
+impl std::future::Future for Operation {
+    type Output = Result<redis::Value, RedisError>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        use std::task::Poll;
+        let this = self.get_mut();
+        if !this.started {
+            if let Err(error) = this.scope.ensure_active() {
+                return Poll::Ready(this.finish(Err(scope_error(error, false))));
+            }
+            if this.connection.failed.load(Ordering::Acquire) {
+                return Poll::Ready(
+                    this.finish(Err(RedisError::new(RedisErrorCode::Unavailable, false))),
+                );
+            }
+            if !this.submitted.begin() {
+                return Poll::Ready(
+                    this.finish(Err(RedisError::new(RedisErrorCode::Cancelled, false))),
+                );
+            }
+            this.started = true;
+        }
+        loop {
+            let (command, reply) = match this.pending.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(_)) => {
+                    return Poll::Ready(this.finish(Err(RedisError::new(
+                        RedisErrorCode::Timeout,
+                        this.submitted.possible(),
+                    ))));
+                }
+                Poll::Ready(Ok(reply)) => reply,
+            };
+            match reply {
+                Reply::Command(Ok(value)) => return Poll::Ready(this.finish(Ok(value))),
+                Reply::Command(Err(error)) => {
+                    if error.code() != Some("NOSCRIPT") {
+                        return Poll::Ready(this.finish(Err(sdk_error(&error, true))));
+                    }
+                    // NOSCRIPT proves the business command did not execute.
+                    this.submitted.proven_unexecuted();
+                    let Some(script) = this.script.take() else {
+                        return Poll::Ready(this.finish(Err(sdk_error(&error, false))));
+                    };
+                    if let Err(error) = this.scope.ensure_active() {
+                        return Poll::Ready(this.finish(Err(scope_error(error, false))));
+                    }
+                    let mut multiplexed = this.connection.multiplexed.clone();
+                    this.script = Some(script.clone());
+                    this.pending = Box::pin(tokio::time::timeout_at(
+                        tokio::time::Instant::from_std(this.deadline),
+                        async move {
+                            let result = script.0.load_async(&mut multiplexed).await;
+                            (command, Reply::Loaded(result))
+                        },
+                    ));
+                }
+                Reply::Loaded(result) => {
+                    let hash = match result {
+                        Ok(hash) => hash,
+                        Err(error) => {
+                            return Poll::Ready(this.finish(Err(sdk_error(&error, false))));
+                        }
+                    };
+                    if this
+                        .script
+                        .as_ref()
+                        .is_none_or(|script| hash != script.hash())
+                    {
+                        return Poll::Ready(
+                            this.finish(Err(RedisError::new(RedisErrorCode::Protocol, false))),
+                        );
+                    }
+                    // Only one reload/retry is allowed for this operation.
+                    this.script = None;
+                    {
+                        let mut state = this.client.state.lock();
+                        state.script_reloads = state.script_reloads.saturating_add(1);
+                    }
+                    if let Err(error) = this.scope.ensure_active() {
+                        return Poll::Ready(this.finish(Err(scope_error(error, false))));
+                    }
+                    if !this.submitted.begin() {
+                        return Poll::Ready(
+                            this.finish(Err(RedisError::new(RedisErrorCode::Cancelled, false))),
+                        );
+                    }
+                    this.pending = query(&this.connection, command, this.deadline);
+                }
+            }
+        }
+    }
+}
+
+/// Successful calls are polled by their caller. Only an abandoned operation
+/// needs a task to retain its permit and finish its diagnostic accounting.
+struct PendingOperation {
+    operation: Option<Operation>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl std::future::Future for PendingOperation {
+    type Output = Result<redis::Value, RedisError>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = self.get_mut();
+        let result =
+            std::pin::Pin::new(this.operation.as_mut().expect("operation is pending")).poll(cx);
+        if result.is_ready() {
+            this.operation.take();
+        }
+        result
+    }
+}
+
+impl Drop for PendingOperation {
+    fn drop(&mut self) {
+        if let Some(operation) = self.operation.take() {
+            if !operation.started
+                && let Err(error) = operation.scope.ensure_active()
+            {
+                let _ = operation.finish(Err(scope_error(error, false)));
+                return;
+            }
+            self.runtime.spawn(operation);
+        }
+    }
+}
+
 impl SharedRedis {
     pub(super) async fn execute<F>(
         self: &Arc<Self>,
@@ -52,6 +256,29 @@ impl SharedRedis {
     ) -> Result<redis::Value, RedisError>
     where
         F: FnOnce() -> redis::Cmd,
+    {
+        self.execute_command(|| Command::Single(build()), script, probe, scope)
+            .await
+    }
+
+    pub(super) async fn execute_pipeline(
+        self: &Arc<Self>,
+        pipeline: redis::Pipeline,
+        scope: &ExecutionScope,
+    ) -> Result<redis::Value, RedisError> {
+        self.execute_command(|| Command::Pipeline(pipeline), None, false, scope)
+            .await
+    }
+
+    async fn execute_command<F>(
+        self: &Arc<Self>,
+        build: F,
+        script: Option<RedisScript>,
+        probe: bool,
+        scope: &ExecutionScope,
+    ) -> Result<redis::Value, RedisError>
+    where
+        F: FnOnce() -> Command,
     {
         scope
             .ensure_active()
@@ -71,128 +298,34 @@ impl SharedRedis {
             .checked_add(allowance)
             .unwrap_or(scope.deadline())
             .min(scope.deadline());
-        let submitted = Arc::new(Submission::default());
-        let worker_submitted = submitted.clone();
-        let client = self.clone();
-        let worker_scope = scope.clone();
-        // A cancelled caller drops only this join handle. The bounded worker retains its permit
-        // until the SDK drains the reply or its deadline invalidates the connection.
-        let worker = tokio::spawn(async move {
-            let _permit = permit;
-            let connection = match client.connect(&worker_scope, deadline).await {
-                Ok(connection) => connection,
-                Err(error) => {
-                    client.failure(error);
-                    return Err(error);
-                }
-            };
-            let result = tokio::time::timeout_at(
-                tokio::time::Instant::from_std(deadline),
-                client.query(
-                    &connection,
-                    &command,
-                    script.as_ref(),
-                    &worker_scope,
-                    &worker_submitted,
-                ),
-            )
-            .await
-            .unwrap_or_else(|_| {
-                Err(RedisError::new(
-                    RedisErrorCode::Timeout,
-                    worker_submitted.possible(),
-                ))
-            });
-            match result {
-                Ok(value) => {
-                    client.success(probe, &connection);
-                    Ok(value)
-                }
-                Err(error) => {
-                    if matches!(
-                        error.code,
-                        RedisErrorCode::Timeout
-                            | RedisErrorCode::Unavailable
-                            | RedisErrorCode::Tls
-                            | RedisErrorCode::Protocol
-                    ) {
-                        client.invalidate(&connection);
-                    }
-                    client.failure(error);
-                    Err(error)
-                }
-            }
-        });
-        match scope.run(worker).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(RedisError::new(
-                RedisErrorCode::Unavailable,
-                submitted.possible(),
+        let connection = self.connect(scope, deadline).await.inspect_err(|error| {
+            self.failure(*error);
+        })?;
+        let pending = query(&connection, command, deadline);
+        let mut operation = PendingOperation {
+            operation: Some(Operation {
+                client: self.clone(),
+                connection,
+                script,
+                scope: scope.clone(),
+                deadline,
+                probe,
+                submitted: Submission::default(),
+                started: false,
+                pending,
+                _permit: permit,
+            }),
+            runtime: tokio::runtime::Handle::current(),
+        };
+        match scope.run(&mut operation).await {
+            Ok(result) => result,
+            Err(error) => Err(scope_error(
+                error,
+                operation
+                    .operation
+                    .as_ref()
+                    .is_some_and(|operation| operation.submitted.cancel()),
             )),
-            Err(error) => Err(scope_error(error, submitted.cancel())),
-        }
-    }
-
-    async fn query(
-        &self,
-        connection: &Arc<Connection>,
-        command: &redis::Cmd,
-        script: Option<&RedisScript>,
-        scope: &ExecutionScope,
-        submitted: &Submission,
-    ) -> Result<redis::Value, RedisError> {
-        scope
-            .ensure_active()
-            .map_err(|error| scope_error(error, false))?;
-        if connection.failed.load(Ordering::Acquire) {
-            return Err(RedisError::new(RedisErrorCode::Unavailable, false));
-        }
-        let mut multiplexed = connection.multiplexed.clone();
-        if !submitted.begin() {
-            return Err(RedisError::new(RedisErrorCode::Cancelled, false));
-        }
-        let result = command.query_async::<redis::Value>(&mut multiplexed).await;
-        let error = match result {
-            Ok(value) => return Ok(value),
-            Err(error) => error,
-        };
-        if error.code() != Some("NOSCRIPT") {
-            return Err(sdk_error(&error, true));
-        }
-        // NOSCRIPT proves the business command did not execute. Loading only changes cache.
-        submitted.proven_unexecuted();
-        let Some(script) = script else {
-            return Err(sdk_error(&error, false));
-        };
-        scope
-            .ensure_active()
-            .map_err(|error| scope_error(error, false))?;
-        let hash = script
-            .0
-            .load_async(&mut multiplexed)
-            .await
-            .map_err(|error| sdk_error(&error, false))?;
-        if hash != script.hash() {
-            return Err(RedisError::new(RedisErrorCode::Protocol, false));
-        }
-        {
-            let mut state = self.state.lock();
-            state.script_reloads = state.script_reloads.saturating_add(1);
-        }
-        scope
-            .ensure_active()
-            .map_err(|error| scope_error(error, false))?;
-        if !submitted.begin() {
-            return Err(RedisError::new(RedisErrorCode::Cancelled, false));
-        }
-        match command.query_async::<redis::Value>(&mut multiplexed).await {
-            Ok(value) => Ok(value),
-            Err(error) => {
-                if error.code() == Some("NOSCRIPT") {
-                    submitted.proven_unexecuted();
-                }
-                Err(sdk_error(&error, true))
-            }
         }
     }
 }
@@ -206,3 +339,6 @@ pub(super) fn scope_error(error: ScopeError, submitted: bool) -> RedisError {
         submitted,
     )
 }
+
+#[cfg(test)]
+mod tests;

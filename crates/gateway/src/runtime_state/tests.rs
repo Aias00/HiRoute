@@ -15,6 +15,66 @@ fn store() -> RedisRuntimeStateStore {
 }
 
 #[test]
+fn namespace_cache_retires_the_least_recently_used_epoch_without_reusing_generations() {
+    let store = store();
+    let key = RuntimeStateKey::binding("model");
+    let oldest = store.store("oldest").unwrap();
+    let stale = oldest.local_read(&key).unwrap();
+    let retained = store.store("retained").unwrap();
+    for index in 0..MAX_NAMESPACES - 2 {
+        store.store(&format!("epoch-{index}")).unwrap();
+    }
+    assert!(Arc::ptr_eq(&retained, &store.store("retained").unwrap()));
+
+    store.store("newest").unwrap();
+    assert_eq!(store.namespaces.lock().len(), MAX_NAMESPACES);
+    assert!(oldest.local.lock().retired);
+    assert!(!retained.local.lock().retired);
+    let reopened = store.store("oldest").unwrap();
+    assert!(!Arc::ptr_eq(&oldest, &reopened));
+    assert_eq!(oldest.redis_keys(&key), reopened.redis_keys(&key));
+    assert!(reopened.local_read(&key).unwrap().generation > stale.generation);
+}
+
+#[test]
+fn local_entry_cache_evicts_oldest_and_preserves_its_active_probe_fence() {
+    let store = store().store("workspace/epoch").unwrap();
+    let oldest = RuntimeStateKey::binding("oldest");
+    let mut entry = store.local_read(&oldest).unwrap();
+    let previous_generation = entry.generation;
+    let until = Instant::now() + Duration::from_secs(30);
+    entry.probe_lease_until = Some(until);
+    store.local.lock().remember(&oldest, entry);
+
+    for index in 0..MAX_LOCAL_ENTRIES {
+        store
+            .local_read(&RuntimeStateKey::binding(format!("model-{index}")))
+            .unwrap();
+    }
+    {
+        let local = store.local.lock();
+        assert_eq!(local.entries.len(), MAX_LOCAL_ENTRIES);
+        assert_eq!(local.entry_order.len(), MAX_LOCAL_ENTRIES);
+        assert!(!local.entries.contains_key(&oldest));
+    }
+    let reopened = store.local_read(&oldest).unwrap();
+    assert!(reopened.generation > previous_generation);
+    assert_eq!(reopened.probe_lease_until, Some(until));
+    assert!(matches!(reopened.health, RuntimeHealth::CoolingDown { .. }));
+    store
+        .local
+        .lock()
+        .finish_probe(&oldest, previous_generation);
+    assert!(
+        store
+            .local_read(&oldest)
+            .unwrap()
+            .probe_lease_until
+            .is_none()
+    );
+}
+
+#[test]
 fn outage_generations_do_not_repeat_after_remote_recovery() {
     let store = store().store("workspace/epoch").unwrap();
     let key = RuntimeStateKey::binding("model");
@@ -26,8 +86,8 @@ fn outage_generations_do_not_repeat_after_remote_recovery() {
     };
     {
         let mut local = store.local.lock();
-        local.generation = next.generation - LOCAL_GENERATION;
-        local.entries.insert(key.clone(), next.clone());
+        store.generation.store(next.generation, Ordering::Relaxed);
+        local.remember(&key, next.clone());
     }
     store.remember_remote(&key, &RuntimeStateEntry::default());
     assert!(store.local_read(&key).unwrap().generation > next.generation);
@@ -91,7 +151,7 @@ fn expired_local_lease_is_hidden_without_erasing_completion_fence() {
     let key = RuntimeStateKey::binding("model");
     let mut entry = store.local_read(&key).unwrap();
     entry.probe_lease_until = Some(Instant::now() - Duration::from_secs(1));
-    store.local.lock().entries.insert(key.clone(), entry);
+    store.local.lock().remember(&key, entry);
     assert!(store.local_read(&key).unwrap().probe_lease_until.is_none());
     assert!(store.local.lock().entries[&key].probe_lease_until.is_some());
 }

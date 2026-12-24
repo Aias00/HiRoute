@@ -36,6 +36,16 @@ pub trait AsyncKeySpendAuthority: Send + Sync {
         settlement: &Settlement,
         scope: &ExecutionScope,
     ) -> PortResult<()>;
+    /// The estimate is the captured input of this guard's successful reserve.
+    async fn settle_with_estimate(
+        &self,
+        id: &str,
+        settlement: &Settlement,
+        _: Option<&KeySpendEstimateV1>,
+        scope: &ExecutionScope,
+    ) -> PortResult<()> {
+        self.settle(id, settlement, scope).await
+    }
     /// Local-only, bounded handoff. Failure keeps durable occupancy conservative.
     fn client_locator_is_durable(&self) -> bool {
         true
@@ -158,6 +168,7 @@ impl AsyncKeySpendAuthority for Local {
 pub struct KeySpendGuard {
     authority: Arc<dyn AsyncKeySpendAuthority>,
     pub(super) id: String,
+    estimate: Option<KeySpendEstimateV1>,
     scope: ExecutionScope,
     finished: AtomicBool,
     sent: AtomicBool,
@@ -169,10 +180,12 @@ impl KeySpendGuard {
         authority: Arc<dyn AsyncKeySpendAuthority>,
         scope: ExecutionScope,
         id: String,
+        estimate: Option<KeySpendEstimateV1>,
     ) -> PortResult<Self> {
         Ok(Self {
             authority,
             id,
+            estimate,
             scope,
             finished: AtomicBool::new(false),
             sent: AtomicBool::new(false),
@@ -222,7 +235,7 @@ impl KeySpendGuard {
         );
         if self
             .authority
-            .settle(&self.id, &value, &scope)
+            .settle_with_estimate(&self.id, &value, self.estimate.as_ref(), &scope)
             .await
             .is_ok()
         {
@@ -276,6 +289,7 @@ mod tests {
         mark_wait: AtomicBool,
         entered: tokio::sync::Notify,
         calls: AtomicUsize,
+        estimates: parking_lot::Mutex<Vec<Option<KeySpendEstimateV1>>>,
         cleanup: parking_lot::Mutex<Vec<(String, Settlement)>>,
     }
     #[async_trait]
@@ -315,6 +329,16 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Err(unavailable())
         }
+        async fn settle_with_estimate(
+            &self,
+            id: &str,
+            value: &Settlement,
+            estimate: Option<&KeySpendEstimateV1>,
+            scope: &ExecutionScope,
+        ) -> PortResult<()> {
+            self.estimates.lock().push(estimate.cloned());
+            self.settle(id, value, scope).await
+        }
         fn start_cleanup(&self) {}
         fn abandoned(self: Arc<Self>, id: String, value: Settlement) {
             self.cleanup.lock().push((id, value))
@@ -347,7 +371,7 @@ mod tests {
     async fn cancellation_during_mark_sent_never_assumes_the_intent_was_not_persisted() {
         let authority = Arc::new(Authority::default());
         authority.mark_wait.store(true, Ordering::SeqCst);
-        let guard = KeySpendGuard::new(authority.clone(), scope(), "locator".into()).unwrap();
+        let guard = KeySpendGuard::new(authority.clone(), scope(), "locator".into(), None).unwrap();
         let request = tokio::spawn(async move { guard.mark_sent().await });
         authority.entered.notified().await;
         request.abort();
@@ -360,7 +384,7 @@ mod tests {
     #[tokio::test]
     async fn failed_usage_ack_retains_exact_usage_for_later_cleanup_instead_of_unknown() {
         let authority = Arc::new(Authority::default());
-        let guard = KeySpendGuard::new(authority.clone(), scope(), "locator".into()).unwrap();
+        let guard = KeySpendGuard::new(authority.clone(), scope(), "locator".into(), None).unwrap();
         let usage = Settlement::Usage {
             usage: hiroute_domain::KeySpendUsageV1 {
                 input_tokens: Some(7),
@@ -374,5 +398,42 @@ mod tests {
             authority.cleanup.lock().as_slice(),
             [("locator".into(), usage)]
         );
+        assert_eq!(authority.estimates.lock().as_slice(), [None]);
+    }
+    #[tokio::test]
+    async fn key_spending_guard_keeps_the_reserved_estimate_for_settlement() {
+        let authority = Arc::new(Authority::default());
+        let lease = super::super::CredentialLease::new("credential", "key", 1, "Bearer synthetic")
+            .unwrap()
+            .with_async_spend_authority(Some(authority.clone()));
+        let mut estimate = KeySpendEstimateV1 {
+            pricing: hiroute_domain::ExecutionPricingEvidenceV1 {
+                schema_version: hiroute_domain::EXECUTION_PRICING_SCHEMA_V1.into(),
+                request_generation: None,
+                captured_at_ms: 1,
+                attempt_execution_at_ms: 1,
+                quote: None,
+                reference_quote: None,
+                unknown_reason: Some(hiroute_domain::PriceUnknownReasonV1::PriceNotCollected),
+                usage_semantics: Default::default(),
+            },
+            input_bound: 100,
+            output_bound: 50,
+            input_price_tiers: vec![],
+        };
+        let reserved = estimate.clone();
+        let guard = lease
+            .reserve_spending(Some(&estimate), &scope())
+            .await
+            .unwrap()
+            .unwrap();
+        estimate.input_bound = 999;
+        assert_ne!(estimate, reserved);
+        guard
+            .settle(Settlement::Usage {
+                usage: hiroute_domain::KeySpendUsageV1::default(),
+            })
+            .await;
+        assert_eq!(authority.estimates.lock().as_slice(), [Some(reserved)]);
     }
 }

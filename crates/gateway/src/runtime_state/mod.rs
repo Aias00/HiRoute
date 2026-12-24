@@ -1,8 +1,9 @@
 //! Shared target health. Redis recovery always reads remote authority before new writes.
 mod redis;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -16,28 +17,42 @@ use crate::ports::{
 use crate::shared_redis::{RedisScript, SharedRedis};
 
 const LOCAL_GENERATION: u64 = 1 << 63;
+const MAX_NAMESPACES: usize = 8;
+const MAX_LOCAL_ENTRIES: usize = 4096;
 
 /// Dispatches pinned workspace/control epochs into independent shared authorities.
 pub struct RedisRuntimeStateStore {
     client: Arc<SharedRedis>,
-    namespaces: Mutex<BTreeMap<String, Arc<NamespaceStore>>>,
+    namespaces: Mutex<VecDeque<(String, Arc<NamespaceStore>)>>,
+    generation: Arc<AtomicU64>,
 }
 
 impl RedisRuntimeStateStore {
     pub fn new(client: Arc<SharedRedis>) -> Self {
         Self {
             client,
-            namespaces: Mutex::new(BTreeMap::new()),
+            namespaces: Mutex::new(VecDeque::new()),
+            generation: Arc::new(AtomicU64::new(LOCAL_GENERATION)),
         }
     }
 
     fn store(&self, namespace: &str) -> Result<Arc<NamespaceStore>, RuntimeStateError> {
         let mut stores = self.namespaces.lock();
-        if let Some(store) = stores.get(namespace) {
-            return Ok(store.clone());
+        if let Some(index) = stores.iter().position(|(name, _)| name == namespace) {
+            let (name, store) = stores.remove(index).expect("matching namespace");
+            stores.push_back((name, store.clone()));
+            return Ok(store);
         }
-        let store = Arc::new(NamespaceStore::new(self.client.clone(), namespace)?);
-        stores.insert(namespace.to_owned(), store.clone());
+        let store = Arc::new(NamespaceStore::new(
+            self.client.clone(),
+            namespace,
+            self.generation.clone(),
+        )?);
+        if stores.len() == MAX_NAMESPACES {
+            let (_, oldest) = stores.pop_front().expect("full namespace cache");
+            oldest.local.lock().retired = true;
+        }
+        stores.push_back((namespace.to_owned(), store.clone()));
         Ok(store)
     }
 
@@ -98,7 +113,8 @@ impl RuntimeStateStore for RedisRuntimeStateStore {
 #[derive(Default)]
 struct LocalState {
     entries: BTreeMap<RuntimeStateKey, RuntimeStateEntry>,
-    generation: u64,
+    entry_order: VecDeque<RuntimeStateKey>,
+    retired: bool,
     owned_probes: BTreeMap<RuntimeStateKey, OwnedProbe>,
     probe_expiries: BTreeSet<(Instant, RuntimeStateKey, u64)>,
 }
@@ -110,6 +126,24 @@ struct OwnedProbe {
 }
 
 impl LocalState {
+    fn remember(&mut self, key: &RuntimeStateKey, entry: RuntimeStateEntry) {
+        if self.entries.insert(key.clone(), entry).is_some() {
+            return;
+        }
+        self.entry_order.push_back(key.clone());
+        if self.entries.len() > MAX_LOCAL_ENTRIES {
+            let oldest = self.entry_order.pop_front().expect("full entry cache");
+            let evicted = self.entries.remove(&oldest).expect("cached entry");
+            // Preserve an outstanding local probe's fence after its cached state is evicted.
+            if evicted.generation >= LOCAL_GENERATION
+                && let Some(until) = evicted.probe_lease_until
+                && until > Instant::now()
+            {
+                self.own_probe(&oldest, evicted.generation, until);
+            }
+        }
+    }
+
     fn expire_probes(&mut self, now: Instant) {
         // Bound foreground cleanup independently of unrelated state growth.
         for _ in 0..32 {
@@ -182,12 +216,14 @@ struct NamespaceStore {
     namespace: String,
     script: RedisScript,
     local: Mutex<LocalState>,
+    generation: Arc<AtomicU64>,
 }
 
 impl NamespaceStore {
     pub fn new(
         client: Arc<SharedRedis>,
         namespace: impl Into<String>,
+        generation: Arc<AtomicU64>,
     ) -> Result<Self, RuntimeStateError> {
         let namespace = namespace.into();
         if namespace.is_empty() || namespace.chars().any(char::is_control) {
@@ -198,7 +234,17 @@ impl NamespaceStore {
             namespace: format!("{:x}", Sha256::digest(namespace.as_bytes())),
             script: RedisScript::new(redis::SCRIPT),
             local: Mutex::new(LocalState::default()),
+            generation,
         })
+    }
+
+    fn next_local_generation(&self) -> Result<u64, RuntimeStateError> {
+        self.generation
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                value.checked_add(1)
+            })
+            .map(|previous| previous + 1)
+            .map_err(|_| RuntimeStateError::Rejected)
     }
 
     /// The three business keys are exposed for operational TTL inspection.
@@ -242,10 +288,6 @@ impl NamespaceStore {
             .get(key)
             .is_some_and(|entry| entry.generation >= LOCAL_GENERATION)
         {
-            local.generation = local
-                .generation
-                .checked_add(1)
-                .ok_or(RuntimeStateError::Rejected)?;
             let cached = local.entries.get(key);
             let mut entry = cached.cloned().unwrap_or_default();
             // Only a known unchanged active state can confirm a completed response.
@@ -256,14 +298,12 @@ impl NamespaceStore {
             // A shared lease can belong to another replica. Keep its observed
             // cooldown, but allocate independent probe ownership in this branch.
             entry.probe_lease_until = None;
-            entry.generation = LOCAL_GENERATION
-                .checked_add(local.generation)
-                .ok_or(RuntimeStateError::Rejected)?;
+            entry.generation = self.next_local_generation()?;
             entry.fallback = origin.map(|state| RuntimeStateFallback {
                 shared: state.generation,
                 local: entry.generation,
             });
-            local.entries.insert(key.clone(), entry);
+            local.remember(key, entry);
         }
         let mut entry = local
             .entries
@@ -305,7 +345,12 @@ impl NamespaceStore {
                     && entry.probe_lease_until.is_none()
             })
         });
-        local.entries.insert(key.clone(), observed.clone());
+        if let Some(probe) = local.owned_probes.get(key).copied()
+            && probe.generation >= LOCAL_GENERATION
+        {
+            local.finish_probe(key, probe.generation);
+        }
+        local.remember(key, observed.clone());
         observed
     }
 
@@ -323,15 +368,9 @@ impl NamespaceStore {
         }) {
             return Ok(());
         }
-        local.generation = local
-            .generation
-            .checked_add(1)
-            .ok_or(RuntimeStateError::Rejected)?;
         next.fallback = None;
-        next.generation = LOCAL_GENERATION
-            .checked_add(local.generation)
-            .ok_or(RuntimeStateError::Rejected)?;
-        local.entries.insert(key.clone(), next);
+        next.generation = self.next_local_generation()?;
+        local.remember(key, next);
         Ok(())
     }
 }
@@ -396,7 +435,8 @@ impl RuntimeStateStore for NamespaceStore {
                 .ensure_active()
                 .map_err(|_| RuntimeStateError::Rejected)?;
             let mut local = self.local.lock();
-            if local.entries.get(key).map(|entry| entry.generation) != Some(expected_generation)
+            if local.retired
+                || local.entries.get(key).map(|entry| entry.generation) != Some(expected_generation)
                 || local
                     .entries
                     .get(key)
@@ -405,13 +445,12 @@ impl RuntimeStateStore for NamespaceStore {
             {
                 return Ok(CasOutcome::Conflict);
             }
-            local.generation = local.generation.max(next.generation - LOCAL_GENERATION);
             let mut next = next;
             next.fallback = None;
-            local.entries.insert(key.clone(), next.clone());
-            return Ok(CasOutcome::Applied {
-                generation: next.generation,
-            });
+            let generation = next.generation;
+            self.generation.fetch_max(generation, Ordering::Relaxed);
+            local.remember(key, next);
+            return Ok(CasOutcome::Applied { generation });
         }
         if next.generation >= LOCAL_GENERATION {
             return Err(RuntimeStateError::Rejected);
@@ -476,6 +515,9 @@ impl RuntimeStateStore for NamespaceStore {
                 .ensure_active()
                 .map_err(|_| RuntimeStateError::Rejected)?;
             let mut local = self.local.lock();
+            if local.retired {
+                return Ok(ProbeLeaseOutcome::Conflict);
+            }
             if local.probe_until(key, Instant::now()).is_some() {
                 return Ok(ProbeLeaseOutcome::Busy);
             }
@@ -500,7 +542,7 @@ impl RuntimeStateStore for NamespaceStore {
                     .ok_or(RuntimeStateError::Rejected)?,
             );
             let generation = entry.generation;
-            local.generation = local.generation.max(generation - LOCAL_GENERATION);
+            self.generation.fetch_max(generation, Ordering::Relaxed);
             return Ok(ProbeLeaseOutcome::Acquired { generation });
         }
         if self

@@ -36,3 +36,15 @@ pub fn decode_sync_response(
 pub fn encode_sync_response(response: &crate::v1::SyncConfigResponse) -> Vec<u8> {
     response.encode_to_vec()
 }
+
+pub fn usage_record_encoded_len(record: &crate::v1::UsageRecord) -> usize {
+    record.encoded_len()
+}
+
+pub fn encode_usage_record_into(record: &crate::v1::UsageRecord, output: &mut Vec<u8>) {
+    output.clear();
+    output.reserve(record.encoded_len());
+    record
+        .encode(output)
+        .expect("Vec<u8> encoding never runs out of capacity");
+}

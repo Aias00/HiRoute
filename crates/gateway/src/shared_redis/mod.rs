@@ -116,6 +116,14 @@ impl SharedRedis {
         state
     }
 
+    pub(crate) fn monitored_transport_outage(&self) -> bool {
+        self.monitoring.load(Ordering::Acquire)
+            && matches!(
+                self.state.lock().error_code,
+                Some(RedisErrorCode::Unavailable | RedisErrorCode::Timeout)
+            )
+    }
+
     /// Starts once from an active listener runtime. The task retains only a Weak between probes.
     pub fn ensure_monitoring(self: &Arc<Self>) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
@@ -284,6 +292,44 @@ impl SharedRedis {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod runtime_state_outage_tests {
+    use super::*;
+    use crate::ports::{RuntimeStateError, RuntimeStateKey, RuntimeStateStore};
+    use crate::runtime_state::RedisRuntimeStateStore;
+
+    #[tokio::test]
+    async fn monitored_outage_reads_locally_without_masking_permission_errors() {
+        let client = SharedRedis::new(RedisConfig::new(
+            "rediss://localhost:16379".into(),
+            "gateway".into(),
+            "/unused/password".into(),
+            "/unused/ca".into(),
+            "test:".into(),
+        ))
+        .unwrap();
+        let store = RedisRuntimeStateStore::new(client.clone());
+        let key = RuntimeStateKey::binding("binding");
+        let scope = ExecutionScope::new(
+            Instant::now() + Duration::from_secs(2),
+            CancellationToken::new(),
+        )
+        .with_runtime_state_namespace("epoch");
+
+        client.failure(RedisError::new(RedisErrorCode::Unavailable, false));
+        assert!(!client.monitored_transport_outage());
+        client.monitoring.store(true, Ordering::Release);
+        assert!(store.read(&key, &scope).await.is_ok());
+        assert_eq!(client.diagnostics().failures, 1);
+        client.failure(RedisError::new(RedisErrorCode::PermissionDenied, false));
+        assert_eq!(
+            store.read(&key, &scope).await,
+            Err(RuntimeStateError::Rejected)
+        );
+        assert_eq!(client.diagnostics().failures, 3);
+    }
+}
 
 #[cfg(all(test, unix))]
 pub(crate) mod native_tests;

@@ -173,6 +173,52 @@ fn validates_redis_clock_bytes_without_overflow_or_fractional_rounding() {
     assert!(digest(&format!("sha256:{}", "a".repeat(64))));
 }
 
+#[test]
+fn pipelined_observation_checks_retention_and_live_expiry() {
+    let fields = redis::Value::Array(account());
+    let time = redis::Value::Array(vec![text("10"), text("500000")]);
+    let live =
+        |ttl| redis::Value::Array(vec![fields.clone(), redis::Value::Int(ttl), time.clone()]);
+    assert_eq!(
+        account_observation(live(-1), Some(10_501)),
+        Ok(fields.clone())
+    );
+    assert_eq!(
+        account_observation(live(-1), Some(10_500)),
+        Err(QuotaBalanceError::InvalidAccount)
+    );
+    for ttl in [-2, 0, 60_000] {
+        assert_eq!(
+            account_observation(live(ttl), Some(10_501)),
+            Err(QuotaBalanceError::InvalidAccount)
+        );
+    }
+    let historical = redis::Value::Array(vec![fields.clone(), redis::Value::Int(-1)]);
+    assert_eq!(
+        account_observation(historical.clone(), None),
+        Ok(fields.clone())
+    );
+    for (reply, expiry) in [
+        (historical, Some(10_501)),
+        (live(-1), None),
+        (redis::Value::Nil, None),
+        (redis::Value::Array(vec![]), None),
+        (
+            redis::Value::Array(vec![
+                redis::Value::Nil,
+                redis::Value::Int(-1),
+                redis::Value::Nil,
+            ]),
+            Some(10_501),
+        ),
+    ] {
+        assert_eq!(
+            account_observation(reply, expiry),
+            Err(QuotaBalanceError::InvalidAccount)
+        );
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires an exclusive owned TLS Redis fixture manifest"]
 async fn real_tls_account_read_rejects_missing_expired_misbound_and_acl_denied() {

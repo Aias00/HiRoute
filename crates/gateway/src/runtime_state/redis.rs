@@ -34,6 +34,11 @@ impl NamespaceStore {
         key: &RuntimeStateKey,
         scope: &ExecutionScope,
     ) -> Result<RuntimeStateEntry, RuntimeStateError> {
+        // While a listener's monitor owns recovery, keep runtime-state lookups out
+        // of the reconnect queue. Standalone callers can still discover recovery.
+        if self.client.monitored_transport_outage() {
+            return Err(RuntimeStateError::Unavailable);
+        }
         // Anchor before the round trip. Using remaining TTL against a later instant
         // would extend a lease by network time and allow a stale probe to complete.
         let anchor = Instant::now();

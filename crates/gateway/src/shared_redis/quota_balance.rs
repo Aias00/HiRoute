@@ -126,51 +126,49 @@ impl RedisQuotaBalanceReader {
             self.redis.prefix(),
             budget.ledger_address(workspace.as_str(), control_epoch)
         );
-        // HMGET is one atomic observation of the accounting tuple. Subsequent
-        // checks neither reap expired reservations nor alter retained evidence.
-        let account = self
-            .redis
-            .execute(
-                || {
-                    let mut command = redis::cmd("HMGET");
-                    command.arg(&key).arg(&FIELDS);
-                    command
-                },
-                None,
-                false,
-                scope,
-            )
-            .await
-            .map_err(|_| QuotaBalanceError::Unavailable)?;
-        let ttl = self
-            .redis
-            .execute(
-                || {
-                    let mut command = redis::cmd("PTTL");
-                    command.arg(&key);
-                    command
-                },
-                None,
-                false,
-                scope,
-            )
-            .await
-            .map_err(|_| QuotaBalanceError::Unavailable)?;
-        if ttl != redis::Value::Int(-1) {
-            return Err(QuotaBalanceError::InvalidAccount);
-        }
+        // HMGET keeps the accounting tuple atomic. Pipeline its read-only
+        // retention/clock checks without requiring Lua or transaction ACLs.
+        let mut commands = redis::pipe();
+        commands.cmd("HMGET").arg(&key).arg(&FIELDS);
+        commands.cmd("PTTL").arg(&key);
         if !historical {
-            let now = self
-                .redis
-                .execute(|| redis::cmd("TIME"), None, false, scope)
-                .await
-                .map_err(|_| QuotaBalanceError::Unavailable)?;
-            if server_time_ms(now)? >= budget.expires_at_unix_ms {
-                return Err(QuotaBalanceError::InvalidAccount);
-            }
+            commands.cmd("TIME");
         }
+        let observation = self
+            .redis
+            .execute_pipeline(commands, scope)
+            .await
+            .map_err(|_| QuotaBalanceError::Unavailable)?;
+        let account = account_observation(
+            observation,
+            (!historical).then_some(budget.expires_at_unix_ms),
+        )?;
         decode(account, policy.as_str(), grant_digest, opening_micros)
     }
+}
+
+fn account_observation(
+    observation: redis::Value,
+    expires_at_unix_ms: Option<u64>,
+) -> Result<redis::Value, QuotaBalanceError> {
+    let invalid = QuotaBalanceError::InvalidAccount;
+    let redis::Value::Array(replies) = observation else {
+        return Err(invalid);
+    };
+    if replies.len() != 2 + usize::from(expires_at_unix_ms.is_some()) {
+        return Err(invalid);
+    }
+    let mut replies = replies.into_iter();
+    let account = replies.next().ok_or(invalid)?;
+    if replies.next() != Some(redis::Value::Int(-1)) {
+        return Err(invalid);
+    }
+    if let Some(expires_at) = expires_at_unix_ms
+        && server_time_ms(replies.next().ok_or(invalid)?)? >= expires_at
+    {
+        return Err(invalid);
+    }
+    Ok(account)
 }
 
 fn identifier(value: &str) -> bool {

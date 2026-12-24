@@ -280,8 +280,8 @@ impl ReasoningReplayProjection<'_> {
 }
 
 impl ResponsesReasoningReplay {
-    pub(crate) async fn prepare(
-        store: &Arc<ReasoningStore>,
+    pub(crate) async fn prepare<'store>(
+        store: impl FnOnce() -> &'store Arc<ReasoningStore>,
         holds: &ContextHoldStore,
         authorized: &AuthorizedRequestPlan,
         identity: &ContextIdentityFacts,
@@ -304,6 +304,7 @@ impl ResponsesReasoningReplay {
         }) else {
             return Self::default();
         };
+        let store = store();
         let capacity = request.responses_reasoning_history.len().min(REQUEST_ITEMS);
         let mut result = Self {
             scope: Some((Arc::clone(store), scope.clone())),

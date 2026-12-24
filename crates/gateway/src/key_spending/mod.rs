@@ -291,22 +291,42 @@ impl AsyncKeySpendAuthority for Authority {
         settlement: &KeySpendSettlementV1,
         scope: &ExecutionScope,
     ) -> PortResult<()> {
+        self.settle_with_estimate(id, settlement, None, scope).await
+    }
+    async fn settle_with_estimate(
+        &self,
+        id: &str,
+        settlement: &KeySpendSettlementV1,
+        estimate: Option<&KeySpendEstimateV1>,
+        scope: &ExecutionScope,
+    ) -> PortResult<()> {
         let account = self.locator(id)?;
         let redis = self.redis.as_ref().ok_or_else(unavailable)?;
-        let keys = self.keys(account, id, redis);
         let charge = if let KeySpendSettlementV1::Usage { usage } = settlement {
-            let estimate = redis
-                .eval(&ESTIMATE_SCRIPT, &[keys[1].clone()], &[], "read", scope)
-                .await
-                .map_err(|_| unavailable())?;
-            match estimate {
-                RedisValue::Bytes(bytes) => {
-                    serde_json::from_slice::<Option<KeySpendEstimateV1>>(&bytes)
-                        .map_err(|_| unavailable())?
-                        .and_then(|e| e.usage_micros(usage))
+            if let Some(estimate) = estimate {
+                // Reserve stores only quotes in the account's currency. A replay
+                // succeeds only when the serialized estimate matches exactly.
+                estimate
+                    .pricing
+                    .quote
+                    .as_ref()
+                    .filter(|quote| quote.currency == account.budget.definition.policy.currency)
+                    .and_then(|_| estimate.usage_micros(usage))
+            } else {
+                let keys = self.keys(account, id, redis);
+                let estimate = redis
+                    .eval(&ESTIMATE_SCRIPT, &[keys[1].clone()], &[], "read", scope)
+                    .await
+                    .map_err(|_| unavailable())?;
+                match estimate {
+                    RedisValue::Bytes(bytes) => {
+                        serde_json::from_slice::<Option<KeySpendEstimateV1>>(&bytes)
+                            .map_err(|_| unavailable())?
+                            .and_then(|e| e.usage_micros(usage))
+                    }
+                    RedisValue::Nil => None,
+                    _ => return Err(unavailable()),
                 }
-                RedisValue::Nil => None,
-                _ => return Err(unavailable()),
             }
         } else {
             None

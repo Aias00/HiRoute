@@ -1,6 +1,7 @@
 //! SyncConfig fences optional session state while deletion pages are being cleared.
 
-use std::sync::Arc;
+use std::ops::Deref;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use hiroute_control_protocol::v1::DeletionBarrier;
@@ -14,6 +15,71 @@ use crate::agent_turn_history::AgentTurnHistoryStore;
 use crate::context_hold::ContextHoldStore;
 use crate::responses_reasoning::ReasoningStore;
 use crate::server::remote::sync::{LocalMirrorInvalidator, MirrorClearError};
+
+/// Borrow the production configuration while keeping fenced state request-local.
+/// Early rejection and requests that skip a state family allocate no store for it.
+pub(super) struct RequestRuntime<'a> {
+    runtime: &'a ProductionGatewayRuntime,
+    local: Option<RequestLocalMirrors>,
+}
+
+#[derive(Default)]
+struct RequestLocalMirrors {
+    holds: OnceLock<Arc<ContextHoldStore>>,
+    reasoning: OnceLock<Arc<ReasoningStore>>,
+    history: OnceLock<Arc<AgentTurnHistoryStore>>,
+}
+
+impl<'a> RequestRuntime<'a> {
+    pub(super) fn new(runtime: &'a ProductionGatewayRuntime, shared: bool) -> Self {
+        Self {
+            runtime,
+            local: (!shared).then(RequestLocalMirrors::default),
+        }
+    }
+
+    pub(super) fn shared_mirrors_enabled(&self) -> bool {
+        self.local.is_none()
+    }
+
+    pub(super) fn context_holds(&self) -> &Arc<ContextHoldStore> {
+        self.local
+            .as_ref()
+            .map_or(&self.runtime.context_holds, |local| {
+                local
+                    .holds
+                    .get_or_init(|| Arc::new(ContextHoldStore::default()))
+            })
+    }
+
+    pub(super) fn responses_reasoning(&self) -> &Arc<ReasoningStore> {
+        self.local
+            .as_ref()
+            .map_or(&self.runtime.responses_reasoning, |local| {
+                local
+                    .reasoning
+                    .get_or_init(|| Arc::new(ReasoningStore::new(None)))
+            })
+    }
+
+    pub(super) fn agent_turn_history(&self) -> &Arc<AgentTurnHistoryStore> {
+        self.local
+            .as_ref()
+            .map_or(&self.runtime.agent_turn_history, |local| {
+                local
+                    .history
+                    .get_or_init(|| Arc::new(AgentTurnHistoryStore::default()))
+            })
+    }
+}
+
+impl Deref for RequestRuntime<'_> {
+    type Target = ProductionGatewayRuntime;
+
+    fn deref(&self) -> &Self::Target {
+        self.runtime
+    }
+}
 
 pub(super) struct MirrorGate {
     state: Mutex<GateState>,
@@ -121,20 +187,10 @@ impl ProductionGatewayRuntime {
         match gate.enter() {
             Some(_access) => self.process_request(session, request).await,
             None => {
-                self.without_shared_mirrors()
-                    .process_request(session, request)
+                self.process_request_with_mirrors(session, request, false)
                     .await
             }
         }
-    }
-
-    fn without_shared_mirrors(&self) -> Self {
-        let mut runtime = self.clone();
-        runtime.context_holds = Arc::new(ContextHoldStore::default());
-        runtime.responses_reasoning = Arc::new(ReasoningStore::new(None));
-        runtime.agent_turn_history = Arc::new(AgentTurnHistoryStore::default());
-        runtime.shared_mirrors_enabled = false;
-        runtime
     }
 }
 
@@ -149,6 +205,63 @@ mod tests {
             reasoning: Arc::new(ReasoningStore::default()),
             history: Arc::new(AgentTurnHistoryStore::default()),
         }
+    }
+
+    fn runtime() -> ProductionGatewayRuntime {
+        let publications = Arc::new(
+            crate::server::publication::GatewayPublicationInstaller::open_for_product_authority(
+                "unused-local-mirrors.json",
+            )
+            .unwrap(),
+        );
+        ProductionGatewayRuntime::compose_control_plane(
+            crate::server::composition::ProductionPorts::fail_closed(publications),
+        )
+    }
+
+    #[test]
+    fn fenced_requests_initialize_only_used_stores_and_keep_them_isolated() {
+        let runtime = runtime();
+        let first = RequestRuntime::new(&runtime, false);
+        let local = first.local.as_ref().unwrap();
+        assert!(!first.shared_mirrors_enabled());
+        assert!(local.holds.get().is_none());
+        assert!(local.reasoning.get().is_none());
+        assert!(local.history.get().is_none());
+
+        let holds = first.context_holds();
+        assert!(Arc::ptr_eq(holds, first.context_holds()));
+        assert!(!Arc::ptr_eq(holds, &runtime.context_holds));
+        assert!(local.reasoning.get().is_none());
+        assert!(local.history.get().is_none());
+
+        let second = RequestRuntime::new(&runtime, false);
+        assert!(!Arc::ptr_eq(holds, second.context_holds()));
+        assert!(!Arc::ptr_eq(
+            first.responses_reasoning(),
+            second.responses_reasoning()
+        ));
+        assert!(!Arc::ptr_eq(
+            first.agent_turn_history(),
+            second.agent_turn_history()
+        ));
+    }
+
+    #[test]
+    fn aligned_requests_borrow_the_production_stores() {
+        let runtime = runtime();
+        let request = RequestRuntime::new(&runtime, true);
+        assert!(request.shared_mirrors_enabled());
+        assert!(request.local.is_none());
+        assert!(Arc::ptr_eq(request.context_holds(), &runtime.context_holds));
+        assert!(Arc::ptr_eq(
+            request.responses_reasoning(),
+            &runtime.responses_reasoning
+        ));
+        assert!(Arc::ptr_eq(
+            request.agent_turn_history(),
+            &runtime.agent_turn_history
+        ));
     }
 
     #[tokio::test]

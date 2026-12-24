@@ -356,9 +356,11 @@ async fn cached_channel_reopens_atomic_credentials_and_accepts_rotated_token() {
     .unwrap();
     // Seed the real established TLS Channel. All subsequent credential loading,
     // cache reuse, metadata and invalid-update handling use production prepare.
-    *management.inner.connection.lock().await = Some(TrustedConnection {
+    *management.inner.connection.write().await = Some(TrustedConnection {
         ca_bundle: root.pem(),
         channel: connection.channel.clone(),
+        ca_stamp: None,
+        token: None,
     });
     *connection.expected_token.lock().unwrap() = Some("Bearer projected-v1".into());
     let (mut client, request) = management
@@ -400,7 +402,7 @@ async fn cached_channel_reopens_atomic_credentials_and_accepts_rotated_token() {
         management.prepare(SyncConfigRequest::default()).await,
         Err(ManagementChannelError::TrustBundleInvalid)
     ));
-    assert!(management.inner.connection.lock().await.is_none());
+    assert!(management.inner.connection.read().await.is_none());
     assert_eq!(connection.rpcs.load(Ordering::SeqCst), 2);
     println!(
         "{}",
@@ -480,9 +482,11 @@ async fn shared_usage_adapter_preserves_wire_records_and_rotates_credentials() {
         Duration::from_secs(5),
     )
     .unwrap();
-    *management.inner.connection.lock().await = Some(TrustedConnection {
+    *management.inner.connection.write().await = Some(TrustedConnection {
         ca_bundle: root.pem(),
         channel: connection.channel.clone(),
+        ca_stamp: None,
+        token: None,
     });
     let reporting = management.clone();
     *connection.expected_token.lock().unwrap() = Some("Bearer projected-v1".into());
@@ -577,7 +581,7 @@ async fn shared_usage_adapter_preserves_wire_records_and_rotates_credentials() {
     directory.replace("token", b"projected-v2");
     directory.replace("ca.pem", b"invalid replacement CA");
     assert!(reporting.report_direct_usage_batch(request).await.is_err());
-    assert!(management.inner.connection.lock().await.is_none());
+    assert!(management.inner.connection.read().await.is_none());
     assert_eq!(connection.rpcs.load(Ordering::SeqCst), 4);
     assert_eq!(connection.connections.load(Ordering::SeqCst), 1);
     println!(
