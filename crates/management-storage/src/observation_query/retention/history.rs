@@ -9,6 +9,7 @@ impl PgObservationStore {
         &self,
         workspace: &WorkspaceId,
         now: i64,
+        try_only: bool,
     ) -> Result<u64, Error> {
         let Some(bound) = self.read_workspace.as_ref() else {
             return Ok(0);
@@ -58,9 +59,9 @@ impl PgObservationStore {
             // last, and co-versioning makes every historical mutation visible
             // to current management previews and composed reader cursors.
             for epoch in historical.iter().filter(|epoch| selected.contains(*epoch)) {
-                ingest::lock(&tx, workspace.as_str(), epoch).await.map_err(|error| database_failure("historical_query", error))?;
+                maintenance::lock(&tx, workspace.as_str(), epoch, try_only).await?;
             }
-            ingest::lock(&tx, workspace.as_str(), &current).await.map_err(|error| database_failure("historical_query", error))?;
+            maintenance::lock(&tx, workspace.as_str(), &current, try_only).await?;
             let mut expected = historical.clone();
             expected.push(current.clone());
             if super::super::recovery::epochs(&*tx, &workspace, &current).await? != expected {

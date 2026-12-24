@@ -263,6 +263,29 @@ async fn direct_commit_is_out_of_order_and_idempotent() {
         response.committed[0].through_sequence
     );
 
+    // Two distinct fresh events claiming the same sequence must roll back
+    // the entire array insert, even when a valid retry precedes them.
+    for collision in [
+        vec![direct_relation(2, "new-a"), direct_relation(2, "new-b")],
+        vec![direct_relation(2, "new-a"), direct_relation(4, "new-a")],
+        vec![direct_relation(2, "new-a"), direct_relation(1, "new-b")],
+    ] {
+        let mut mixed = vec![records[0].clone(), records[0].clone()];
+        mixed.extend(collision);
+        let invalid = ReportUsageBatchRequest {
+            instance: None,
+            control_epoch: DIRECT_EPOCH.into(),
+            batch_id: content_addressed_batch_id(DIRECT_WS, DIRECT_EPOCH, &mixed),
+            records: mixed,
+        };
+        assert!(matches!(
+            runtime
+                .commit_direct_tier1_batch(DIRECT_WS, DIRECT_EPOCH, &invalid)
+                .await,
+            Err(ReportError::DataLoss)
+        ));
+    }
+
     let mut conflict = direct_relation(3, "third");
     conflict.bundle_version.as_mut().unwrap().bundle_revision = 3;
     let conflict = ReportUsageBatchRequest {
@@ -286,6 +309,37 @@ async fn direct_commit_is_out_of_order_and_idempotent() {
         persisted.iter().map(|row| row.sequence).collect::<Vec<_>>(),
         [1, 3],
         "neither a retry nor a conflicting event can fill a missing sequence"
+    );
+    // Do not narrow the numeric(20) sequence to i64 when binding arrays.
+    let mut expanded = (4..=36)
+        .map(|n| direct_relation(n, &format!("bulk-{n}")))
+        .collect::<Vec<_>>();
+    expanded.push(expanded[0].clone());
+    expanded.push(direct_relation(u64::MAX, "last"));
+    let large = ReportUsageBatchRequest {
+        instance: None,
+        control_epoch: DIRECT_EPOCH.into(),
+        batch_id: content_addressed_batch_id(DIRECT_WS, DIRECT_EPOCH, &expanded),
+        records: expanded,
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            runtime
+                .commit_direct_tier1_batch(DIRECT_WS, DIRECT_EPOCH, &large)
+                .await
+                .unwrap()
+                .committed[0]
+                .through_sequence,
+            u64::MAX
+        );
+    }
+    assert_eq!(
+        runtime
+            .tier1_request_records(DIRECT_WS, DIRECT_EPOCH, "request-example")
+            .await
+            .unwrap()
+            .len(),
+        36
     );
 }
 

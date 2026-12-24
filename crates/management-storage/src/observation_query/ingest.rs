@@ -8,9 +8,11 @@ use hiroute_integrations::gateway::project_execution_payload;
 use hiroute_observation::{
     receipt, store::project_safe_fact, valuation::aggregate_projected_amounts,
 };
-use prost::Message;
 use std::collections::{BTreeMap, BTreeSet};
 use tokio_postgres::Transaction;
+
+mod committed;
+pub(crate) use committed::session_tombstones;
 
 pub(crate) async fn enabled(
     tx: &impl deadpool_postgres::GenericClient,
@@ -138,24 +140,19 @@ pub(crate) async fn refresh(
             facts = retained_facts;
             Some(billing)
         } else {
-            let rows=tx.query("SELECT e.stream_id,e.record FROM tier1_event e JOIN tier1_stream s ON s.id=e.stream_id WHERE s.workspace=$1 AND s.control_epoch=$2 AND e.request_id=$3 AND e.sequence<=s.through_sequence AND octet_length(e.record)>0 ORDER BY s.producer_epoch,s.stream,e.sequence",&[&ws,&epoch,&request]).await?;
-            let committed = rows
-                .into_iter()
-                .map(|row| {
-                    let record = UsageRecord::decode(row.get::<_, &[u8]>(1))
-                        .map_err(|_| ReportError::DataLoss)?;
-                    Ok((row.get::<_, i64>(0), record))
-                })
-                .collect::<Result<Vec<_>, ReportError>>()?;
-            // Check older raw events before projecting any of them. Tier 1 can
-            // already hold records from before the query schema was installed.
+            // Rebuild billing from the complete committed history while only
+            // persisting facts whose safe projection is still missing.
             changed = true;
-            for (_, record) in &committed {
-                if retire_deleted_session(tx, ws, epoch, record).await? {
-                    continue 'requests;
-                }
-            }
-            for (stream_id, record) in committed {
+            let Some(committed) = committed::load(tx, ws, epoch, request).await? else {
+                continue 'requests;
+            };
+            for committed::Record {
+                stream_id,
+                record,
+                fact,
+                persisted,
+            } in committed
+            {
                 if record.stream == UsageStream::RunRelation as i32 {
                     let link: RunObservationLink = serde_json::from_slice(&record.envelope)
                         .map_err(|_| crate::tier1::ReportError::DataLoss)?;
@@ -177,10 +174,11 @@ pub(crate) async fn refresh(
                     let body = serde_json::to_string(&link)
                         .map_err(|_| crate::tier1::ReportError::DataLoss)?;
                     tx.execute("INSERT INTO observation_query_relation(workspace,control_epoch,request_id,body,scope_digest,run_id) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(workspace,control_epoch,request_id) DO UPDATE SET conflicted=observation_query_relation.conflicted OR observation_query_relation.scope_digest<>excluded.scope_digest",&[&ws,&epoch,&request,&body,&scope,&link.run_id]).await?;
-                } else if record.stream == UsageStream::ExecutionFact as i32 {
-                    let fact = project_execution_payload(&record.envelope)
-                        .map_err(|_| crate::tier1::ReportError::DataLoss)?;
-                    persist_fact(tx, ws, epoch, stream_id, &fact, &record.envelope, false).await?;
+                } else if let Some(fact) = fact {
+                    if !persisted {
+                        persist_fact(tx, ws, epoch, stream_id, &fact, &record.envelope, false)
+                            .await?;
+                    }
                     facts.push(fact);
                     records.push(record);
                 }

@@ -7,7 +7,8 @@ use hiroute_integrations::gateway::project_execution_payload;
 
 use crate::tier1::ReportError;
 
-pub(crate) fn validate_record(record: &UsageRecord) -> Result<(), ReportError> {
+pub(crate) fn validate_record(record: &UsageRecord) -> Result<Option<String>, ReportError> {
+    let mut session = None;
     let workspace = &record
         .bundle_version
         .as_ref()
@@ -18,6 +19,7 @@ pub(crate) fn validate_record(record: &UsageRecord) -> Result<(), ReportError> {
             // Use the same strict wire-to-product projection as the one-process daemon.
             let fact = project_execution_payload(&record.envelope)
                 .map_err(|_| ReportError::InvalidRecord)?;
+            session = Some(fact.correlation.conversation_id.to_string());
             record.envelope_schema == "hiroute.observation.execution-fact-envelope/v3"
                 && fact.correlation.workspace_id.as_str() == workspace
                 && fact.producer.stream.producer_epoch.as_str() == record.producer_epoch
@@ -52,7 +54,7 @@ pub(crate) fn validate_record(record: &UsageRecord) -> Result<(), ReportError> {
         _ => false,
     };
     if valid {
-        Ok(())
+        Ok(session)
     } else {
         Err(ReportError::InvalidRecord)
     }

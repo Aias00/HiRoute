@@ -10,10 +10,13 @@ use std::collections::BTreeMap;
 use tokio_postgres::Transaction;
 
 mod history;
+mod maintenance;
 pub(super) mod recovered;
 
 fn failure(stage: &'static str, error: Error) -> Error {
-    eprintln!("observation_retention_failed stage={stage} code={error:?}");
+    if error != Error::ReaderBusy {
+        eprintln!("observation_retention_failed stage={stage} code={error:?}");
+    }
     error
 }
 
@@ -393,6 +396,25 @@ impl PgObservationStore {
         principal: &ObservationPrincipalV1,
         now: i64,
     ) -> Result<u64, Error> {
+        self.retention_pass(principal, now, false)
+    }
+
+    /// Scheduled maintenance yields to current writers. A caller must retry a
+    /// busy pass and eventually use `run_retention` to prevent starvation.
+    pub fn try_run_retention(
+        &self,
+        principal: &ObservationPrincipalV1,
+        now: i64,
+    ) -> Result<u64, Error> {
+        self.retention_pass(principal, now, true)
+    }
+
+    fn retention_pass(
+        &self,
+        principal: &ObservationPrincipalV1,
+        now: i64,
+        try_only: bool,
+    ) -> Result<u64, Error> {
         if now < 0 {
             return Err(Error::InvalidQuery);
         }
@@ -426,7 +448,14 @@ impl PgObservationStore {
         let result=self.bridge.run(None,move|pool|async move{
             let mut db=pool.get().await.map_err(storage)?;let tx=db.transaction().await.map_err(|error| database_failure("current_query",error))?;tx.batch_execute("SET LOCAL synchronous_commit=on").await.map_err(|error| database_failure("current_query",error))?;
             if let Some(workspace)=read_workspace.as_ref(){super::recovery::epochs(&*tx,workspace,&epoch).await.map_err(|error|failure("current_lineage",error))?;}
-            ingest::lock(&tx,&ws,&epoch).await.map_err(|error| database_failure("current_query",error))?;
+            // Read-only discovery happens before the deletion fence. Every
+            // mutation reselects its work after obtaining the existing locks.
+            if !maintenance::pending(&tx,&ws,&epoch,now).await? {
+                tx.commit().await.map_err(|error| database_failure("current_query",error))?;
+                super::analysis::expire_old_leases(&mut db,&ws,&epoch,now).await?;
+                return Ok(0);
+            }
+            maintenance::lock(&tx,&ws,&epoch,try_only).await?;
             // Both scheduled and manual capture expiry use the same bounded pass.
             // Full request retirement below has its own accounting deadline.
             super::capture_storage::cleanup(&tx,&ws,&epoch,now,false).await?;
@@ -447,7 +476,7 @@ impl PgObservationStore {
         let result = result.and_then(|count| {
             count
                 .checked_add(
-                    self.expire_recovered_observations(&principal.workspace_id, now)
+                    self.expire_recovered_observations(&principal.workspace_id, now, try_only)
                         .map_err(|error| failure("historical_pass", error))?,
                 )
                 .ok_or(Error::Corrupt)
@@ -465,7 +494,10 @@ impl PgObservationStore {
                 .map_err(|error| failure("tier2_receipt_compaction", error))?;
             Ok(count)
         });
-        if result.is_err() {
+        if result
+            .as_ref()
+            .is_err_and(|error| *error != Error::ReaderBusy)
+        {
             self.maintenance_errors.fetch_add(1, Ordering::Relaxed);
         }
         result

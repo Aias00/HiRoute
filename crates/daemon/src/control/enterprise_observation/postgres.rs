@@ -13,6 +13,8 @@ use std::{
     time::Duration,
 };
 
+mod retention_schedule;
+
 pub(super) struct Keys {
     protection: SnapshotProtectionKey,
     cursor: Arc<hiroute_observation::DigestAuthority>,
@@ -108,6 +110,7 @@ impl Maintenance {
                 let normal = Duration::from_secs(1);
                 let mut interval = normal;
                 let mut deletion_sweep = super::deletion_worker::Sweep::default();
+                let mut retention_schedule = retention_schedule::RetentionSchedule::default();
                 while matches!(
                     receiver.recv_timeout(interval),
                     Err(mpsc::RecvTimeoutError::Timeout)
@@ -119,7 +122,17 @@ impl Maintenance {
                     else {
                         continue;
                     };
-                    let retention_ok = store.run_retention(&principal, now).is_ok();
+                    let retention = if retention_schedule.must_wait(std::time::Instant::now()) {
+                        store.run_retention(&principal, now)
+                    } else {
+                        store.try_run_retention(&principal, now)
+                    };
+                    let busy = matches!(
+                        retention,
+                        Err(hiroute_domain::ObservationQueryError::ReaderBusy)
+                    );
+                    retention_schedule.observe(busy, std::time::Instant::now());
+                    let retention_ok = retention.is_ok() || busy;
                     let shared_ok = match (shared_deletion.as_ref(), runtime.as_ref()) {
                         (Some(shared), Some(runtime)) => super::deletion_worker::step(
                             runtime,

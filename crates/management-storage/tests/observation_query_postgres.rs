@@ -13,10 +13,14 @@ use serde_json::Value;
 mod observation_content;
 #[path = "support/observation_failure_replay.rs"]
 mod observation_failure_replay;
+#[path = "support/observation_maintenance.rs"]
+mod observation_maintenance;
 #[path = "support/observation_native.rs"]
 mod observation_native;
 #[path = "support/observation_policy_replay.rs"]
 mod observation_policy_replay;
+#[path = "support/observation_projection.rs"]
+mod observation_projection;
 #[path = "support/observation_replay.rs"]
 mod observation_replay;
 use std::{collections::BTreeSet, sync::Arc};
