@@ -52,14 +52,6 @@ impl PgTier2Store {
         grants: &[Tier2HolderGrant],
         revoked: &[String],
     ) -> Result<(), Error> {
-        self.install_grant_policy(grants, revoked).await
-    }
-
-    async fn install_grant_policy(
-        &self,
-        grants: &[Tier2HolderGrant],
-        revoked: &[String],
-    ) -> Result<(), Error> {
         let mut db = self.pool.get().await.map_err(storage)?;
         let tx = db.transaction().await.map_err(storage)?;
         tx.batch_execute("SET LOCAL synchronous_commit=on")

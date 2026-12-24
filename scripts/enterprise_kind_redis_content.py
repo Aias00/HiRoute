@@ -35,7 +35,6 @@ PROJECTION = {
 }
 TARGET_FLAGS = ("--redis-url", "--redis-prefix", "--sync-workspace")
 WRAPPER = "/usr/local/bin/hiroute-local-launch"
-SHA256 = re.compile(r"[0-9a-f]{64}")
 IMAGE_ID = re.compile(r"(?:[A-Za-z0-9+.-]+://)?(?:[^\s@]+@)?sha256:[0-9a-f]{64}")
 VARIABLE = re.compile(r"\$\(([A-Za-z_][A-Za-z0-9_]*)\)")
 CELL = re.compile(r"[0-9a-f]{64}:[A-Za-z0-9_-]{1,256}:ah:[0-9a-f]{64}(?::(prepared|gap))?")

@@ -2193,6 +2193,7 @@ impl GatewaySession for ReplayBodySession<'_> {
             && !prepared.attempted
         {
             prepared.attempted = true;
+            #[cfg(all(unix, debug_assertions, feature = "e2e-test-control"))]
             let preparation_started = Instant::now();
             let scope = crate::ports::ExecutionScope::new(
                 (Instant::now() + std::time::Duration::from_millis(200)).min(prepared.deadline),
@@ -2234,7 +2235,7 @@ impl GatewaySession for ReplayBodySession<'_> {
                     }
                 }
             }
-            let _ = (persisted, preparation_started);
+            let _ = persisted;
         }
         let captured = body.clone();
         let reasoning = match end_stream.then(adapters::take_reasoning_delivery).flatten() {
