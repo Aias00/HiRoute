@@ -156,7 +156,7 @@ impl PgObservationStore {
         let started = Instant::now();
         self.bridge.run(read_deadline(&r), move |pool| async move {
             let permit = READERS.try_acquire().map_err(|_| Error::ReaderBusy)?;
-            let mut db = pool.get().await.map_err(storage)?;
+            let mut db = pool.get_fast().await.map_err(storage)?;
             let tx = db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
                 .read_only(true).start().await.map_err(storage)?;
             queries::authorize(&tx, &r, &epoch, request.as_str(), now_ms).await?;
@@ -207,7 +207,7 @@ impl PgObservationStore {
                 let next_after_attempt = if more { attempts.last().map(|record| record.attempt_ordinal) } else { None };
                 Ok::<_, Error>((render(UpstreamWireCapturePage { attempts, next_after_attempt })?, expires))
             }).await.map_err(storage)??;
-            let db = pool.get().await.map_err(storage)?;
+            let db = pool.get_fast().await.map_err(storage)?;
             check_visibility(&db, r.workspace().as_str(), &epoch, visible).await?;
             let finished_ms = now_ms.saturating_add(started.elapsed().as_millis().min(i64::MAX as u128) as i64);
             if expires <= finished_ms {

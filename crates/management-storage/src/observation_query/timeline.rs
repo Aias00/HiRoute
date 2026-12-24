@@ -36,7 +36,7 @@ impl PgObservationStore {
         let epoch = self.epoch.clone();
         let authority = self.authority.clone();
         self.bridge.run(read_deadline(&reader),move|pool|async move{
-   let mut db=pool.get().await.map_err(storage)?;let tx=db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(storage)?;
+   let mut db=pool.get_fast().await.map_err(storage)?;let tx=db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(storage)?;
    let visibility=visibility(&tx,reader.workspace().as_str(),&epoch).await?;
    let generation=tx.query_opt("SELECT revision FROM observation_query_meta WHERE workspace=$1 AND control_epoch=$2",&[&reader.workspace().as_str(),&epoch]).await.map_err(storage)?.map_or(0,|row|row.get::<_,i64>(0));
    let binding=CanonicalDigest::of(&("pg-routing-timeline/v1",reader.binding()?,&epoch,&q.session_id,q.limit,q.include_presentation,q.include_decision_failure)).map_err(storage)?.to_string();

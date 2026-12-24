@@ -108,7 +108,7 @@ impl PgObservationStore {
         let epoch = self.epoch.clone();
         self.bridge
             .run(read_deadline(reader), move |pool| async move {
-                let mut db = pool.get().await.map_err(storage)?;
+                let mut db = pool.get_fast().await.map_err(storage)?;
                 let tx = db.transaction().await.map_err(storage)?;
                 ensure(&tx, &workspace, &epoch).await?;
                 let mut value = decode(
@@ -172,7 +172,7 @@ impl PgObservationStore {
         let epoch = self.epoch.clone();
         self.bridge
             .run(read_deadline(reader), move |pool| async move {
-                let mut db = pool.get().await.map_err(storage)?;
+                let mut db = pool.get_fast().await.map_err(storage)?;
                 let tx = db.transaction().await.map_err(storage)?;
                 ingest::lock(&tx, &workspace, &epoch)
                     .await
@@ -213,7 +213,7 @@ pub(super) async fn rejected(pool: &PgPool, workspace: &str, epoch: &str, bytes:
         return;
     };
     let write = async {
-        let db = pool.get().await.map_err(storage)?;
+        let db = pool.get_fast().await.map_err(storage)?;
         db.execute("INSERT INTO observation_tier2_usage(workspace,control_epoch,rejected_captures,last_rejected_at_ms,last_rejected_bytes) VALUES($1,$2,1,$3,$4) ON CONFLICT(workspace,control_epoch) DO UPDATE SET rejected_captures=observation_tier2_usage.rejected_captures+1,last_rejected_at_ms=$3,last_rejected_bytes=$4", &[&workspace,&epoch,&now,&bytes]).await.map_err(storage)?;
         Ok::<_, Error>(())
     };

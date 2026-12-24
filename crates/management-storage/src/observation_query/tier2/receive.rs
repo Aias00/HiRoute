@@ -69,7 +69,7 @@ impl PgTier2Store {
         }
         let mut db = self
             .pool
-            .get()
+            .get_fast()
             .await
             .map_err(storage)
             .inspect_err(|_| receive_failure("pool_acquire"))?;

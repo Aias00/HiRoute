@@ -54,18 +54,24 @@ fn model_seeded_preview_survives_pg_disconnect_and_replays_once() {
             level_override: None,
         },
     ));
-    let mut management = start_management_with_observation(
+    let mut management = start_management(
         pg.config("runtime"),
         workspace.clone(),
         &root.join("storage"),
         &root.join("run"),
         assets,
         diagnostics,
-        EnterpriseObservationPorts::postgres(
-            Path::new(seed["protection_key_file"].as_str().unwrap()),
-            Path::new(seed["cursor_key_file"].as_str().unwrap()),
-        )
-        .unwrap(),
+        ManagementStartOptions {
+            observation: EnterpriseObservationPorts::postgres(
+                SnapshotProtectionKey::read(Path::new(
+                    seed["protection_key_file"].as_str().unwrap(),
+                ))
+                .unwrap(),
+                Path::new(seed["cursor_key_file"].as_str().unwrap()),
+            )
+            .unwrap(),
+            ..Default::default()
+        },
     )
     .unwrap();
     let client = hiroute_client_core::Client::in_process(

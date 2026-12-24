@@ -76,7 +76,7 @@ impl PgObservationStore {
         let epoch = self.epoch.clone();
         let authority = self.authority.clone();
         self.bridge.run(read_deadline(&r),move|pool|async move {
-            let mut db=pool.get().await.map_err(storage)?;let tx=db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(storage)?;
+            let mut db=pool.get_fast().await.map_err(storage)?;let tx=db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(storage)?;
             let visibility=visibility(&tx,r.workspace().as_str(),&epoch).await?;let from=q.from_ms.max(now.saturating_sub(hiroute_observation::managed_text::RETENTION_MS).saturating_add(1));let mut normalized=q.clone();normalized.cursor=None;normalized.keyword=q.keyword.trim().to_lowercase();
             let binding=CanonicalDigest::of(&("pg-text-search/v1",r.binding()?,&epoch,&normalized)).map_err(storage)?.to_string();
             let mut cursor=if let Some(c)=&q.cursor{let c:Cursor=decode_cursor(&authority,c)?;if c.binding!=binding||c.visibility!=visibility{return Err(Error::StalePreview)}c}else{Cursor{binding,visibility,watermark:tx.query_one("SELECT COALESCE(MAX(id),0) FROM observation_query_content WHERE workspace=$1 AND control_epoch=$2",&[&r.workspace().as_str(),&epoch]).await.map_err(storage)?.get(0),request_watermark:request_watermark(&tx,r.workspace().as_str(),&epoch).await?,content:0,ordinal:0,position:0}};
@@ -199,7 +199,7 @@ impl PgObservationStore {
         let epoch = self.epoch.clone();
         let authority = self.authority.clone();
         self.bridge.run(read_deadline(&r),move|pool|async move {
-            let mut db=pool.get().await.map_err(storage)?;let tx=db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(storage)?;
+            let mut db=pool.get_fast().await.map_err(storage)?;let tx=db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(storage)?;
             let visibility=visibility(&tx,r.workspace().as_str(),&epoch).await?;let from=q.from_ms.max(now.saturating_sub(hiroute_observation::managed_text::RETENTION_MS).saturating_add(1));let mut normalized=q.clone();normalized.cursor=None;normalized.keyword=q.keyword.trim().to_lowercase();
             let binding=CanonicalDigest::of(&("pg-session-search/v1",r.binding()?,&epoch,&normalized)).map_err(storage)?.to_string();
             let mut cursor=if let Some(c)=&q.cursor{let c:SessionCursor=decode_cursor(&authority,c)?;if c.binding!=binding||c.visibility!=visibility{return Err(Error::StalePreview)}c}else{SessionCursor{binding,visibility,last_at:i64::MAX,last_id:String::new()}};

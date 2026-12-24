@@ -22,14 +22,14 @@ mod routing;
 
 pub(crate) struct EnterpriseConfig {
     pub(crate) repository: PgControlRepository,
-    pub(crate) catalog: TrustedReleaseCatalog,
+    pub(crate) catalog: Arc<TrustedReleaseCatalog>,
     pub(crate) publication: Arc<mutation::EnterprisePublication>,
 }
 
 impl EnterpriseConfig {
     pub(crate) fn new(
         repository: PgControlRepository,
-        catalog: TrustedReleaseCatalog,
+        catalog: Arc<TrustedReleaseCatalog>,
         publication: Arc<mutation::EnterprisePublication>,
     ) -> Self {
         Self {

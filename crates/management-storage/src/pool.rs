@@ -20,6 +20,7 @@ pub struct PgPool {
     pub(crate) backup_admission: Arc<AtomicBool>,
     pub(crate) backup_frozen: Arc<AtomicBool>,
     pub(crate) observation_query_enabled: Arc<AtomicBool>,
+    pub(crate) compensation_installed: Arc<AtomicBool>,
     backup_lock_since: Arc<OnceLock<Instant>>,
 }
 
@@ -116,6 +117,7 @@ impl PgPool {
             backup_admission,
             backup_frozen: Arc::new(AtomicBool::new(false)),
             observation_query_enabled: Arc::new(AtomicBool::new(false)),
+            compensation_installed: Arc::new(AtomicBool::new(false)),
             backup_lock_since,
         })
     }
@@ -134,7 +136,10 @@ impl PgPool {
         Ok(session)
     }
 
-    pub(crate) async fn get_for_direct_usage(&self) -> Result<PgSession, PgError> {
+    /// Check out a runtime session using the backup participant's shared freeze
+    /// flag. The participant and runtime locks fence backup cuts while avoiding
+    /// a backup-gate query on every telemetry, read or sync operation.
+    pub async fn get_fast(&self) -> Result<PgSession, PgError> {
         if self.backup_frozen.load(Ordering::Acquire) {
             return Err(PgError::Permission);
         }
@@ -158,6 +163,10 @@ impl PgPool {
             }
         }
         Ok(session)
+    }
+
+    pub(crate) async fn get_for_direct_usage(&self) -> Result<PgSession, PgError> {
+        self.get_fast().await
     }
 
     pub(crate) async fn raw_get(&self) -> Result<PgSession, PgError> {
@@ -240,7 +249,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn clones_share_direct_freeze_and_observation_flags() {
+    async fn clones_share_fast_freeze_and_capability_flags() {
         let config = serde_json::from_value(serde_json::json!({
             "host": "localhost", "port": 5432, "database": "test", "username": "test",
             "schema": "test", "password_file": "password", "ca_file": "ca.pem"
@@ -258,15 +267,20 @@ mod tests {
             clone.get_for_direct_usage().await,
             Err(PgError::Connection)
         ));
+        assert!(matches!(clone.get_fast().await, Err(PgError::Connection)));
         assert!(!clone.observation_query_enabled.load(Ordering::Relaxed));
+        assert!(!clone.compensation_installed.load(Ordering::Acquire));
 
         pool.backup_frozen.store(true, Ordering::Release);
         pool.observation_query_enabled
             .store(true, Ordering::Relaxed);
+        pool.compensation_installed.store(true, Ordering::Release);
         assert!(matches!(
             clone.get_for_direct_usage().await,
             Err(PgError::Permission)
         ));
+        assert!(matches!(clone.get_fast().await, Err(PgError::Permission)));
         assert!(clone.observation_query_enabled.load(Ordering::Relaxed));
+        assert!(clone.compensation_installed.load(Ordering::Acquire));
     }
 }

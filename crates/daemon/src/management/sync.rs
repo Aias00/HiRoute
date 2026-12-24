@@ -1,5 +1,7 @@
 //! Explicit production composition for the PG-backed management RPCs.
+use super::{MountedFileError, read_mounted_file};
 pub use crate::control::runtime::enterprise_sync::{GatewaySyncPolicy, ManagementSync};
+use hiroute_gateway::server::remote::bundle::SystemBundleClock;
 use hiroute_management_rpc::{
     AllowedServiceAccount, AuthBoundary, KubeReviewCacheConfig, KubeReviewConfig,
     KubeTokenReviewer, ProjectedTls, TlsEvent,
@@ -7,7 +9,7 @@ use hiroute_management_rpc::{
 use hiroute_management_storage::snapshot::SnapshotProtectionKey;
 use serde::Deserialize;
 use std::{
-    io::{Read, Write},
+    io::Write,
     net::{SocketAddr, TcpListener},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -39,10 +41,10 @@ pub struct GatewaySyncDeployment {
     pub tier2: Option<super::Tier2Deployment>,
     /// Management ACL only; it is never inherited from a Gateway deployment.
     #[serde(default)]
-    pub deletion_redis: Option<super::ManagementDeletionRedisDeployment>,
+    pub deletion_redis: Option<super::ManagementRedisDeployment>,
     /// Management connection for budget reads and retired reservation maintenance.
     #[serde(default)]
-    pub budget_redis: Option<super::ManagementBudgetRedisDeployment>,
+    pub budget_redis: Option<super::ManagementRedisDeployment>,
 }
 
 pub fn read_deployment(path: &Path) -> Result<GatewaySyncDeployment, String> {
@@ -51,21 +53,15 @@ pub fn read_deployment(path: &Path) -> Result<GatewaySyncDeployment, String> {
         .map_err(|_| "management SyncConfig configuration is invalid".into())
 }
 
-fn read_mount(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+fn read_mount(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     if !path.is_absolute() {
         return Err("management SyncConfig paths must be absolute".into());
     }
-    let file = std::fs::canonicalize(path)
-        .and_then(|path| hiroute_platform::private_fs::open_regular_file(&path))
-        .map_err(|_| "management SyncConfig input unavailable")?;
-    let mut bytes = Vec::new();
-    file.take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "management SyncConfig input unavailable")?;
-    if bytes.len() as u64 > limit {
-        return Err("management SyncConfig input is too large".into());
-    }
-    Ok(bytes)
+    let mut bytes = read_mounted_file(path, limit).map_err(|error| match error {
+        MountedFileError::Unavailable => "management SyncConfig input unavailable",
+        MountedFileError::TooLarge => "management SyncConfig input is too large",
+    })?;
+    Ok(std::mem::take(&mut *bytes))
 }
 
 fn tls_alerts() -> Arc<dyn Fn(TlsEvent) + Send + Sync> {
@@ -100,14 +96,21 @@ impl super::ManagementHandle {
         if self.stopped {
             return Err("management is stopped".into());
         }
-        ManagementSync::open(self._runtime.repository(), key, policy)
-            .map_err(|error| error.to_string())
+        ManagementSync::open_with_catalog(
+            self._runtime.repository(),
+            key,
+            policy,
+            Arc::new(SystemBundleClock),
+            self._runtime.catalog().clone(),
+        )
+        .map_err(|error| error.to_string())
     }
 
     /// Attach workload-authenticated configuration and direct usage RPCs.
     pub fn start_gateway_sync(
         &mut self,
         config: GatewaySyncDeployment,
+        key: SnapshotProtectionKey,
     ) -> Result<SocketAddr, String> {
         if self.stopped || self.rpc.is_some() {
             return Err("management RPC already attached or stopped".into());
@@ -126,8 +129,6 @@ impl super::ManagementHandle {
                 return Err("management SyncConfig paths must be absolute".into());
             }
         }
-        let key = SnapshotProtectionKey::read(&config.protection_key_file)
-            .map_err(|_| "management protection key unavailable")?;
         let service = self.gateway_sync(key, config.policy)?;
         let tls = ProjectedTls::load(&config.tls_directory, tls_alerts())
             .map_err(|_| "management RPC TLS unavailable")?;

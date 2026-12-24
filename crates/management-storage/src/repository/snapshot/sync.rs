@@ -238,7 +238,7 @@ impl PgGatewaySnapshots {
         let repository = self.repository.clone();
         let verified_active_meta = self.verified_active_meta.clone();
         self.repository.run(move|pool|async move{
-            let mut client=pool.get().await.map_err(|_|unavailable("snapshot.pg.acquire"))?;let tx=client.build_transaction().isolation_level(tokio_postgres::IsolationLevel::ReadCommitted).start().await.map_err(database)?;
+            let mut client=pool.get_fast().await.map_err(|_|unavailable("snapshot.pg.acquire"))?;let tx=client.build_transaction().isolation_level(tokio_postgres::IsolationLevel::ReadCommitted).start().await.map_err(database)?;
             super::super::records::share_workspace(&tx,&schema,workspace.as_str()).await?;
             // Distinct Pods share the configuration read fence. The following
             // Pod-name advisory lock serializes its session, including first insert.
@@ -299,7 +299,7 @@ impl PgGatewaySnapshots {
                 }
             }
             if session.cleared>cleared_before {
-                crate::compensation::production::acknowledge_sync(&tx,&schema,crate::compensation::Scope{workspace:workspace.as_str(),control_epoch:&state.epoch},&crate::compensation::Replica{pod_uid:instance.pod_uid.clone(),process_epoch:instance.process_epoch.clone()},session.cleared,session.delivered).await.map_err(|_|corrupt("snapshot.deletion.compensation_ack"))?;
+                crate::compensation::production::acknowledge_sync(&tx,&pool,crate::compensation::Scope{workspace:workspace.as_str(),control_epoch:&state.epoch},&crate::compensation::Replica{pod_uid:instance.pod_uid.clone(),process_epoch:instance.process_epoch.clone()},session.cleared,session.delivered).await.map_err(|_|corrupt("snapshot.deletion.compensation_ack"))?;
             }
             if unchanged && bundle.as_ref().is_some_and(|bundle| !validity_covers(bundle.manifest.write_hmac_key.as_ref().and_then(|key| key.validity.as_ref()), now_ms)) {
                 return Err(unavailable("snapshot.bundle.hmac_expired"));

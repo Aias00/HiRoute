@@ -44,25 +44,27 @@ fn saved_exact_service_probes_before_publication_and_revocation_blocks_outbound(
     std::fs::create_dir(&assets).unwrap();
     std::fs::write(assets.join("index.html"), "T21 saved service probe").unwrap();
     let diagnostics = Arc::new(diagnostics(&root));
-    let mut management = crate::management::start_management_with_probe(
+    let mut management = crate::management::start_management(
         pg.config("runtime"),
         workspace.clone(),
         &root.join("storage"),
         &root.join("run"),
         assets,
         diagnostics.clone(),
-        crate::management::EnterpriseObservationPorts::unavailable(),
-        Some(crate::management::ManagementProbeConfig::new(
-            key,
-            crate::management::GatewaySyncPolicy {
-                manifest_ttl_ms: 30_000,
-                credential_ttl_ms: 30_000,
-                hmac_ttl_ms: 30_000,
-                refresh_ahead_ms: 100,
-                issuance_skew_ms: 0,
-                deletion_page_size: 2,
-            },
-        )),
+        crate::management::ManagementStartOptions {
+            probe: Some(crate::management::ManagementProbeConfig::new(
+                key,
+                crate::management::GatewaySyncPolicy {
+                    manifest_ttl_ms: 30_000,
+                    credential_ttl_ms: 30_000,
+                    hmac_ttl_ms: 30_000,
+                    refresh_ahead_ms: 100,
+                    issuance_skew_ms: 0,
+                    deletion_page_size: 2,
+                },
+            )),
+            ..Default::default()
+        },
     )
     .unwrap();
     let client = hiroute_client_core::Client::in_process(

@@ -283,7 +283,7 @@ impl PgObservationStore {
             .saturating_add(1);
         self.bridge
             .run(read_deadline(&reader), move |pool| async move {
-                let mut db = pool.get().await.map_err(storage)?;
+                let mut db = pool.get_fast().await.map_err(storage)?;
                 let tx = db
                     .build_transaction()
                     .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
@@ -353,7 +353,7 @@ impl PgObservationStore {
             .saturating_sub(hiroute_observation::managed_text::RETENTION_MS)
             .saturating_add(1);
         self.bridge.run(read_deadline(&reader),move|pool|async move{
-            let mut db=pool.get().await.map_err(storage)?;let tx=db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(storage)?;let before=visibility(&tx,reader.workspace(),&epoch).await?;
+            let mut db=pool.get_fast().await.map_err(storage)?;let tx=db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(storage)?;let before=visibility(&tx,reader.workspace(),&epoch).await?;
             let q=ObservationValueQueryV2{from_ms:scope.from_ms,to_ms:scope.to_ms,session_id:None,plan_id:Some(scope.plan_id.clone()),currency:Some(scope.currency.clone())};let requests=selected(&tx,&reader,&epoch,&q,scope.from_ms.max(retained),now).await?;let ids=requests.iter().map(|r|r.id.clone()).collect::<Vec<_>>();let accepted=accepted(&tx,reader.workspace(),&epoch,&ids).await?;
             let memberships=memberships(&tx,&reader,&epoch,&requests).await?;
             let segments=memberships.values().filter_map(|m|m.segment_id.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>();

@@ -36,28 +36,30 @@ fn saved_native_key_policy_uses_public_preview_and_apply_without_minting_credit(
     std::fs::create_dir(&assets).unwrap();
     std::fs::write(assets.join("index.html"), "T18 T29 saved Native policy").unwrap();
     let diagnostics = Arc::new(crate::classifier_diagnostic::tests::diagnostics(&root));
-    let mut management = crate::management::start_management_with_probe(
+    let mut management = crate::management::start_management(
         pg.config("runtime"),
         workspace.clone(),
         &root.join("storage"),
         &root.join("run"),
         assets,
         diagnostics.clone(),
-        crate::management::EnterpriseObservationPorts::unavailable(),
-        Some(crate::management::ManagementProbeConfig::new(
-            hiroute_management_storage::snapshot::SnapshotProtectionKey::new(
-                ProtectedSecret::new(vec![73; 32]).unwrap(),
-            )
-            .unwrap(),
-            crate::management::GatewaySyncPolicy {
-                manifest_ttl_ms: 30_000,
-                credential_ttl_ms: 30_000,
-                hmac_ttl_ms: 30_000,
-                refresh_ahead_ms: 100,
-                issuance_skew_ms: 0,
-                deletion_page_size: 2,
-            },
-        )),
+        crate::management::ManagementStartOptions {
+            probe: Some(crate::management::ManagementProbeConfig::new(
+                hiroute_management_storage::snapshot::SnapshotProtectionKey::new(
+                    ProtectedSecret::new(vec![73; 32]).unwrap(),
+                )
+                .unwrap(),
+                crate::management::GatewaySyncPolicy {
+                    manifest_ttl_ms: 30_000,
+                    credential_ttl_ms: 30_000,
+                    hmac_ttl_ms: 30_000,
+                    refresh_ahead_ms: 100,
+                    issuance_skew_ms: 0,
+                    deletion_page_size: 2,
+                },
+            )),
+            ..Default::default()
+        },
     )
     .unwrap();
     let client = hiroute_client_core::Client::in_process(

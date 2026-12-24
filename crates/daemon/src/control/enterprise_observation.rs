@@ -37,7 +37,7 @@ impl EnterpriseObservationPorts {
 
     /// Explicit management secrets; the accounting epoch is resolved from T07.
     pub fn postgres(
-        protection_key: &std::path::Path,
+        protection_key: hiroute_management_storage::snapshot::SnapshotProtectionKey,
         cursor_key: &std::path::Path,
     ) -> Result<Self, String> {
         let mut ports = Self::unavailable();
@@ -47,14 +47,14 @@ impl EnterpriseObservationPorts {
 
     pub fn with_shared_session_deletion(
         mut self,
-        config: crate::management::ManagementDeletionRedisDeployment,
+        config: crate::management::ManagementRedisDeployment,
     ) -> Result<Self, String> {
         if self.postgres.is_none() {
             return Err(
                 "shared deletion requires the management PostgreSQL observation store".into(),
             );
         }
-        self.shared_deletion = Some(config.open()?);
+        self.shared_deletion = Some(crate::management::deletion::SharedDeletion::open(config)?);
         Ok(self)
     }
     pub(crate) fn take_shared_deletion(

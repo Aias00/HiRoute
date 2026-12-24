@@ -1,6 +1,5 @@
 //! Enterprise management runs the shared application without constructing the local
 //! storage set, a model listener, or a desktop/native Agent environment.
-use super::enterprise_observation::EnterpriseObservationPorts;
 use super::runtime::enterprise_config::provider::EnterpriseProvider;
 use super::runtime::{
     clock::HostClock,
@@ -9,6 +8,7 @@ use super::runtime::{
         mutation::{EnterpriseMutation, EnterprisePublication},
     },
 };
+use crate::management::{ManagementStartOptions, budget::ManagementBudgetReader};
 use hiroute_application::{
     ApplicationService,
     control::{
@@ -17,6 +17,7 @@ use hiroute_application::{
 };
 use hiroute_application_api::{CanonicalDigest, ComputeCandidateRefV2, RevisionSetV1};
 use hiroute_domain::WorkspaceId;
+use hiroute_integrations::TrustedReleaseCatalog;
 use hiroute_management_storage::{
     PgConfig, backup_gate::BackupParticipant, repository::PgControlRepository,
 };
@@ -38,6 +39,7 @@ pub(crate) struct EnterpriseRuntime {
         Option<Arc<hiroute_management_storage::observation_query::PgObservationStore>>,
     application: ApplicationService,
     authority: Arc<ManagementAuthority>,
+    catalog: Arc<TrustedReleaseCatalog>,
 }
 
 impl EnterpriseRuntime {
@@ -45,10 +47,9 @@ impl EnterpriseRuntime {
         database: PgConfig,
         workspace: WorkspaceId,
         root: &Path,
-        observation: EnterpriseObservationPorts,
-        probe: Option<crate::management::ManagementProbeConfig>,
+        options: ManagementStartOptions,
         diagnostics: hiroute_diagnostics::runtime::DiagnosticsPort,
-        budget_read: Option<crate::management::ManagementBudgetRedisDeployment>,
+        executor: &tokio::runtime::Handle,
     ) -> Result<Self, String> {
         let repository = PgControlRepository::open(database, workspace.clone())
             .map_err(|error| error.to_string())?;
@@ -59,10 +60,9 @@ impl EnterpriseRuntime {
             repository.clone(),
             workspace,
             root,
-            observation,
-            probe,
+            options,
             diagnostics,
-            budget_read,
+            executor,
         ) {
             Ok(mut runtime) => {
                 runtime.backup = Some(backup);
@@ -79,18 +79,22 @@ impl EnterpriseRuntime {
         repository: PgControlRepository,
         workspace: WorkspaceId,
         root: &Path,
-        observation: EnterpriseObservationPorts,
-        probe: Option<crate::management::ManagementProbeConfig>,
+        options: ManagementStartOptions,
         diagnostics: hiroute_diagnostics::runtime::DiagnosticsPort,
-        budget_read: Option<crate::management::ManagementBudgetRedisDeployment>,
+        executor: &tokio::runtime::Handle,
     ) -> Result<Self, String> {
+        let ManagementStartOptions {
+            observation,
+            probe,
+            budget_read,
+        } = options;
         let (mut observation, observation_store) = observation.resolve(&repository)?;
         let shared_deletion = observation.take_shared_deletion();
-        let catalog = crate::release_catalog::load_production_release_catalog()?;
+        let catalog = Arc::new(crate::release_catalog::load_production_release_catalog()?);
         let publication = Arc::new(EnterprisePublication::open(root, repository.clone())?);
         let config = Arc::new(EnterpriseConfig::new(
             repository.clone(),
-            catalog,
+            catalog.clone(),
             publication,
         ));
         let secrets = probe
@@ -103,7 +107,9 @@ impl EnterpriseRuntime {
                 .map_err(|e| e.to_string())
             })
             .transpose()?;
-        let budget_read = budget_read.map(|config| config.open()).transpose()?;
+        let budget_read = budget_read
+            .map(|config| ManagementBudgetReader::open(config, executor))
+            .transpose()?;
         let quota_target = budget_read
             .as_ref()
             .map(crate::management::quota_cleanup::Target::from);
@@ -146,6 +152,7 @@ impl EnterpriseRuntime {
                     store,
                     workspace.clone(),
                     shared_deletion,
+                    executor.clone(),
                 )
             })
             .transpose()?;
@@ -163,6 +170,7 @@ impl EnterpriseRuntime {
             observation_maintenance,
             observation_store,
             backup: None,
+            catalog,
         })
     }
 
@@ -188,6 +196,10 @@ impl EnterpriseRuntime {
 
     pub(crate) fn repository(&self) -> PgControlRepository {
         self.authority.0.clone()
+    }
+
+    pub(crate) fn catalog(&self) -> &Arc<TrustedReleaseCatalog> {
+        &self.catalog
     }
 
     pub(crate) fn application(&self) -> ApplicationService {

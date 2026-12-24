@@ -1,4 +1,5 @@
 //! One management-owned PG query adapter and bounded maintenance lifecycle.
+use crate::management::{MountedFileError, read_mounted_file};
 use hiroute_domain::{ObservationCapabilityV1, ObservationPrincipalV1, WorkspaceId};
 use hiroute_management_storage::{
     observation_query::PgObservationStore,
@@ -6,7 +7,6 @@ use hiroute_management_storage::{
     snapshot::{PgGatewaySnapshots, SnapshotProtectionKey},
 };
 use std::{
-    io::Read,
     path::Path,
     sync::{Arc, mpsc},
     thread::JoinHandle,
@@ -21,17 +21,14 @@ pub(super) struct Keys {
 }
 
 impl Keys {
-    pub(super) fn read(protection: &Path, cursor: &Path) -> Result<Self, String> {
-        if !cursor.is_absolute() || !protection.is_absolute() {
+    pub(super) fn read(protection: SnapshotProtectionKey, cursor: &Path) -> Result<Self, String> {
+        if !cursor.is_absolute() {
             return Err("management observation key paths must be absolute".into());
         }
-        let file = std::fs::canonicalize(cursor)
-            .and_then(|path| hiroute_platform::private_fs::open_regular_file(&path))
-            .map_err(|_| "management observation cursor key unavailable")?;
-        let mut bytes = zeroize::Zeroizing::new(Vec::new());
-        file.take(33)
-            .read_to_end(&mut bytes)
-            .map_err(|_| "management observation cursor key unavailable")?;
+        let bytes = read_mounted_file(cursor, 32).map_err(|error| match error {
+            MountedFileError::Unavailable => "management observation cursor key unavailable",
+            MountedFileError::TooLarge => "management observation cursor key must contain 32 bytes",
+        })?;
         let key = zeroize::Zeroizing::new(
             <[u8; 32]>::try_from(bytes.as_slice())
                 .map_err(|_| "management observation cursor key must contain 32 bytes")?,
@@ -40,8 +37,7 @@ impl Keys {
             return Err("management observation cursor key invalid".into());
         }
         Ok(Self {
-            protection: SnapshotProtectionKey::read(protection)
-                .map_err(|_| "management protection key unavailable")?,
+            protection,
             cursor: Arc::new(hiroute_observation::DigestAuthority::new(*key)),
         })
     }
@@ -81,22 +77,13 @@ impl Maintenance {
         store: Arc<PgObservationStore>,
         workspace: WorkspaceId,
         shared_deletion: Option<crate::management::deletion::SharedDeletion>,
+        runtime: tokio::runtime::Handle,
     ) -> Result<Self, String> {
         let principal = ObservationPrincipalV1 {
             workspace_id: workspace,
             capabilities: [ObservationCapabilityV1::ManageRetention]
                 .into_iter()
                 .collect(),
-        };
-        let runtime = if shared_deletion.is_some() {
-            Some(
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|_| "management deletion runtime unavailable")?,
-            )
-        } else {
-            None
         };
         let cancellation = tokio_util::sync::CancellationToken::new();
         let worker_cancellation = cancellation.clone();
@@ -130,18 +117,16 @@ impl Maintenance {
                     );
                     retention_schedule.observe(busy, std::time::Instant::now());
                     let retention_ok = retention.is_ok() || busy;
-                    let shared_ok = match (shared_deletion.as_ref(), runtime.as_ref()) {
-                        (Some(shared), Some(runtime)) => super::deletion_worker::step(
-                            runtime,
+                    let shared_ok = shared_deletion.as_ref().is_none_or(|shared| {
+                        super::deletion_worker::step(
+                            &runtime,
                             &store,
                             &principal,
                             shared,
                             &worker_cancellation,
                             &mut deletion_sweep,
-                        ),
-                        (None, _) => true,
-                        _ => false,
-                    };
+                        )
+                    });
                     interval = if retention_ok && shared_ok {
                         normal
                     } else {
@@ -175,17 +160,17 @@ mod tests {
     #[test]
     fn cursor_key_requires_an_explicit_complete_regular_secret() {
         let root = tempfile::tempdir().unwrap();
-        let protection = root.path().join("protection");
+        let protection =
+            SnapshotProtectionKey::new(hiroute_domain::ProtectedSecret::new(vec![7; 32]).unwrap())
+                .unwrap();
         let cursor = root.path().join("cursor");
-        std::fs::write(&protection, [7; 32]).unwrap();
         std::fs::write(&cursor, [23; 32]).unwrap();
-        assert!(Keys::read(&protection, &cursor).is_ok());
+        assert!(Keys::read(protection.clone(), &cursor).is_ok());
         for bytes in [vec![], vec![23; 31], vec![23; 33], vec![0; 32]] {
             std::fs::write(&cursor, bytes).unwrap();
-            assert!(Keys::read(&protection, &cursor).is_err());
+            assert!(Keys::read(protection.clone(), &cursor).is_err());
         }
-        assert!(Keys::read(&protection, Path::new("relative-key")).is_err());
-        assert!(Keys::read(Path::new("relative-key"), &cursor).is_err());
-        assert!(Keys::read(&protection, root.path()).is_err());
+        assert!(Keys::read(protection.clone(), Path::new("relative-key")).is_err());
+        assert!(Keys::read(protection.clone(), root.path()).is_err());
     }
 }

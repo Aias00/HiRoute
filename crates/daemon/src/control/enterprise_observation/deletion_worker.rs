@@ -31,7 +31,7 @@ impl Sweep {
 }
 
 pub(super) fn step(
-    runtime: &tokio::runtime::Runtime,
+    runtime: &tokio::runtime::Handle,
     store: &PgObservationStore,
     principal: &ObservationPrincipalV1,
     shared: &crate::management::deletion::SharedDeletion,

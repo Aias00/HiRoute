@@ -42,22 +42,57 @@ pub(in crate::repository) async fn bindings<C: GenericClient + Sync>(
     let rows=db.query(&format!("SELECT b.key_id,b.budget_id,d.definition_json,d.definition_digest FROM \"{schema}\".key_budget_bindings b LEFT JOIN \"{schema}\".key_budget_definitions d ON d.workspace_id=b.workspace_id AND d.budget_id=b.budget_id WHERE b.workspace_id=$1 AND b.source_id=$2 ORDER BY b.key_id"),&[&workspace,&source]).await.map_err(database)?;
     let mut result = BTreeMap::new();
     for row in rows {
-        let value: KeyBudgetDefinitionV1 = decode(&field::<String>(&row, 2)?)?;
-        value
-            .validate()
-            .map_err(|_| corrupt("compute.pg.budget_definition"))?;
-        let id: String = field(&row, 1)?;
-        if id != value.budget_id
-            || CanonicalDigest::of(&value)
-                .map_err(|_| corrupt("compute.pg.budget_digest"))?
-                .as_str()
-                != field::<String>(&row, 3)?
-        {
-            return Err(corrupt("compute.pg.budget_binding"));
-        }
-        result.insert(field(&row, 0)?, id);
+        let (key, budget) = binding_row(&row)?;
+        result.insert(key, budget);
     }
     Ok(result)
+}
+
+pub(super) async fn snapshot_bindings<C: GenericClient + Sync>(
+    db: &C,
+    schema: &str,
+    workspace: &str,
+) -> PortResult<BTreeMap<String, BTreeMap<String, String>>> {
+    let rows = db
+        .query(
+            &format!(
+                "SELECT b.key_id,b.budget_id,d.definition_json,d.definition_digest,b.source_id \
+             FROM \"{schema}\".key_budget_bindings b \
+             JOIN \"{schema}\".compute_management_sources s USING(workspace_id,source_id) \
+             LEFT JOIN \"{schema}\".key_budget_definitions d \
+               ON d.workspace_id=b.workspace_id AND d.budget_id=b.budget_id \
+             WHERE b.workspace_id=$1 ORDER BY b.source_id,b.key_id"
+            ),
+            &[&workspace],
+        )
+        .await
+        .map_err(database)?;
+    let mut result = BTreeMap::<String, BTreeMap<String, String>>::new();
+    for row in rows {
+        let (key, budget) = binding_row(&row)?;
+        result
+            .entry(field(&row, 4)?)
+            .or_default()
+            .insert(key, budget);
+    }
+    Ok(result)
+}
+
+fn binding_row(row: &tokio_postgres::Row) -> PortResult<(String, String)> {
+    let value: KeyBudgetDefinitionV1 = decode(&field::<String>(row, 2)?)?;
+    value
+        .validate()
+        .map_err(|_| corrupt("compute.pg.budget_definition"))?;
+    let id: String = field(row, 1)?;
+    if id != value.budget_id
+        || CanonicalDigest::of(&value)
+            .map_err(|_| corrupt("compute.pg.budget_digest"))?
+            .as_str()
+            != field::<String>(row, 3)?
+    {
+        return Err(corrupt("compute.pg.budget_binding"));
+    }
+    Ok((field(row, 0)?, id))
 }
 
 pub(in crate::repository) async fn budget_stage(

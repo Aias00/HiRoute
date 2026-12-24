@@ -47,6 +47,7 @@ pub(super) fn run() {
         &config.root.join("run"),
         assets,
         diagnostics.clone(),
+        Default::default(),
     )
     .unwrap();
     let tls = ProjectedTls::load(&config.tls_directory, Arc::new(|_| {})).unwrap();

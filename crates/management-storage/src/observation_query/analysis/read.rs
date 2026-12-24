@@ -103,7 +103,7 @@ async fn once(
     reader.check(now, q.view.content(), q.query.is_some())?;
     let initial = q.analysis_scope.is_none() && q.cursor.is_none();
     let writer = initial || capture.is_some() || force_lock;
-    let mut db = pool.get().await.map_err(storage)?;
+    let mut db = pool.get_fast().await.map_err(storage)?;
     let tx = db
         .build_transaction()
         .isolation_level(if writer {

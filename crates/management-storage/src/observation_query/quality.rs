@@ -666,7 +666,7 @@ impl PgObservationStore {
         let epoch = self.epoch.clone();
         let authority = self.authority.clone();
         self.bridge.run(read_deadline(&reader),move|pool|async move{
-            let mut db=pool.get().await.map_err(storage)?;let tx=db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(storage)?;
+            let mut db=pool.get_fast().await.map_err(storage)?;let tx=db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(storage)?;
             let generations=tx.query_opt("SELECT quality_revision,visibility FROM observation_query_meta WHERE workspace=$1 AND control_epoch=$2",&[&reader.workspace().as_str(),&epoch]).await.map_err(storage)?;let (generation,visibility)=generations.map_or((0,0),|r|(r.get::<_,i64>(0),r.get::<_,i64>(1)));
             let mut normalized=q.clone();normalized.cursor=None;let binding=CanonicalDigest::of(&(reader.binding()?,&epoch,normalized)).map_err(storage)?.to_string();
             let cursor=if let Some(c)=&q.cursor{let c:Cursor=decode_cursor(&authority,c)?;if c.binding!=binding||c.generation!=generation||c.visibility!=visibility{return Err(Error::StalePreview)}c}else{Cursor{binding,generation,visibility,last_at:i64::MAX,last_segment:String::new()}};

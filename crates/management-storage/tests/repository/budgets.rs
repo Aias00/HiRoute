@@ -161,6 +161,24 @@ fn real_pg_budget_definitions_defaults_and_policy_compensation_do_not_reset_exec
             .unwrap(),
         defaults
     );
+    let (snapshot, preferences) = repository
+        .compute_management_snapshot_with_preferences(&workspace)
+        .unwrap();
+    assert_eq!(snapshot.sources, vec![with_policy.clone()]);
+    assert_eq!(preferences.get(&saved.source_id), Some(&defaults));
+    assert_eq!(
+        repository
+            .compute_management_snapshot_with_preferences(&common::workspace())
+            .unwrap_err()
+            .code,
+        PortErrorCode::PermissionDenied
+    );
+    let foreign = repository.for_workspace(common::workspace());
+    let (snapshot, preferences) = foreign
+        .compute_management_snapshot_with_preferences(foreign.workspace())
+        .unwrap();
+    assert!(snapshot.sources.is_empty());
+    assert!(preferences.is_empty());
     let mut after = with_policy.clone();
     after.revision = 3;
     let mut changed = definition.clone();

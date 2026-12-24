@@ -41,7 +41,7 @@ impl PgObservationStore {
         let q = q.clone();
         let epoch = self.epoch.clone();
         self.bridge.run(read_deadline(&reader),move|pool|async move{
-            let mut db=pool.get().await.map_err(storage)?;let tx=db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(storage)?;
+            let mut db=pool.get_fast().await.map_err(storage)?;let tx=db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(storage)?;
             let revisions=tx.query_opt("SELECT quality_revision,visibility FROM observation_query_meta WHERE workspace=$1 AND control_epoch=$2",&[&reader.workspace().as_str(),&epoch]).await.map_err(storage)?.map_or((0,0),|r|(r.get::<_,i64>(0),r.get::<_,i64>(1)));
             let query:PlanQualitySamplesQuery=serde_json::from_value(serde_json::json!({"plan_id":q.plan_id,"limit":200,"include_routing_observations":true})).map_err(storage)?;
             let (population,executors)=quality::load(&tx,&reader,&epoch,&query,now).await?;

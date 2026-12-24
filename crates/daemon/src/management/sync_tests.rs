@@ -114,6 +114,7 @@ fn real_management_v1_v2_complete_snapshot_and_pg_failure() {
         &root.join("run"),
         assets,
         diagnostics.clone(),
+        Default::default(),
     )
     .unwrap();
     fixture::publish(&management, &source, "t07-plan-v1");

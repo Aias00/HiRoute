@@ -16,9 +16,9 @@ impl EnterpriseConfig {
             .repository
             .current_revisions(workspace)
             .map_err(super::super::map_port)?;
-        let management = self
+        let (management, preferences) = self
             .repository
-            .compute_management_snapshot(workspace)
+            .compute_management_snapshot_with_preferences(workspace)
             .map_err(super::super::map_port)?;
         let rows = self
             .repository
@@ -26,6 +26,11 @@ impl EnterpriseConfig {
             .map_err(super::super::map_port)?;
         let catalog = &self.catalog;
         let control = &self.repository;
+        let pool_ids = rows
+            .iter()
+            .filter_map(|(_, binding, _)| binding.credential_pool_id.clone())
+            .collect::<Vec<_>>();
+        let pools = control.credential_pools(&pool_ids);
         let provenance = catalog
             .compute_catalog_provenance()
             .map_err(|_| ControlReadError::Corrupt)?;
@@ -39,12 +44,15 @@ impl EnterpriseConfig {
                 &inventory,
                 false,
                 |_, binding| {
-                    binding
-                        .credential_pool_id
-                        .as_deref()
-                        .map(|id| control.credential_pool(id))
+                    let Some(id) = binding.credential_pool_id.as_deref() else {
+                        return Ok(None);
+                    };
+                    pools
+                        .as_ref()
+                        .map_err(Clone::clone)?
+                        .get(id)
+                        .cloned()
                         .transpose()
-                        .map(Option::flatten)
                 },
                 None,
             );
@@ -87,17 +95,15 @@ impl EnterpriseConfig {
                     continue;
                 }
             }
-            let preferences = control
-                .source_default_preferences(&source.source_id)
-                .map_err(super::super::map_port)?;
+            let source_preferences = preferences.get(&source.source_id);
             let Ok(mut facts) =
                 hiroute_application::compute_management::compile_compute_management_source(source)
             else {
                 continue;
             };
             for fact in &mut facts {
-                fact.default_preferences = preferences
-                    .get(&fact.binding_id)
+                fact.default_preferences = source_preferences
+                    .and_then(|preferences| preferences.get(&fact.binding_id))
                     .cloned()
                     .unwrap_or_default();
                 let candidate = match fact.provenance {

@@ -320,7 +320,7 @@ impl PgObservationStore {
         let ws = principal.workspace_id.to_string();
         let epoch = self.epoch.clone();
         let result=self.bridge.run(None,move|pool|async move{
-            let mut db=pool.get().await.map_err(storage)?;let tx=db.transaction().await.map_err(|error| database_failure("current_query",error))?;tx.batch_execute("SET LOCAL synchronous_commit=on").await.map_err(|error| database_failure("current_query",error))?;
+            let mut db=pool.get_fast().await.map_err(storage)?;let tx=db.transaction().await.map_err(|error| database_failure("current_query",error))?;tx.batch_execute("SET LOCAL synchronous_commit=on").await.map_err(|error| database_failure("current_query",error))?;
             // Read-only discovery happens before the deletion fence. Every
             // mutation reselects its work after obtaining the existing locks.
             if !maintenance::pending(&tx,&ws,&epoch,now).await? {

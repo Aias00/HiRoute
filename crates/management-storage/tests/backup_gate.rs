@@ -56,6 +56,7 @@ fn real_management_freeze_blocks_new_writes_and_requires_explicit_boot_drain() {
     let workspace = common::workspace();
     let repository = fixture.repository(workspace);
     let mut participant = repository.backup_participant().unwrap();
+    let pool = repository.usage_pool().unwrap();
     repository
         .current_revisions(repository.workspace())
         .unwrap();
@@ -70,6 +71,10 @@ fn real_management_freeze_blocks_new_writes_and_requires_explicit_boot_drain() {
         assert!(std::time::Instant::now() < until);
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    assert!(matches!(
+        fixture.runtime().block_on(pool.get_fast()),
+        Err(hiroute_management_storage::PgError::Permission)
+    ));
     // A direct test owns no network listeners. Actual native qualification must
     // first join RPC/Console/Control and their admitted transport responses.
     repository

@@ -40,6 +40,92 @@ fn create(repository: &PgControlRepository, operation: &OperationV1) -> OwnedEff
 
 #[test]
 #[ignore = "requires an exclusive owned PostgreSQL fixture"]
+fn real_pg_pool_batch_preserves_workspace_and_record_validation() {
+    let server = Fixture::load();
+    server.bootstrap();
+    let repository = server.repository(common::workspace());
+    let prepared = fixture::prepared(&fixture::registry());
+    let identity = prepared.desired.credential_pool_identity.unwrap();
+    let credential = CredentialRefV1::new(
+        "batch-key",
+        format!("source/{}", identity.source_id),
+        "hirouted",
+        "provider-auth",
+        std::collections::BTreeSet::from([format!(
+            "connection-option/{}",
+            identity.connection_option_id
+        )]),
+        1,
+    )
+    .unwrap();
+    let first = identity
+        .materialize_first(
+            credential,
+            CanonicalDigest::of_bytes(b"synthetic-batch-key"),
+        )
+        .unwrap();
+    let mut second = first.clone();
+    second.pool_id = "pool.batch-second".into();
+    server.runtime().block_on(async {
+        let pool = PgPool::open(server.config("runtime")).await.unwrap();
+        let client = pool.get().await.unwrap();
+        for value in [&first, &second] {
+            client.execute(
+                "INSERT INTO hiroute.credential_pools(workspace_id,pool_id,source_id,pool_json,pool_digest,owner_operation_id) VALUES($1,$2,$3,$4,$5,$6)",
+                &[&repository.workspace().as_str(), &value.pool_id, &value.source_id,
+                  &serde_json::to_string(value).unwrap(), &CanonicalDigest::of(value).unwrap().as_str(), &"batch-fixture"],
+            ).await.unwrap();
+        }
+    });
+    let ids = vec![
+        second.pool_id.clone(),
+        first.pool_id.clone(),
+        first.pool_id.clone(),
+        "pool.missing".into(),
+    ];
+    assert_eq!(
+        repository.credential_pools(&ids).unwrap(),
+        std::collections::BTreeMap::from([
+            (first.pool_id.clone(), Ok(first.clone())),
+            (second.pool_id.clone(), Ok(second.clone())),
+        ])
+    );
+    assert!(
+        repository
+            .for_workspace(common::workspace())
+            .credential_pools(&ids)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(repository.credential_pools(&[]).unwrap().is_empty());
+    server.runtime().block_on(async {
+        let pool = PgPool::open(server.config("runtime")).await.unwrap();
+        pool.get().await.unwrap().execute(
+            "UPDATE hiroute.credential_pools SET source_id='foreign-source' WHERE workspace_id=$1 AND pool_id=$2",
+            &[&repository.workspace().as_str(), &second.pool_id],
+        ).await.unwrap();
+    });
+    let batch = repository.credential_pools(&ids).unwrap();
+    assert_eq!(batch.get(&first.pool_id), Some(&Ok(first.clone())));
+    assert_eq!(
+        batch[&second.pool_id].as_ref().unwrap_err().code,
+        PortErrorCode::Corrupt
+    );
+    assert_eq!(
+        repository.credential_pool(&first.pool_id).unwrap(),
+        Some(first)
+    );
+    assert_eq!(
+        repository
+            .credential_pool(&second.pool_id)
+            .unwrap_err()
+            .code,
+        PortErrorCode::Corrupt
+    );
+}
+
+#[test]
+#[ignore = "requires an exclusive owned PostgreSQL fixture"]
 fn real_pg_registered_projection_uses_sealed_identity_and_compensates_without_sqlite() {
     let server = Fixture::load();
     server.bootstrap();

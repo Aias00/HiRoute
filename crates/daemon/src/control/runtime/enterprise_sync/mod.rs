@@ -8,7 +8,7 @@ use hiroute_control_protocol::v1::{self, SyncConfigRequest, SyncConfigResponse};
 use hiroute_domain::{PortError, PortErrorCode, PortResult};
 use hiroute_gateway::server::remote::bundle::{BundleClock, SystemBundleClock};
 use hiroute_integrations::TrustedReleaseCatalog;
-use hiroute_management_rpc::{ManagementHandlers, WorkloadIdentity};
+use hiroute_management_rpc::WorkloadIdentity;
 use hiroute_management_storage::{
     repository::PgControlRepository,
     snapshot::{FrozenGatewayBundle, PgGatewaySnapshots, SnapshotProtectionKey, SnapshotStamp},
@@ -74,13 +74,23 @@ impl ManagementSync {
         policy: GatewaySyncPolicy,
         clock: Arc<dyn BundleClock>,
     ) -> PortResult<Self> {
-        policy.validate()?;
-        let store = PgGatewaySnapshots::open(repository, key)?;
-        store.initialize_workspace()?;
         let catalog = Arc::new(
             crate::release_catalog::load_production_release_catalog()
                 .map_err(|_| failure(PortErrorCode::Unavailable, "snapshot.catalog"))?,
         );
+        Self::open_with_catalog(repository, key, policy, clock, catalog)
+    }
+
+    pub(crate) fn open_with_catalog(
+        repository: PgControlRepository,
+        key: SnapshotProtectionKey,
+        policy: GatewaySyncPolicy,
+        clock: Arc<dyn BundleClock>,
+        catalog: Arc<TrustedReleaseCatalog>,
+    ) -> PortResult<Self> {
+        policy.validate()?;
+        let store = PgGatewaySnapshots::open(repository, key)?;
+        store.initialize_workspace()?;
         Ok(Self {
             store,
             catalog,
@@ -236,24 +246,6 @@ impl ManagementSync {
                 self.policy.deletion_page_size,
             )
             .map_err(|error| ("reply", error))
-    }
-}
-
-#[tonic::async_trait]
-impl ManagementHandlers for ManagementSync {
-    async fn sync_config(
-        &self,
-        caller: WorkloadIdentity,
-        request: SyncConfigRequest,
-    ) -> Result<SyncConfigResponse, Status> {
-        ManagementSync::sync_config(self, caller, request).await
-    }
-    async fn report_usage_batch(
-        &self,
-        _caller: WorkloadIdentity,
-        _request: v1::ReportUsageBatchRequest,
-    ) -> Result<v1::ReportUsageBatchResponse, Status> {
-        Err(Status::unavailable("attach the T12 durable usage receiver"))
     }
 }
 

@@ -203,7 +203,7 @@ impl PgObservationStore {
         let epoch = self.epoch.clone();
         let reader = reader.clone();
         self.bridge.run(read_deadline(&reader),move|pool|async move{
-            let mut db=pool.get().await.map_err(storage)?;let tx=db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(storage)?;
+            let mut db=pool.get_fast().await.map_err(storage)?;let tx=db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(storage)?;
             let current=tx.query_opt("SELECT w.control_epoch,e.recovery_ready FROM gateway_sync_workspaces w JOIN gateway_control_epochs e USING(workspace_id,control_epoch) WHERE w.workspace_id=$1",&[&workspace.as_str()]).await.map_err(storage)?.ok_or(Error::Unauthorized)?;
             if current.get::<_,String>(0)!=epoch || !current.get::<_,bool>(1) {return Err(Error::Unauthorized);}
             let rows=tx.query("SELECT channel,producer_id,producer_epoch,stream_id,received::text,contiguous::text,accounted::text FROM observation_tier2_stream WHERE workspace=$1 AND control_epoch=$2 ORDER BY channel,producer_id,producer_epoch,stream_id LIMIT $3",&[&workspace.as_str(),&epoch,&(i64::from(limit)+1)]).await.map_err(storage)?;

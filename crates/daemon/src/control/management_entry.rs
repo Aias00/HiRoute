@@ -1,6 +1,12 @@
 //! Foreground enterprise management role. PostgreSQL work runs on its control runtime.
 
-use std::{io::Read, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
+
+use hiroute_daemon::management::{
+    EnterpriseObservationPorts, ManagementProbeConfig, ManagementStartOptions, MountedFileError,
+    read_deployment, read_mounted_file, start_management,
+};
+use hiroute_management_storage::{PgConfig, snapshot::SnapshotProtectionKey};
 
 use hiroute_diagnostics::{
     event::{DiagnosticEvent, StartupEnd, StartupFailureCode, StartupOutcome},
@@ -29,19 +35,11 @@ pub(super) fn run(
     }
     let workspace = hiroute_domain::WorkspaceId::parse(workspace)
         .map_err(|_| "management workspace is invalid")?;
-    // Kubernetes configuration volumes may atomically replace a symlink. Hold the
-    // resolved regular file for this read, as the PG driver does for mounted credentials.
-    let file = std::fs::canonicalize(config_path)
-        .and_then(|path| hiroute_platform::private_fs::open_regular_file(&path))
-        .map_err(|_| "management PostgreSQL configuration is unavailable")?;
-    let mut bytes = Vec::new();
-    file.take(64 * 1024 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "management PostgreSQL configuration is unavailable")?;
-    if bytes.len() > 64 * 1024 {
-        return Err("management PostgreSQL configuration is too large".into());
-    }
-    let config: hiroute_management_storage::PgConfig = serde_json::from_slice(&bytes)
+    let bytes = read_mounted_file(&config_path, 64 * 1024).map_err(|error| match error {
+        MountedFileError::Unavailable => "management PostgreSQL configuration is unavailable",
+        MountedFileError::TooLarge => "management PostgreSQL configuration is too large",
+    })?;
+    let config: PgConfig = serde_json::from_slice(&bytes)
         .map_err(|_| "management PostgreSQL configuration is invalid")?;
     config.validate().map_err(|error| error.to_string())?;
     let mut shutdown = arguments
@@ -56,23 +54,39 @@ pub(super) fn run(
     let sync = arguments
         .management_sync_config
         .as_deref()
-        .map(hiroute_daemon::management::read_deployment)
+        .map(read_deployment)
+        .transpose()?
+        .map(|config| {
+            let has_observation = arguments.management_observation_key_file.is_some();
+            if !config.protection_key_file.is_absolute() {
+                return Err(if has_observation {
+                    "management observation key paths must be absolute"
+                } else {
+                    "management SyncConfig paths must be absolute"
+                });
+            }
+            let key = SnapshotProtectionKey::read(&config.protection_key_file).map_err(|_| {
+                if has_observation {
+                    "management protection key unavailable"
+                } else {
+                    "management diagnostic protection key unavailable"
+                }
+            })?;
+            Ok((config, key))
+        })
         .transpose()?;
     let observation = match arguments.management_observation_key_file {
         Some(path) => {
-            let sync = sync
+            let (_, key) = sync
                 .as_ref()
                 .ok_or("management observation requires the SyncConfig protection key")?;
-            hiroute_daemon::management::EnterpriseObservationPorts::postgres(
-                &sync.protection_key_file,
-                &path,
-            )?
+            EnterpriseObservationPorts::postgres(key.clone(), &path)?
         }
-        None => hiroute_daemon::management::EnterpriseObservationPorts::unavailable(),
+        None => EnterpriseObservationPorts::unavailable(),
     };
     let observation = if let Some(redis) = sync
         .as_ref()
-        .and_then(|config| config.deletion_redis.clone())
+        .and_then(|(config, _)| config.deletion_redis.clone())
     {
         observation.with_shared_session_deletion(redis)?
     } else {
@@ -80,32 +94,26 @@ pub(super) fn run(
     };
     let probe = sync
         .as_ref()
-        .map(|sync| {
-            let protection = hiroute_management_storage::snapshot::SnapshotProtectionKey::read(
-                &sync.protection_key_file,
-            )
-            .map_err(|_| "management diagnostic protection key unavailable")?;
-            Ok::<_, &'static str>(hiroute_daemon::management::ManagementProbeConfig::new(
-                protection,
-                sync.policy.clone(),
-            ))
-        })
-        .transpose()?;
+        .map(|(config, key)| ManagementProbeConfig::new(key.clone(), config.policy.clone()));
     let enable_protected_input = sync.is_some();
-    let mut management = hiroute_daemon::management::start_management_with_budget_read(
+    let mut management = start_management(
         config,
         workspace,
         &storage_root,
         &runtime_root,
         assets,
         diagnostics.clone(),
-        observation,
-        probe,
-        sync.as_ref().and_then(|config| config.budget_redis.clone()),
+        ManagementStartOptions {
+            observation,
+            probe,
+            budget_read: sync
+                .as_ref()
+                .and_then(|(config, _)| config.budget_redis.clone()),
+        },
     )?;
     let listeners = (|| {
-        if let Some(config) = sync {
-            management.start_gateway_sync(config)?;
+        if let Some((config, key)) = sync {
+            management.start_gateway_sync(config, key)?;
         }
         enable_protected_input
             .then(|| {

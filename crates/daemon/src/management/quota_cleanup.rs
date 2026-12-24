@@ -1,4 +1,4 @@
-//! A single serial timer on the existing Management budget runtime.
+//! A single serial timer on the shared Management runtime.
 //! No credential fallback and no work on the model request path.
 use super::budget::ManagementBudgetReader;
 use crate::quota_provision::{Summary, sweep};
@@ -26,7 +26,7 @@ pub(crate) struct Target {
 impl From<&ManagementBudgetReader> for Target {
     fn from(reader: &ManagementBudgetReader) -> Self {
         Self {
-            runtime: reader.runtime().handle().clone(),
+            runtime: reader.runtime().clone(),
             redis: reader.redis.clone(),
             endpoint: reader.target.clone(),
             allowance: reader.call_budget,
@@ -41,7 +41,7 @@ pub(crate) struct Cleanup {
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        // Management owns this handle and drops it before the budget runtime
+        // Management owns this handle and drops it before the runtime
         // and before certifying the database backup drain.
         self.stop.cancel();
         let _ = self.done.recv();
@@ -129,7 +129,11 @@ mod tests {
         let path = std::env::var_os("HIROUTE_MANAGED_SWEEP_CONFIG").unwrap();
         let input: Fixture = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         let workspace = WorkspaceId::parse(input.workspace).unwrap();
-        let reader = input.budget_redis.open().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let reader = ManagementBudgetReader::open(input.budget_redis, runtime.handle()).unwrap();
         let pool = reader
             .runtime()
             .block_on(PgPool::open(input.postgres))

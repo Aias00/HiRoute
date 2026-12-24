@@ -99,7 +99,7 @@ impl PgObservationStore {
         let epoch = self.epoch.clone();
         let authority = self.authority.clone();
         self.bridge.run(read_deadline(&r),move|pool|async move {
-            let mut db=pool.get().await.map_err(storage)?;
+            let mut db=pool.get_fast().await.map_err(storage)?;
             let tx=db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(storage)?;
             let retention_cutoff=capture_storage::cutoff(&tx,r.workspace().as_str(),&epoch,now).await?;
             queries::authorize(&tx,&r,&epoch,q.request_id.as_str(),now).await?;
@@ -146,7 +146,7 @@ impl PgObservationStore {
         let q = q.clone();
         let epoch = self.epoch.clone();
         self.bridge.run(read_deadline(&r),move|pool|async move {
-            let mut db=pool.get().await.map_err(storage)?;let tx=db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(storage)?;
+            let mut db=pool.get_fast().await.map_err(storage)?;let tx=db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(storage)?;
             let retention_cutoff=capture_storage::cutoff(&tx,r.workspace().as_str(),&epoch,now).await?;
             queries::authorize(&tx,&r,&epoch,q.request_id.as_str(),now).await?;
             let visibility=visibility(&tx,r.workspace().as_str(),&epoch).await?;

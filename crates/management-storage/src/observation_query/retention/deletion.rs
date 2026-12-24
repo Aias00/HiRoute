@@ -151,7 +151,7 @@ impl PgObservationStore {
         let spec = spec.clone();
         let epoch = self.epoch.clone();
         self.bridge.run(None, move |pool| async move {
-            let mut db = pool.get().await.map_err(storage)?;
+            let mut db = pool.get_fast().await.map_err(storage)?;
             let tx = db
                 .build_transaction()
                 .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)

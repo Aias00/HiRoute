@@ -224,7 +224,7 @@ impl PgUpstreamWireStore {
         .map_err(|_| Error::ReadTimeout)?
         .map_err(storage)??;
         let result = tokio::time::timeout_at(deadline.into(), async {
-            let mut db = self.pool.get().await.map_err(storage)?;
+            let mut db = self.pool.get_fast().await.map_err(storage)?;
             let tx = db.transaction().await.map_err(storage)?;
             tx.batch_execute("SET LOCAL synchronous_commit=on").await.map_err(storage)?;
             // Match managed Tier1 lock order: epoch, process session, observation.

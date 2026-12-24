@@ -7,7 +7,7 @@ impl PgObservationStore {
         let ws = workspace.clone();
         let epoch = self.epoch.clone();
         self.bridge.run(None,move|pool|async move{
-   let mut db=pool.get().await.map_err(storage)?;let tx=db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(storage)?;
+   let mut db=pool.get_fast().await.map_err(storage)?;let tx=db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(storage)?;
    let revision=tx.query_opt("SELECT revision FROM observation_query_meta WHERE workspace=$1 AND control_epoch=$2",&[&ws.as_str(),&epoch]).await.map_err(storage)?.map(|r|r.try_get::<_,i64>(0).map_err(storage)).transpose()?.unwrap_or(0);
    let rows=tx.query("SELECT s.through_sequence::text,p.sequence::text,p.record FROM tier1_stream s CROSS JOIN LATERAL(SELECT e.sequence,e.record FROM tier1_event e WHERE e.stream_id=s.id AND e.sequence>s.through_sequence ORDER BY e.sequence LIMIT 1)p WHERE s.workspace=$1 AND s.control_epoch=$2 ORDER BY s.id LIMIT 201",&[&ws.as_str(),&epoch]).await.map_err(storage)?;
    let mut gaps=Vec::new();let mut truncated=rows.len()>200;

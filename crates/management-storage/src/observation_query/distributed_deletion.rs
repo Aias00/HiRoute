@@ -43,7 +43,7 @@ impl PgObservationStore {
                 .start()
                 .await
                 .map_err(storage)?;
-            if !production::installed(&tx, &pool.config.schema)
+            if !production::installed_for_pool(&tx, &pool)
                 .await
                 .map_err(map_compensation)?
             {
@@ -148,7 +148,7 @@ impl PgObservationStore {
         let epoch = self.epoch.clone();
         let operation = operation.to_owned();
         self.bridge.run(None, move |pool| async move {
-            let mut db = pool.get().await.map_err(storage)?;
+            let mut db = pool.get_fast().await.map_err(storage)?;
             let tx = db
                 .build_transaction()
                 .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
@@ -219,7 +219,7 @@ impl PgObservationStore {
         let ws = p.workspace_id.to_string();
         let epoch = self.epoch.clone();
         self.bridge.run(None, move |pool| async move {
-            let mut db = pool.get().await.map_err(storage)?;
+            let mut db = pool.get_fast().await.map_err(storage)?;
             let tx = db
                 .build_transaction()
                 .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)

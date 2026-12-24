@@ -1,6 +1,5 @@
-//! The real management owner closes and joins its authenticated RPC runtime.
+//! The management owner closes and joins the authenticated listener.
 use std::{
-    future::Future,
     net::{SocketAddr, TcpListener},
     sync::{
         Arc,
@@ -45,30 +44,18 @@ impl super::ManagementHandle {
         handlers: H,
         internal: InternalServices,
     ) -> Result<SocketAddr, String> {
-        self.start_rpc_with_background(
+        if self.stopped || self.rpc.is_some() {
+            return Err("management RPC is already attached or management is stopped".into());
+        }
+        let (rpc, address) = Handle::start(
+            self.executor.handle(),
             listener,
             tls,
             reload_interval,
             auth,
             handlers,
-            (internal, std::future::pending()),
-        )
-    }
-
-    pub(super) fn start_rpc_with_background<H: ManagementHandlers>(
-        &mut self,
-        listener: TcpListener,
-        tls: Arc<ProjectedTls>,
-        reload_interval: Duration,
-        auth: AuthBoundary,
-        handlers: H,
-        services: (InternalServices, impl Future<Output = ()> + Send + 'static),
-    ) -> Result<SocketAddr, String> {
-        if self.stopped || self.rpc.is_some() {
-            return Err("management RPC is already attached or management is stopped".into());
-        }
-        let (rpc, address) =
-            Handle::start(listener, tls, reload_interval, auth, handlers, services)?;
+            internal,
+        )?;
         self.rpc = Some(rpc);
         Ok(address)
     }
@@ -78,18 +65,18 @@ pub(super) struct Handle {
     stop: CancellationToken,
     graceful_drain: Arc<AtomicBool>,
     completion: mpsc::Receiver<Result<(), String>>,
-    worker: Option<std::thread::JoinHandle<()>>,
     outcome: Option<Result<(), String>>,
 }
 
 impl Handle {
     fn start<H: ManagementHandlers>(
+        runtime: &tokio::runtime::Handle,
         listener: TcpListener,
         tls: Arc<ProjectedTls>,
         reload_interval: Duration,
         auth: AuthBoundary,
         handlers: H,
-        (internal, background): (InternalServices, impl Future<Output = ()> + Send + 'static),
+        internal: InternalServices,
     ) -> Result<(Self, SocketAddr), String> {
         if reload_interval.is_zero() {
             return Err("management RPC reload interval must be positive".into());
@@ -100,66 +87,60 @@ impl Handle {
         let address = listener
             .local_addr()
             .map_err(|_| "management RPC listener is unavailable")?;
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .map_err(|_| "management RPC runtime is unavailable")?;
         let stop = CancellationToken::new();
         let worker_stop = stop.clone();
         let graceful_drain = Arc::new(AtomicBool::new(false));
         let worker_graceful = graceful_drain.clone();
         let (ready, started) = mpsc::sync_channel(1);
         let (finished, completion) = mpsc::sync_channel(1);
-        let worker = std::thread::Builder::new()
-            .name("hiroute-management-rpc".into())
-            .spawn(move || {
-                let _lifetime = worker_stop.clone().drop_guard();
-                let outcome = runtime.block_on(async {
-                    let listener = match tokio::net::TcpListener::from_std(listener) {
-                        Ok(listener) => listener,
-                        Err(_) => {
-                            let _ = ready.send(Err("management RPC listener is unavailable"));
-                            return Err("management RPC listener is unavailable".to_owned());
-                        }
-                    };
-                    if ready.send(Ok(())).is_err() {
-                        return Ok(());
+        runtime.spawn(async move {
+            let _lifetime = worker_stop.clone().drop_guard();
+            let outcome = async {
+                let listener = match tokio::net::TcpListener::from_std(listener) {
+                    Ok(listener) => listener,
+                    Err(_) => {
+                        let _ = ready.send(Err("management RPC listener is unavailable"));
+                        return Err("management RPC listener is unavailable".to_owned());
                     }
-                    // Ordinary shutdown retains its existing cancellation behavior.
-                    // An explicit backup drain keeps tonic alive until admitted
-                    // responses finish; a timeout cannot certify that lifetime.
-                    let shutdown=async {
-                        worker_stop.cancelled().await;
+                };
+                if ready.send(Ok(())).is_err() {
+                    return Ok(());
+                }
+                // A backup drain keeps tonic alive until admitted responses finish.
+                let shutdown = async {
+                    worker_stop.cancelled().await;
+                    if !worker_graceful.load(Ordering::Acquire) {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                let service = hiroute_management_rpc::serve_with_internal(
+                    listener,
+                    tls,
+                    reload_interval,
+                    auth,
+                    handlers,
+                    internal,
+                    shutdown,
+                );
+                tokio::pin!(service);
+                let result = tokio::select! {
+                    result = &mut service => result,
+                    _ = worker_stop.cancelled() => {
                         if !worker_graceful.load(Ordering::Acquire) {
-                            std::future::pending::<()>().await;
+                            return Ok(());
                         }
-                    };
-                    let service=hiroute_management_rpc::serve_with_internal(
-                        listener,tls,reload_interval,auth,handlers,internal,shutdown,
-                    );
-                    tokio::pin!(service);
-                    tokio::select! {
-                        result=&mut service=>result.map_err(|_|"management RPC service failed".to_owned()),
-                        _=background=>Err("management RPC background worker stopped".into()),
-                        _=worker_stop.cancelled()=> {
-                            if worker_graceful.load(Ordering::Acquire) {
-                                service.await.map_err(|_|"management RPC service failed".to_owned())
-                            } else { Ok(()) }
-                        }
+                        service.await
                     }
-                });
-                // The participant can only acknowledge after this owned runtime,
-                // including any already started blocking work, has joined.
-                drop(runtime);
-                let _ = finished.send(outcome);
-            })
-            .map_err(|_| "management RPC worker is unavailable")?;
+                };
+                result.map_err(|_| "management RPC service failed".to_owned())
+            }
+            .await;
+            let _ = finished.send(outcome);
+        });
         let mut handle = Self {
             stop,
             graceful_drain,
             completion,
-            worker: Some(worker),
             outcome: None,
         };
         match started.recv() {
@@ -193,11 +174,6 @@ impl Handle {
             .completion
             .recv_timeout(timeout)
             .map_err(|_| "management RPC worker did not finish".to_owned())?;
-        if let Some(worker) = self.worker.take()
-            && worker.join().is_err()
-        {
-            return Err("management RPC worker panicked".into());
-        }
         self.outcome = Some(outcome.clone());
         outcome
     }

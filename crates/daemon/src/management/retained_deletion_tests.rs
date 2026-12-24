@@ -1,11 +1,11 @@
 //! Native management authority + PG retry coverage, with test-only observation rows.
 //! This does not replace the normal Console/live-model or shared-cleanup acceptance.
-use super::{EnterpriseObservationPorts, start_management_with_observation};
+use super::{EnterpriseObservationPorts, ManagementStartOptions, start_management};
 use hiroute_application_api::ObservationDeleteApplyRequestV2;
 use hiroute_domain::{
     CanonicalDigest, DeletionDataClass, SessionDeletionSpecV1, SessionId, WorkspaceId,
 };
-use hiroute_management_storage::PgPool;
+use hiroute_management_storage::{PgPool, snapshot::SnapshotProtectionKey};
 use hiroute_product_session::{HostAuthority, ProductSession};
 use serde_json::{Value, json};
 use std::{
@@ -107,14 +107,21 @@ fn retained_preview_reauthorizes_without_repeating_deletion() {
             level_override: None,
         },
     ));
-    let mut management = start_management_with_observation(
+    let mut management = start_management(
         pg.config("runtime"),
         workspace.clone(),
         &root.join("storage"),
         &root.join("run"),
         assets,
         diagnostics.clone(),
-        EnterpriseObservationPorts::postgres(&protection, &cursor).unwrap(),
+        ManagementStartOptions {
+            observation: EnterpriseObservationPorts::postgres(
+                SnapshotProtectionKey::read(&protection).unwrap(),
+                &cursor,
+            )
+            .unwrap(),
+            ..Default::default()
+        },
     )
     .unwrap();
     let client = hiroute_client_core::Client::in_process(

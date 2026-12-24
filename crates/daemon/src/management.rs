@@ -16,16 +16,21 @@ use crate::{
 };
 
 pub(crate) mod budget;
-pub(crate) mod quota_cleanup;
-pub use budget::ManagementBudgetRedisDeployment;
 pub(crate) mod deletion;
+mod mounted_file;
 pub(crate) mod probe;
+pub(crate) mod quota_cleanup;
+mod redis;
 mod rpc;
-pub use deletion::ManagementDeletionRedisDeployment;
+mod runtime;
 mod sync;
 mod tier2;
+pub use mounted_file::{MountedFileError, read_mounted_file};
+pub use redis::ManagementRedisDeployment;
 pub use sync::{GatewaySyncDeployment, GatewaySyncPolicy, ManagementSync, read_deployment};
 pub use tier2::Tier2Deployment;
+pub type ManagementBudgetRedisDeployment = ManagementRedisDeployment;
+pub type ManagementDeletionRedisDeployment = ManagementRedisDeployment;
 #[cfg(test)]
 mod backup_lifecycle_tests;
 #[cfg(test)]
@@ -37,6 +42,7 @@ pub struct ManagementHandle {
     rpc: Option<rpc::Handle>,
     stopped: bool,
     _runtime: EnterpriseRuntime,
+    executor: runtime::ManagementRuntime,
 }
 
 impl ManagementHandle {
@@ -95,6 +101,8 @@ impl ManagementHandle {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
+        self.executor
+            .join(timeout.saturating_sub(started.elapsed()))?;
         self._runtime
             .finish_backup_drain(timeout.saturating_sub(started.elapsed()))
     }
@@ -107,6 +115,27 @@ impl Drop for ManagementHandle {
     }
 }
 
+pub use crate::classifier_diagnostic::classifier_diagnostic;
+pub use crate::control::enterprise_observation::EnterpriseObservationPorts;
+pub use probe::ManagementProbeConfig;
+
+pub struct ManagementStartOptions {
+    pub observation: EnterpriseObservationPorts,
+    pub probe: Option<ManagementProbeConfig>,
+    /// The budget connection also owns scheduled retired-period cleanup.
+    pub budget_read: Option<ManagementRedisDeployment>,
+}
+
+impl Default for ManagementStartOptions {
+    fn default() -> Self {
+        Self {
+            observation: EnterpriseObservationPorts::unavailable(),
+            probe: None,
+            budget_read: None,
+        }
+    }
+}
+
 pub fn start_management(
     config: PgConfig,
     workspace: WorkspaceId,
@@ -114,93 +143,19 @@ pub fn start_management(
     runtime_root: &Path,
     assets: PathBuf,
     diagnostics: Arc<DiagnosticRuntime>,
-) -> Result<ManagementHandle, String> {
-    start_management_with_observation(
-        config,
-        workspace,
-        storage_root,
-        runtime_root,
-        assets,
-        diagnostics,
-        EnterpriseObservationPorts::unavailable(),
-    )
-}
-
-pub use crate::classifier_diagnostic::classifier_diagnostic;
-pub use crate::control::enterprise_observation::EnterpriseObservationPorts;
-pub use probe::ManagementProbeConfig;
-
-pub fn start_management_with_observation(
-    config: PgConfig,
-    workspace: WorkspaceId,
-    storage_root: &Path,
-    runtime_root: &Path,
-    assets: PathBuf,
-    diagnostics: Arc<DiagnosticRuntime>,
-    observation: EnterpriseObservationPorts,
-) -> Result<ManagementHandle, String> {
-    start_management_with_probe(
-        config,
-        workspace,
-        storage_root,
-        runtime_root,
-        assets,
-        diagnostics,
-        observation,
-        None,
-    )
-}
-
-/// Explicit startup composition; role-all and callers without trusted T07 material
-/// retain their existing diagnostic authority.
-#[allow(clippy::too_many_arguments)]
-pub fn start_management_with_probe(
-    config: PgConfig,
-    workspace: WorkspaceId,
-    storage_root: &Path,
-    runtime_root: &Path,
-    assets: PathBuf,
-    diagnostics: Arc<DiagnosticRuntime>,
-    observation: EnterpriseObservationPorts,
-    probe: Option<ManagementProbeConfig>,
-) -> Result<ManagementHandle, String> {
-    start_management_with_budget_read(
-        config,
-        workspace,
-        storage_root,
-        runtime_root,
-        assets,
-        diagnostics,
-        observation,
-        probe,
-        None,
-    )
-}
-
-/// The optional budget connection also owns scheduled retired-period cleanup.
-#[allow(clippy::too_many_arguments)]
-pub fn start_management_with_budget_read(
-    config: PgConfig,
-    workspace: WorkspaceId,
-    storage_root: &Path,
-    runtime_root: &Path,
-    assets: PathBuf,
-    diagnostics: Arc<DiagnosticRuntime>,
-    observation: EnterpriseObservationPorts,
-    probe: Option<ManagementProbeConfig>,
-    budget_read: Option<ManagementBudgetRedisDeployment>,
+    options: ManagementStartOptions,
 ) -> Result<ManagementHandle, String> {
     if !storage_root.is_absolute() || !runtime_root.is_absolute() || !assets.is_absolute() {
         return Err("management roots and console assets must be absolute".into());
     }
+    let mut executor = runtime::ManagementRuntime::start()?;
     let mut runtime = EnterpriseRuntime::open(
         config,
         workspace,
         storage_root,
-        observation,
-        probe,
+        options,
         diagnostics.port(),
-        budget_read,
+        executor.handle(),
     )?;
     let control_start = (|| {
         let mut layout = StandaloneLayout::from_environment().map_err(|error| error.to_string())?;
@@ -221,9 +176,14 @@ pub fn start_management_with_budget_read(
         Ok(parts) => parts,
         Err(error) => {
             runtime.stop_maintenance();
+            let started = std::time::Instant::now();
             return Err(startup_error_after_drain(
                 error,
-                runtime.finish_backup_drain(STARTUP_DRAIN_TIMEOUT),
+                executor.join(STARTUP_DRAIN_TIMEOUT).and_then(|()| {
+                    runtime.finish_backup_drain(
+                        STARTUP_DRAIN_TIMEOUT.saturating_sub(started.elapsed()),
+                    )
+                }),
             ));
         }
     };
@@ -233,6 +193,7 @@ pub fn start_management_with_budget_read(
         rpc: None,
         stopped: false,
         _runtime: runtime,
+        executor,
     };
     let console_start = (|| {
         handle

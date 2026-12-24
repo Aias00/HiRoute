@@ -226,7 +226,7 @@ impl PgObservationStore {
         let q = q.clone();
         let epoch = self.epoch.clone();
         self.bridge.run(Some(Instant::now()+Duration::from_secs(1)),move|pool|async move{
-            let mut db=pool.get().await.map_err(storage)?;let tx=db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(storage)?;let visible=visibility(&tx,workspace.as_str(),&epoch).await?;
+            let mut db=pool.get_fast().await.map_err(storage)?;let tx=db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(storage)?;let visible=visibility(&tx,workspace.as_str(),&epoch).await?;
             let rows=tx.query("SELECT session_id,correlation FROM observation_query_legacy_session WHERE workspace=$1 AND control_epoch=$2 AND ($3::bigint IS NULL OR updated_at_ms>=$3) AND ($4::bigint IS NULL OR updated_at_ms<=$4) AND ($5::text IS NULL OR agent_id=$5) ORDER BY updated_at_ms DESC,session_id LIMIT 201",&[&workspace.as_str(),&epoch,&q.from_ms,&q.to_ms,&q.agent_id]).await.map_err(storage)?;
             if rows.len()>MAX{return Err(Error::InvalidQuery)}let mut sessions=Vec::new();let mut search_count=0usize;let mut search_bytes=0usize;
             let search_sql = format!(
@@ -262,7 +262,7 @@ impl PgObservationStore {
         let epoch = self.epoch.clone();
         let authority = self.authority.clone();
         self.bridge.run(Some(Instant::now()+Duration::from_secs(1)),move|pool|async move{
-            let mut db=pool.get().await.map_err(storage)?;let tx=db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(storage)?;let visible=visibility(&tx,workspace.as_str(),&epoch).await?;
+            let mut db=pool.get_fast().await.map_err(storage)?;let tx=db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(storage)?;let visible=visibility(&tx,workspace.as_str(),&epoch).await?;
             let summary=summary(&tx,&workspace,&epoch,&id).await?;
             let rows=tx.query("SELECT turn_id,request_id,started_at_ms,receipt_id,finished_at_ms FROM observation_query_request WHERE workspace=$1 AND control_epoch=$2 AND session_id=$3 ORDER BY started_at_ms,request_id LIMIT 201",&[&workspace.as_str(),&epoch,&id.as_str()]).await.map_err(storage)?;
             if rows.len()>MAX{return Err(Error::InvalidQuery)}let mut grouped:BTreeMap<String,TurnDetailV1>=BTreeMap::new();let mut receipt_times=BTreeMap::new();let mut identities=MAX;
@@ -284,7 +284,7 @@ impl PgObservationStore {
         self.bridge.run(
             Some(Instant::now() + Duration::from_secs(1)),
             move |pool| async move {
-                let mut db = pool.get().await.map_err(storage)?;
+                let mut db = pool.get_fast().await.map_err(storage)?;
                 let tx = db
                     .build_transaction()
                     .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)

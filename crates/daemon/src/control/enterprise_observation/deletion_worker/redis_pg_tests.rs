@@ -1,6 +1,6 @@
 //! Exercise the real worker with isolated, separately authenticated Redis and PG.
 use super::*;
-use crate::management::ManagementDeletionRedisDeployment;
+use crate::management::{ManagementDeletionRedisDeployment, deletion::SharedDeletion};
 use hiroute_domain::{
     DeletionDataClass, ObservationQueryPort, ProtectedSecret, SessionDeletionSpecV1, SessionId,
 };
@@ -45,7 +45,11 @@ fn management_deletion_acks_only_a_real_redis_receipt() {
         operation_timeout_ms: 5000,
         max_in_flight: 8,
     };
-    let runtime = fixture.runtime();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
     let workspace = common::workspace();
     let pool = runtime.block_on(async {
         let migrate = PgPool::open(fixture.config("migrate")).await.unwrap();
@@ -101,10 +105,10 @@ fn management_deletion_acks_only_a_real_redis_receipt() {
     let mut rejected = config.clone();
     rejected.username = "no-such-fixture-user".into();
     assert!(!step(
-        &runtime,
+        runtime.handle(),
         &store,
         &principal,
-        &rejected.open().unwrap(),
+        &SharedDeletion::open(rejected).unwrap(),
         &cancel,
         &mut sweep
     ));
@@ -115,9 +119,14 @@ fn management_deletion_acks_only_a_real_redis_receipt() {
             .unwrap()
     };
     assert!(!progress().shared_cleanup_complete);
-    let shared = config.open().unwrap();
+    let shared = SharedDeletion::open(config).unwrap();
     assert!(step(
-        &runtime, &store, &principal, &shared, &cancel, &mut sweep
+        runtime.handle(),
+        &store,
+        &principal,
+        &shared,
+        &cancel,
+        &mut sweep
     ));
     assert!(progress().shared_cleanup_complete);
     assert!(

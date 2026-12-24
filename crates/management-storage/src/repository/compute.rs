@@ -65,38 +65,40 @@ pub(super) async fn load<C: GenericClient + Sync>(
     let row=db.query_opt(&format!("SELECT source_json,source_digest,revision,lineage_digest,preferences_json,network_json,api_links_json,owner_operation_id FROM \"{schema}\".compute_management_sources WHERE workspace_id=$1 AND source_id=$2"),&[&workspace,&source]).await.map_err(database)?;
     let mut result = row
         .as_ref()
-        .map(|row| {
-            let value = SourceState {
-                source: decode(&field::<String>(row, 0)?)?,
-                preferences: decode(&field::<String>(row, 4)?)?,
-                network: field::<Option<String>>(row, 5)?
-                    .as_deref()
-                    .map(decode)
-                    .transpose()?,
-                api_links: decode(&field::<String>(row, 6)?)?,
-                bindings: BTreeMap::new(),
-            };
-            value.validate()?;
-            if value.source.source_id != source
-                || value.source.revision != unsigned(field(row, 2)?)?
-                || value.source.lineage_digest.as_str() != field::<String>(row, 3)?
-                || value
-                    .source
-                    .digest()
-                    .map_err(|_| corrupt("compute.pg.source_digest"))?
-                    .as_str()
-                    != field::<String>(row, 1)?
-            {
-                return Err(corrupt("compute.pg.source_identity"));
-            }
-            Ok((value, field(row, 7)?))
-        })
+        .map(|row| source_state_row(row, source))
         .transpose()?;
     if let Some((value, _)) = &mut result {
         value.bindings = budgets::bindings(db, schema, workspace, source).await?;
         value.validate()?;
     }
     Ok(result)
+}
+
+fn source_state_row(row: &tokio_postgres::Row, source: &str) -> PortResult<(SourceState, String)> {
+    let value = SourceState {
+        source: decode(&field::<String>(row, 0)?)?,
+        preferences: decode(&field::<String>(row, 4)?)?,
+        network: field::<Option<String>>(row, 5)?
+            .as_deref()
+            .map(decode)
+            .transpose()?,
+        api_links: decode(&field::<String>(row, 6)?)?,
+        bindings: BTreeMap::new(),
+    };
+    value.validate()?;
+    if value.source.source_id != source
+        || value.source.revision != unsigned(field(row, 2)?)?
+        || value.source.lineage_digest.as_str() != field::<String>(row, 3)?
+        || value
+            .source
+            .digest()
+            .map_err(|_| corrupt("compute.pg.source_digest"))?
+            .as_str()
+            != field::<String>(row, 1)?
+    {
+        return Err(corrupt("compute.pg.source_identity"));
+    }
+    Ok((value, field(row, 7)?))
 }
 
 pub(super) async fn write(
@@ -395,6 +397,50 @@ impl PgControlRepository {
         ComputeManagementStoredSnapshotV2,
         BTreeMap<String, NativeNetworkModeV1>,
     )> {
+        let (revisions, states) = self.compute_management_snapshot_states(workspace)?;
+        let mut network_modes = BTreeMap::new();
+        let sources = states
+            .into_iter()
+            .map(|state| {
+                if let Some(network) = state.network {
+                    network_modes.insert(network.source_id, network.policy.mode());
+                }
+                state.source
+            })
+            .collect();
+        Ok((
+            ComputeManagementStoredSnapshotV2 { revisions, sources },
+            network_modes,
+        ))
+    }
+
+    /// Read routing sources and their defaults from the same validated snapshot.
+    pub fn compute_management_snapshot_with_preferences(
+        &self,
+        workspace: &WorkspaceId,
+    ) -> PortResult<(
+        ComputeManagementStoredSnapshotV2,
+        BTreeMap<String, SourceDefaultPreferencesV1>,
+    )> {
+        let (revisions, states) = self.compute_management_snapshot_states(workspace)?;
+        let mut preferences = BTreeMap::new();
+        let sources = states
+            .into_iter()
+            .map(|state| {
+                preferences.insert(state.source.source_id.clone(), state.preferences);
+                state.source
+            })
+            .collect();
+        Ok((
+            ComputeManagementStoredSnapshotV2 { revisions, sources },
+            preferences,
+        ))
+    }
+
+    fn compute_management_snapshot_states(
+        &self,
+        workspace: &WorkspaceId,
+    ) -> PortResult<(RevisionSetV1, Vec<SourceState>)> {
         self.check_workspace(workspace)?;
         let schema = self.schema().to_owned();
         let workspace = workspace.clone();
@@ -406,21 +452,20 @@ impl PgControlRepository {
                 .start().await.map_err(database)?;
             let revisions = records::revisions(&tx, &schema, workspace.as_str()).await?;
             let rows = tx.query(
-                &format!("SELECT source_id FROM \"{schema}\".compute_management_sources WHERE workspace_id=$1 ORDER BY source_id"),
+                &format!("SELECT source_json,source_digest,revision,lineage_digest,preferences_json,network_json,api_links_json,owner_operation_id,source_id FROM \"{schema}\".compute_management_sources WHERE workspace_id=$1 ORDER BY source_id"),
                 &[&workspace.as_str()],
             ).await.map_err(database)?;
-            let mut sources = Vec::with_capacity(rows.len());
-            let mut network_modes = BTreeMap::new();
+            let mut bindings = budgets::snapshot_bindings(&tx, &schema, workspace.as_str()).await?;
+            let mut states = Vec::with_capacity(rows.len());
             for row in rows {
-                let (saved, _) = load(&tx, &schema, workspace.as_str(), &field::<String>(&row, 0)?)
-                    .await?.ok_or_else(|| corrupt("compute.pg.snapshot"))?;
-                if let Some(network) = saved.network {
-                    network_modes.insert(network.source_id, network.policy.mode());
-                }
-                sources.push(saved.source);
+                let source: String = field(&row, 8)?;
+                let (mut saved, _) = source_state_row(&row, &source)?;
+                saved.bindings = bindings.remove(&source).unwrap_or_default();
+                saved.validate()?;
+                states.push(saved);
             }
             tx.commit().await.map_err(database)?;
-            Ok((ComputeManagementStoredSnapshotV2 { revisions, sources }, network_modes))
+            Ok((revisions, states))
         })
     }
 }

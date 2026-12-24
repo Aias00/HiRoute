@@ -161,7 +161,7 @@ impl ObservationQueryPort for PgObservationStore {
         let request = request.clone();
         let epoch = self.epoch.clone();
         self.bridge.run(read_deadline(&r), move |pool| async move {
-            let mut db = pool.get().await.map_err(storage)?;
+            let mut db = pool.get_fast().await.map_err(storage)?;
             let tx = db.build_transaction()
                 .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
                 .read_only(true).start().await.map_err(storage)?;
@@ -191,7 +191,7 @@ impl ObservationQueryPort for PgObservationStore {
         let epoch = self.epoch.clone();
         let authority = self.authority.clone();
         self.bridge.run(read_deadline(&r), move |pool| async move {
-            let mut db = pool.get().await.map_err(storage)?;
+            let mut db = pool.get_fast().await.map_err(storage)?;
             let tx = db.build_transaction()
                 .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
                 .read_only(true).start().await.map_err(storage)?;
@@ -270,7 +270,7 @@ impl ObservationQueryPort for PgObservationStore {
         let epoch = self.epoch.clone();
         let authority = self.authority.clone();
         self.bridge.run(read_deadline(&r), move |pool| async move {
-            let mut db = pool.get().await.map_err(storage)?;
+            let mut db = pool.get_fast().await.map_err(storage)?;
             let tx = db
                 .build_transaction()
                 .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
@@ -367,7 +367,7 @@ impl ObservationQueryPort for PgObservationStore {
         self.check_workspace(r.workspace())?;
         let r = r.clone();
         let epoch = self.epoch.clone();
-        self.bridge.run(read_deadline(&r),move|pool|async move{let db=pool.get().await.map_err(storage)?;let row=db.query_opt("SELECT quality_revision,visibility FROM observation_query_meta WHERE workspace=$1 AND control_epoch=$2",&[&r.workspace().as_str(),&epoch]).await.map_err(storage)?;row.map(|row|Ok((u64::try_from(row.try_get::<_,i64>(0).map_err(storage)?).map_err(storage)?,u64::try_from(row.try_get::<_,i64>(1).map_err(storage)?).map_err(storage)?))).unwrap_or(Ok((0,0)))})
+        self.bridge.run(read_deadline(&r),move|pool|async move{let db=pool.get_fast().await.map_err(storage)?;let row=db.query_opt("SELECT quality_revision,visibility FROM observation_query_meta WHERE workspace=$1 AND control_epoch=$2",&[&r.workspace().as_str(),&epoch]).await.map_err(storage)?;row.map(|row|Ok((u64::try_from(row.try_get::<_,i64>(0).map_err(storage)?).map_err(storage)?,u64::try_from(row.try_get::<_,i64>(1).map_err(storage)?).map_err(storage)?))).unwrap_or(Ok((0,0)))})
     }
     fn observed_routing_timeline(
         &self,

@@ -1,4 +1,4 @@
-use super::start_management;
+use super::{ManagementStartOptions, start_management};
 use hiroute_diagnostics::{
     event::ProcessRole,
     record::Component,
@@ -44,6 +44,7 @@ fn failed_management_startups_and_normal_shutdown_leave_drained_boots() {
             &runtime,
             assets.clone(),
             diagnostics.clone(),
+            ManagementStartOptions::default(),
         )
     };
     let assert_drained_boots = |expected| {
@@ -82,25 +83,26 @@ fn failed_management_startups_and_normal_shutdown_leave_drained_boots() {
     drop(management);
     // The budget worker must not require Redis on the startup path or wait
     // for its one-minute timer before the backup owner can drain.
-    let mut with_timer = super::start_management_with_budget_read(
+    let mut with_timer = start_management(
         fixture.config("runtime"),
         workspace,
         &storage,
         &runtime,
         assets,
         diagnostics.clone(),
-        super::EnterpriseObservationPorts::unavailable(),
-        None,
-        Some(super::ManagementBudgetRedisDeployment {
-            url: "rediss://localhost:1/0".into(),
-            username: "fixture".into(),
-            password_file: root.join("unused-password"),
-            ca_file: root.join("unused-ca"),
-            prefix: "fixture:".into(),
-            connection_timeout_ms: 1000,
-            operation_timeout_ms: 1000,
-            max_in_flight: 1,
-        }),
+        ManagementStartOptions {
+            budget_read: Some(super::ManagementBudgetRedisDeployment {
+                url: "rediss://localhost:1/0".into(),
+                username: "fixture".into(),
+                password_file: root.join("unused-password"),
+                ca_file: root.join("unused-ca"),
+                prefix: "fixture:".into(),
+                connection_timeout_ms: 1000,
+                operation_timeout_ms: 1000,
+                max_in_flight: 1,
+            }),
+            ..ManagementStartOptions::default()
+        },
     )
     .unwrap();
     let started = std::time::Instant::now();

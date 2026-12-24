@@ -2,6 +2,23 @@
 //! standalone component head is not a second wire sequence authority.
 use super::*;
 use std::collections::BTreeSet;
+use std::sync::atomic::Ordering;
+
+pub(crate) async fn installed_for_pool(
+    tx: &Transaction<'_>,
+    pool: &crate::PgPool,
+) -> Result<bool, Error> {
+    if pool.compensation_installed.load(Ordering::Acquire) {
+        return Ok(true);
+    }
+    let present = installed(tx, &pool.config.schema).await?;
+    // Runtime schema changes require a new admitted pool. Cache only a complete
+    // layout, so legacy databases can still discover a subsequent installation.
+    if present {
+        pool.compensation_installed.store(true, Ordering::Release);
+    }
+    Ok(present)
+}
 
 pub(crate) async fn installed(tx: &Transaction<'_>, schema: &str) -> Result<bool, Error> {
     let names = [
@@ -114,13 +131,13 @@ async fn fence_workspace(tx: &Transaction<'_>, scope: Scope<'_>, lock: &str) -> 
 /// sticky-reset checks. Use the session's accepted cleared value, not raw input.
 pub(crate) async fn acknowledge_sync(
     tx: &Transaction<'_>,
-    schema: &str,
+    pool: &crate::PgPool,
     scope: Scope<'_>,
     replica: &Replica,
     cleared: u64,
     issued: u64,
 ) -> Result<(), Error> {
-    if !installed(tx, schema).await? {
+    if !installed_for_pool(tx, pool).await? {
         return Ok(());
     }
     scope.validate()?;

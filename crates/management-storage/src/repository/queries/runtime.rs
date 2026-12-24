@@ -1,5 +1,6 @@
 //! Workspace-scoped inputs for the existing management compiler.
 use super::*;
+use std::collections::BTreeMap;
 
 impl PgControlRepository {
     pub fn desired_state(&self, workspace: &WorkspaceId) -> PortResult<Option<serde_json::Value>> {
@@ -42,23 +43,42 @@ impl PgControlRepository {
     }
 
     pub fn credential_pool(&self, id: &str) -> PortResult<Option<CredentialPoolV1>> {
+        self.credential_pools(&[id.to_owned()])?
+            .remove(id)
+            .transpose()
+    }
+
+    /// Read only the referenced pools, preserving the repository's workspace boundary.
+    /// Record errors stay with their pool so callers that skip stale projections
+    /// retain the same validation behavior as individual pool reads.
+    pub fn credential_pools(
+        &self,
+        ids: &[String],
+    ) -> PortResult<BTreeMap<String, PortResult<CredentialPoolV1>>> {
+        if ids.is_empty() {
+            return Ok(BTreeMap::new());
+        }
         let schema = self.schema().to_owned();
         let workspace = self.workspace().clone();
-        let id = id.to_owned();
+        let ids = ids.to_vec();
         self.run(move |pool| async move {
             let client = pool.get().await.map_err(|_| unavailable("compute.pg.acquire"))?;
-            let query = format!("SELECT pool_json, pool_digest, source_id FROM \"{schema}\".credential_pools WHERE workspace_id = $1 AND pool_id = $2");
-            let row = client.query_opt(&query, &[&workspace.as_str(), &id]).await.map_err(database)?;
-            row.map(|row| {
-                let value: CredentialPoolV1 = checked(&row, 0)?;
-                value.validate().map_err(|_| corrupt("compute.pg.pool"))?;
-                if value.pool_id != id || value.source_id != field::<String>(&row, 2)? {
-                    return Err(corrupt("compute.pg.pool_identity"));
-                }
-                Ok(value)
-            }).transpose()
+            let query = format!("SELECT pool_json, pool_digest, source_id, pool_id FROM \"{schema}\".credential_pools WHERE workspace_id = $1 AND pool_id = ANY($2::text[]) ORDER BY pool_id");
+            let rows = client.query(&query, &[&workspace.as_str(), &ids]).await.map_err(database)?;
+            rows.iter().map(|row| {
+                Ok((field(row, 3)?, credential_pool_row(row)))
+            }).collect()
         })
     }
+}
+
+fn credential_pool_row(row: &tokio_postgres::Row) -> PortResult<CredentialPoolV1> {
+    let value: CredentialPoolV1 = checked(row, 0)?;
+    value.validate().map_err(|_| corrupt("compute.pg.pool"))?;
+    if value.pool_id != field::<String>(row, 3)? || value.source_id != field::<String>(row, 2)? {
+        return Err(corrupt("compute.pg.pool_identity"));
+    }
+    Ok(value)
 }
 
 fn projection_row(
