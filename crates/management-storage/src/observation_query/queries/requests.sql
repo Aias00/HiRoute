@@ -1,9 +1,9 @@
 SELECT r.request_id,r.session_id,r.started_at_ms,r.summary,l.body,l.conflicted,l.run_id,
        n.changed,n.previous_turn,n.previous_model,n.final_model
-FROM {requests} r
+FROM observation_query_request r
 LEFT JOIN observation_query_relation l USING(workspace,control_epoch,request_id)
 LEFT JOIN turn_changes n ON n.control_epoch=r.control_epoch AND n.request_id=r.request_id
-WHERE r.workspace=$1 AND {scope} AND r.started_at_ms >= $3 AND r.started_at_ms < $4 AND r.id <= $5
+WHERE r.workspace=$1 AND r.control_epoch=$2 AND r.started_at_ms >= $3 AND r.started_at_ms < $4 AND r.id <= $5
   AND ($6::text IS NULL OR r.session_id=$6)
   AND ($7::text IS NULL OR r.request_id=$7)
   AND ($8::text IS NULL OR r.agent_id=$8)

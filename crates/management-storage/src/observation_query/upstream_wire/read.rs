@@ -146,23 +146,21 @@ impl PgObservationStore {
         render: impl FnOnce(UpstreamWireCapturePage<Capture>) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
         reader.check(now_ms, true, false)?;
+        self.check_workspace(reader.workspace())?;
         if limit == 0 || limit > 4 {
             return Err(Error::InvalidQuery);
         }
         let r = reader.clone();
         let request = request_id.clone();
-        let current = self.epoch.clone();
-        let bound = self.read_workspace.clone();
+        let epoch = self.epoch.clone();
         let started = Instant::now();
         self.bridge.run(read_deadline(&r), move |pool| async move {
             let permit = READERS.try_acquire().map_err(|_| Error::ReaderBusy)?;
             let mut db = pool.get().await.map_err(storage)?;
             let tx = db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
                 .read_only(true).start().await.map_err(storage)?;
-            let target = recovery::target(&tx, bound.as_ref(), &r, &current, &request, true).await?;
-            let epoch = &target.epoch;
-            queries::authorize(&tx, &r, epoch, request.as_str(), now_ms).await?;
-            let visible = visibility(&tx, r.workspace().as_str(), epoch).await?;
+            queries::authorize(&tx, &r, &epoch, request.as_str(), now_ms).await?;
+            let visible = visibility(&tx, r.workspace().as_str(), &epoch).await?;
             let rows = tx.query(
                 "SELECT c.capture_id,c.attempt_ordinal,c.body,c.digest,
                         LEAST(c.expires_at_ms,r.started_at_ms+COALESCE(u.retention_days,7)::bigint*86400000)
@@ -210,8 +208,7 @@ impl PgObservationStore {
                 Ok::<_, Error>((render(UpstreamWireCapturePage { attempts, next_after_attempt })?, expires))
             }).await.map_err(storage)??;
             let db = pool.get().await.map_err(storage)?;
-            check_visibility(&db, r.workspace().as_str(), epoch, visible).await?;
-            recovery::check(&db, r.workspace(), &current, &target).await?;
+            check_visibility(&db, r.workspace().as_str(), &epoch, visible).await?;
             let finished_ms = now_ms.saturating_add(started.elapsed().as_millis().min(i64::MAX as u128) as i64);
             if expires <= finished_ms {
                 return Err(Error::StalePreview);

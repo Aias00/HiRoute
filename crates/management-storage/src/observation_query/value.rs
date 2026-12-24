@@ -1,10 +1,9 @@
-//! Exact request-pinned value reads across the operator-admitted epoch lineage.
+//! Exact request-pinned value reads from the serving epoch.
 use super::*;
 use hiroute_domain::*;
 mod aggregate;
 mod archived;
 pub(super) use aggregate::ValueAggregate;
-use recovery::{ListParameters, ListScope};
 const DAY: i64 = 86_400_000;
 
 fn identifier(s: &str) -> bool {
@@ -31,7 +30,7 @@ fn add_row(aggregate: &mut ValueAggregate, row: &tokio_postgres::Row) -> Result<
 async fn totals(
     tx: &tokio_postgres::Transaction<'_>,
     reader: &ObservationReaderContext,
-    scope: &ListScope,
+    epoch: &str,
     watermark: i64,
     q: &ObservationValueQueryV2,
     now: i64,
@@ -48,31 +47,19 @@ async fn totals(
     let runs = reader
         .allowed_runs()
         .map(|v| v.iter().cloned().collect::<Vec<_>>());
-    let population = scope
-        .population(
-            tx,
-            from,
-            q.to_ms,
-            watermark,
-            runs.as_ref(),
-            ListParameters {
-                epochs: "$2",
-                from: "$3",
-                to: "$4",
-                watermark: "$5",
-            },
-        )
-        .await?;
-    let selected = format!(
-        "{} value_requests AS (SELECT r.* FROM {} r LEFT JOIN observation_query_relation l USING(workspace,control_epoch,request_id) WHERE r.workspace=$1 AND {} AND r.started_at_ms>=$3 AND r.started_at_ms<$4 AND r.id<=$5 AND ($6::text IS NULL OR r.session_id=$6) AND ($7::text IS NULL OR r.plan_id=$7) AND ($8::text[] IS NULL OR (NOT l.conflicted AND l.run_id=ANY($8)))) ",
-        population.prefix, population.requests, population.scope
-    );
     let rows = tx
         .query(
-            &(selected + "SELECT valuation,billing,traffic_kind,request_id FROM value_requests"),
+            "SELECT r.valuation,r.billing,r.traffic_kind,r.request_id
+             FROM observation_query_request r
+             LEFT JOIN observation_query_relation l USING(workspace,control_epoch,request_id)
+             WHERE r.workspace=$1 AND r.control_epoch=$2
+               AND r.started_at_ms>=$3 AND r.started_at_ms<$4 AND r.id<=$5
+               AND ($6::text IS NULL OR r.session_id=$6)
+               AND ($7::text IS NULL OR r.plan_id=$7)
+               AND ($8::text[] IS NULL OR (NOT l.conflicted AND l.run_id=ANY($8)))",
             &[
                 &reader.workspace().as_str(),
-                &scope.epochs,
+                &epoch,
                 &from,
                 &q.to_ms,
                 &watermark,
@@ -91,7 +78,7 @@ async fn totals(
     let archive = if scoped {
         false
     } else {
-        archived::totals(tx, reader, scope, watermark, q, now, &mut aggregate).await?
+        archived::totals(tx, reader, epoch, q, now, &mut aggregate).await?
     };
     aggregate.summary(q, scoped && from > q.from_ms, archive)
 }
@@ -105,6 +92,7 @@ impl PgObservationStore {
         now: i64,
     ) -> Result<ObservationValueReportV2, Error> {
         reader.check(now, false, false)?;
+        self.check_workspace(reader.workspace())?;
         if q.from_ms < 0
             || q.from_ms > q.to_ms
             || [&q.session_id, &q.plan_id, &q.currency]
@@ -121,7 +109,6 @@ impl PgObservationStore {
             .with_query_deadline(read_deadline(reader).ok_or(Error::ReadTimeout)?);
         let q = q.clone();
         let epoch = self.epoch.clone();
-        let bound = self.read_workspace.clone();
         self.bridge
             .run(read_deadline(&reader), move |pool| async move {
                 let mut db = pool.get().await.map_err(storage)?;
@@ -132,9 +119,9 @@ impl PgObservationStore {
                     .start()
                     .await
                     .map_err(storage)?;
-                let scope = ListScope::capture(&*tx, bound.as_ref(), &reader, &epoch).await?;
-                let watermark = scope.watermark(&*tx).await?;
-                let summary = totals(&tx, &reader, &scope, watermark, &q, now).await?;
+                let visibility = visibility(&tx, reader.workspace().as_str(), &epoch).await?;
+                let watermark = request_watermark(&tx, reader.workspace().as_str(), &epoch).await?;
+                let summary = totals(&tx, &reader, &epoch, watermark, &q, now).await?;
                 let mut days = Vec::new();
                 if group == ValueGroupByV1::Day {
                     let mut from = q.from_ms;
@@ -144,7 +131,7 @@ impl PgObservationStore {
                             totals(
                                 &tx,
                                 &reader,
-                                &scope,
+                                &epoch,
                                 watermark,
                                 &ObservationValueQueryV2 {
                                     from_ms: from,
@@ -159,7 +146,7 @@ impl PgObservationStore {
                     }
                 }
                 tx.commit().await.map_err(storage)?;
-                scope.check(&**db).await?;
+                check_visibility(&db, reader.workspace().as_str(), &epoch, visibility).await?;
                 reader.check(now, false, false)?;
                 Ok(ObservationValueReportV2 {
                     summary,

@@ -110,7 +110,7 @@ impl PgPool {
         grant: &QuotaProvisionGrant,
     ) -> Result<QuotaAuthorizationReceipt, QuotaProvisionError> {
         grant.validate()?;
-        if grant.import.is_some() || grant.workspace_id != *workspace {
+        if grant.workspace_id != *workspace {
             return Err(QuotaProvisionError::InvalidGrant);
         }
         self.probe().await.map_err(failed)?;

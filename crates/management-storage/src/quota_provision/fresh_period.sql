@@ -11,8 +11,7 @@ BEGIN
  SELECT * INTO g FROM {schema}.quota_provision_grants WHERE grant_id=id;
  IF NOT FOUND OR NOT g.claimed OR g.grant_digest IS DISTINCT FROM expected_digest THEN RETURN false; END IF;
  doc:=g.grant_json::jsonb;
- IF coalesce(doc->'import','null'::jsonb)<>'null'::jsonb
-    OR doc->>'grant_id' IS DISTINCT FROM g.grant_id
+ IF doc->>'grant_id' IS DISTINCT FROM g.grant_id
     OR doc->>'workspace_id' IS DISTINCT FROM g.workspace_id
     OR doc->>'redis_target' IS DISTINCT FROM g.redis_target
     OR doc->>'redis_prefix' IS DISTINCT FROM g.redis_prefix THEN RETURN false; END IF;

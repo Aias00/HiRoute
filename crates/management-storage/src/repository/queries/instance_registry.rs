@@ -1,12 +1,8 @@
-//! Visibility and retirement of T07's committed sync sessions.
+//! Retirement fencing for T07's committed sync sessions.
 use super::super::{PgControlRepository, sql::*};
 use deadpool_postgres::Transaction;
 use hiroute_control_protocol::v1::{BundleVersion, InstanceIdentity};
-use hiroute_domain::{
-    PortErrorCode, PortResult,
-    sync_instance::{SyncInstanceStatus, SyncInstanceView},
-};
-use tokio_postgres::Row;
+use hiroute_domain::{PortErrorCode, PortResult};
 
 impl PgControlRepository {
     /// In the authenticated SyncConfig handler, call this before T07 changes a
@@ -141,34 +137,6 @@ impl PgControlRepository {
         }
         Ok(now)
     }
-
-    /// Read one statement snapshot for this workspace. The contact window is
-    /// management policy. Expiry changes only the projected status.
-    pub fn list_sync_instances(&self, contact_window_ms: u64) -> PortResult<Vec<SyncInstanceView>> {
-        if contact_window_ms == 0 {
-            return Err(invalid("sync_instance.contact_window"));
-        }
-        let schema = self.schema().to_owned();
-        let workspace = self.workspace().to_string();
-        self.run(move |pool| async move {
-            let client = pool.get().await.map_err(|_| unavailable("sync_instance.pg.acquire"))?;
-            let rows = client.query(
-                &format!(
-                    "SELECT s.namespace, s.service_account, s.pod_name, s.pod_uid, s.process_epoch,
-                            w.control_epoch, w.active_bundle_revision::text,
-                            s.control_epoch, s.confirmed_revision::text,
-                            s.delivered_through::text, s.cleared_through::text, s.last_contact_at_ms,
-                            floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint
-                     FROM \"{schema}\".gateway_sync_sessions s
-                     JOIN \"{schema}\".gateway_sync_workspaces w USING (workspace_id)
-                     WHERE s.workspace_id = $1 AND NOT s.superseded
-                     ORDER BY s.namespace, s.pod_name"
-                ),
-                &[&workspace],
-            ).await.map_err(database)?;
-            rows.iter().map(|row| project(row, contact_window_ms)).collect()
-        })
-    }
 }
 
 fn known_contact(retired: Option<bool>, last: Option<i64>, now: u64) -> PortResult<Option<u64>> {
@@ -224,49 +192,9 @@ fn counter(value: String) -> PortResult<u64> {
     value.parse().map_err(|_| corrupt("sync_instance.counter"))
 }
 
-fn status(now: u64, contact: u64, window: u64, confirmed: Option<u64>) -> SyncInstanceStatus {
-    if now.saturating_sub(contact) > window {
-        SyncInstanceStatus::Unknown
-    } else if confirmed.is_none() {
-        SyncInstanceStatus::Unconfirmed
-    } else {
-        SyncInstanceStatus::Contacted
-    }
-}
-
-fn project(row: &Row, window: u64) -> PortResult<SyncInstanceView> {
-    let confirmed = field::<Option<String>>(row, 8)?.map(counter).transpose()?;
-    let contact = unsigned(field(row, 11)?)?;
-    let now = unsigned(field(row, 12)?)?;
-    Ok(SyncInstanceView {
-        namespace: field(row, 0)?,
-        service_account: field(row, 1)?,
-        pod_name: field(row, 2)?,
-        pod_uid: field(row, 3)?,
-        process_epoch: field(row, 4)?,
-        target_control_epoch: field(row, 5)?,
-        target_revision: field::<Option<String>>(row, 6)?.map(counter).transpose()?,
-        control_epoch: field(row, 7)?,
-        confirmed_revision: confirmed,
-        delivered_through: counter(field(row, 9)?)?,
-        cleared_through: counter(field(row, 10)?)?,
-        last_contact_at_ms: contact,
-        status: status(now, contact, window, confirmed),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn window_boundary_and_unconfirmed_sessions() {
-        assert_eq!(status(110, 100, 10, None), SyncInstanceStatus::Unconfirmed);
-        assert_eq!(status(110, 100, 10, Some(1)), SyncInstanceStatus::Contacted);
-        assert_eq!(status(111, 100, 10, Some(1)), SyncInstanceStatus::Unknown);
-        assert_eq!(status(111, 100, 10, None), SyncInstanceStatus::Unknown);
-        assert_eq!(status(99, 100, 10, Some(1)), SyncInstanceStatus::Contacted);
-    }
 
     #[test]
     fn only_a_current_session_can_renew_contact() {

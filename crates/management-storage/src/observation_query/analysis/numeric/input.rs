@@ -218,7 +218,6 @@ pub(crate) fn project(
         }),
     };
     Ok(AnalysisNumericRow {
-        source_epoch: String::new(),
         anchor_id: String::new(),
         request_id: source.request_id,
         session_id: source.session_id,

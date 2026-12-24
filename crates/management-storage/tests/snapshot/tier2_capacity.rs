@@ -5,7 +5,6 @@ use serde_json::Value;
 use tokio_postgres::Client;
 
 pub(super) async fn rejected_append_commits_prefix_and_allows_gap_and_suffix(
-    fixture: &Fixture,
     db: &Client,
     store: &PgTier2Store,
     instance: &v1::InstanceIdentity,
@@ -188,6 +187,4 @@ pub(super) async fn rejected_append_commits_prefix_and_allows_gap_and_suffix(
     assert_eq!(row.get::<_, i64>(3), rejected_at);
     assert_eq!(row.get::<_, i64>(4), 0);
     assert!(row.get::<_, bool>(5));
-
-    receipts::check_compaction(fixture, db, store, instance, grant, &records[1], append_ack).await;
 }

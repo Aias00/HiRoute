@@ -1,4 +1,3 @@
-use super::recovery::{ListParameters, ListScope};
 use super::*;
 use hiroute_domain::*;
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -18,6 +17,7 @@ impl PgObservationStore {
         now: i64,
     ) -> Result<ObservationSessionPageV2, Error> {
         reader.check(now, false, false)?;
+        self.check_workspace(reader.workspace())?;
         if q.from_ms < 0 || q.from_ms >= q.to_ms || q.limit == 0 || q.limit > 200 {
             return Err(Error::InvalidQuery);
         }
@@ -25,7 +25,6 @@ impl PgObservationStore {
         let q = q.clone();
         let epoch = self.epoch.clone();
         let authority = self.authority.clone();
-        let bound_workspace = self.read_workspace.clone();
         self.bridge
             .run(read_deadline(&reader), move |pool| async move {
                 let mut db = pool.get().await.map_err(storage)?;
@@ -36,18 +35,10 @@ impl PgObservationStore {
                     .start()
                     .await
                     .map_err(storage)?;
-                let (page, scope) = session_page(
-                    &tx,
-                    bound_workspace.as_ref(),
-                    &reader,
-                    &q,
-                    now,
-                    &epoch,
-                    &authority,
-                )
-                .await?;
+                let (page, visibility) =
+                    session_page(&tx, &reader, &q, now, &epoch, &authority).await?;
                 tx.commit().await.map_err(storage)?;
-                scope.check(&**db).await?;
+                check_visibility(&db, reader.workspace().as_str(), &epoch, visibility).await?;
                 reader.check(now, false, false)?;
                 Ok(page)
             })
@@ -56,32 +47,19 @@ impl PgObservationStore {
 
 async fn session_page(
     tx: &tokio_postgres::Transaction<'_>,
-    bound_workspace: Option<&WorkspaceId>,
     reader: &ObservationReaderContext,
     q: &ObservationRequestQuery,
     now: i64,
     epoch: &str,
     authority: &hiroute_observation::DigestAuthority,
-) -> Result<(ObservationSessionPageV2, ListScope), Error> {
-    let read_scope = ListScope::capture(tx, bound_workspace, reader, epoch).await?;
+) -> Result<(ObservationSessionPageV2, i64), Error> {
     let workspace = reader.workspace().as_str();
-    let visibility = read_scope.visibility()?;
-    let recovered = read_scope.recovered();
+    let visibility = visibility(tx, workspace, epoch).await?;
     let mut normalized = q.clone();
     normalized.cursor = None;
-    let binding = if recovered {
-        CanonicalDigest::of(&(
-            "pg-sessions/recovery-v1",
-            reader.binding()?,
-            &read_scope.epochs,
-            &read_scope.visible,
-            &normalized,
-        ))
-    } else {
-        CanonicalDigest::of(&("pg-sessions/v1", reader.binding()?, &epoch, &normalized))
-    }
-    .map_err(storage)?
-    .to_string();
+    let binding = CanonicalDigest::of(&("pg-sessions/v1", reader.binding()?, &epoch, &normalized))
+        .map_err(storage)?
+        .to_string();
     let cursor = if let Some(value) = &q.cursor {
         let cursor: Cursor = decode_cursor(authority, value)?;
         if cursor.binding != binding || cursor.visibility != visibility {
@@ -89,8 +67,7 @@ async fn session_page(
         }
         cursor
     } else {
-        // The database identity column bounds inserts across all authorized epochs.
-        let watermark = read_scope.watermark(tx).await?;
+        let watermark = request_watermark(tx, workspace, epoch).await?;
         Cursor {
             binding,
             visibility,
@@ -106,38 +83,11 @@ async fn session_page(
         now.saturating_sub(hiroute_observation::managed_text::RETENTION_MS)
             .saturating_add(1),
     );
-    let population = read_scope
-        .population(
-            tx,
-            from,
-            q.to_ms,
-            cursor.watermark,
-            runs.as_ref(),
-            ListParameters {
-                epochs: "$2",
-                from: "$3",
-                to: "$4",
-                watermark: "$5",
-            },
-        )
-        .await?;
-    let cte = native_turns::scoped_cte(
-        &population.prefix,
-        population.requests,
-        &population.scope,
-        "$3",
-        "$4",
-        "$5",
-        "$12",
-    );
-    let request_state =
-        content_state::read_sql("r", "r.control_epoch<>($2::text[])[cardinality($2)]", "$17");
+    let cte = native_turns::scoped_cte("$3", "$4", Some("$5"), "$12");
+    let request_state = content_state::read_sql("r", "$17");
     let sql = cte
         + &format!(
             include_str!("sessions/page.sql"),
-            requests = population.requests,
-            scope = population.scope,
-            content_deleted = population.content_deleted,
             request_state = request_state,
             session_state = content_state::SESSION_SQL,
         );
@@ -146,7 +96,7 @@ async fn session_page(
             &sql,
             &[
                 &workspace,
-                &read_scope.epochs,
+                &epoch,
                 &from,
                 &q.to_ms,
                 &cursor.watermark,
@@ -214,6 +164,6 @@ async fn session_page(
             sessions,
             next_cursor,
         },
-        read_scope,
+        visibility,
     ))
 }

@@ -4,8 +4,6 @@
 //! before opening a restored epoch. Redis calls belong after the outer commit.
 pub(crate) mod production;
 mod progress;
-pub(crate) mod recovery;
-mod recovery_witness;
 #[cfg(test)]
 mod tests;
 pub use progress::{Job, Progress, acknowledge, confirm_shared, pending_shared, progress};

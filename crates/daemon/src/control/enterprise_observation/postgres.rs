@@ -61,9 +61,6 @@ impl Keys {
         let mut store = PgObservationStore::from_pool(pool, epoch, self.cursor)
             .map_err(|_| "management observation schema unavailable")?;
         store
-            .bind_recovery_reads(repository.workspace())
-            .map_err(|_| "management observation recovery lineage unavailable")?;
-        store
             .bind_authority(repository.workspace())
             .map_err(|_| "management observation cursor key mismatch")?;
         store

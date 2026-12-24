@@ -2,8 +2,6 @@
 //! come from scope admission; prices and view arithmetic belong to the caller.
 mod input;
 mod live;
-mod recovered;
-mod recovered_live;
 mod write;
 
 use super::scope::Scope;
@@ -47,8 +45,6 @@ pub(crate) struct NumericRecorded {
 pub(crate) struct AnalysisNumericRow {
     #[serde(skip)]
     pub anchor_id: String,
-    #[serde(skip)]
-    pub source_epoch: String,
     pub request_id: String,
     pub session_id: String,
     pub at_ms: i64,
@@ -70,7 +66,6 @@ pub(crate) struct AnalysisNumericRow {
 }
 
 pub(crate) struct NumericRead {
-    pub pins: Option<Vec<u64>>,
     pub watermark: u64,
     pub progress: Option<AnalysisProgressV1>,
     pub rows: Vec<AnalysisNumericRow>,
@@ -172,26 +167,13 @@ async fn progress(
 /// Reads in the caller's scope transaction. Before the first successful pin,
 /// reconciliation covers the whole captured population, including other pages.
 /// Later pending work belongs to newer E and cannot change this scope's rows.
-#[cfg(test)]
-async fn read(
+pub(crate) async fn read(
     tx: &Transaction<'_>,
     reader: &ObservationReaderContext,
     epoch: &str,
     scope: &Scope,
     q: &ObservationAnalysisQueryV1,
     now: i64,
-) -> Result<NumericRead, Error> {
-    read_with_locks(tx, reader, epoch, scope, q, now, None).await
-}
-
-pub(crate) async fn read_with_locks(
-    tx: &Transaction<'_>,
-    reader: &ObservationReaderContext,
-    epoch: &str,
-    scope: &Scope,
-    q: &ObservationAnalysisQueryV1,
-    now: i64,
-    locks: Option<&super::recovery::MetaLocks>,
 ) -> Result<NumericRead, Error> {
     reader.check(now, q.view.content(), q.query.is_some())?;
     if reader.allowed_runs().is_some() || scope.binding != reader.analysis_scope_binding()? {
@@ -203,9 +185,6 @@ pub(crate) async fn read_with_locks(
     }
     if !q.view.monetary() {
         return live::read(tx, reader, scope, q, now).await;
-    }
-    if scope.recovery.is_some() {
-        return recovered::read(tx, reader, scope, q, now, locks).await;
     }
     let watermark = match scope.e {
         Some(e) => e,
@@ -219,7 +198,6 @@ pub(crate) async fn read_with_locks(
             let e = u64::try_from(head).map_err(|_| Error::Corrupt)?;
             if let Some(progress) = progress(tx, scope, now).await? {
                 return Ok(NumericRead {
-                    pins: None,
                     watermark: e,
                     progress: Some(progress),
                     rows: Vec::new(),
@@ -273,7 +251,6 @@ pub(crate) async fn read_with_locks(
         tokio::task::yield_now().await;
     }
     Ok(NumericRead {
-        pins: None,
         watermark,
         progress: None,
         rows,

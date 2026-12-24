@@ -3,11 +3,8 @@
 #[path = "repository/common.rs"]
 mod common;
 #[allow(dead_code)]
-#[path = "support/restored_analysis_rows.rs"]
+#[path = "support/analysis_content_rows.rs"]
 mod rows;
-#[allow(dead_code)]
-#[path = "support/restored_value_rows.rs"]
-mod value_rows;
 use hiroute_domain::*;
 use hiroute_management_storage::{
     PgPool,
@@ -19,7 +16,6 @@ use std::sync::Arc;
 
 const DAY: i64 = 86_400_000;
 const NOW: i64 = 3 * DAY;
-const SESSION: &str = "seed-session";
 
 struct Case {
     fixture: common::Fixture,
@@ -30,7 +26,7 @@ struct Case {
     reader: ObservationReaderContext,
 }
 impl Case {
-    fn open(recovered: bool, expiry: i64) -> Self {
+    fn open(expiry: i64) -> Self {
         let f = common::Fixture::load_native();
         f.bootstrap();
         f.runtime().block_on(async {
@@ -51,13 +47,7 @@ impl Case {
             rows::literal(w.as_str()),
             rows::literal(&old)
         ));
-        let current = if recovered {
-            let current = format!("{old}-content-visibility");
-            rows::activate(&f, &w, &old, &current);
-            current
-        } else {
-            old.clone()
-        };
+        let current = old.clone();
         let authority = Arc::new(DigestAuthority::new([92; 32]));
         for (epoch, id, session, at, deadline) in [
             (&old, "old-a", "old-session", NOW - 2 * DAY, expiry),
@@ -154,10 +144,7 @@ impl Case {
         source_store
             .run_retention(&ObservationPrincipalV1::local_user(w.clone()), NOW)
             .unwrap();
-        let mut store = PgObservationStore::open(f.config("runtime"), current, authority).unwrap();
-        if recovered {
-            store.bind_recovery_reads(&w).unwrap();
-        }
+        let store = PgObservationStore::open(f.config("runtime"), current, authority).unwrap();
         store
             .run_retention(&ObservationPrincipalV1::local_user(w.clone()), NOW)
             .unwrap();
@@ -317,91 +304,87 @@ impl Case {
 }
 
 #[test]
-#[ignore = "requires fresh exclusive owned PostgreSQL16 fixture; current/recovery content visibility"]
+#[ignore = "requires fresh exclusive owned PostgreSQL16 fixture; current content visibility"]
 fn keyword_scopes_and_hydration_observe_retention_before_gc_and_never_revive() {
-    for recovered in [false, true] {
-        let c = Case::open(recovered, NOW + DAY);
-        let keyword = c.keyword(NOW);
-        assert!(keyword.next_cursor.is_some());
-        let all = c
-            .read(
-                &ObservationAnalysisQueryV1::new(AnalysisViewV1::Conversations),
-                NOW,
+    let c = Case::open(NOW + DAY);
+    let keyword = c.keyword(NOW);
+    assert!(keyword.next_cursor.is_some());
+    let all = c
+        .read(
+            &ObservationAnalysisQueryV1::new(AnalysisViewV1::Conversations),
+            NOW,
+        )
+        .unwrap();
+    let old = all
+        .conversations
+        .iter()
+        .find(|g| g.first_at_ms == NOW - 2 * DAY)
+        .unwrap();
+    let mut money = ObservationAnalysisQueryV1::new(AnalysisViewV1::CostRanking);
+    money.basis = Some(AnalysisCostBasisV1::Recorded);
+    money.currency = Some("USD".into());
+    money.valuation_kind = Some(PriceValuationKindV1::UsageEstimate);
+    let frozen = c.read(&money, NOW).unwrap();
+    assert!(!frozen.costs.is_empty());
+    assert!(frozen.numeric_watermark.is_some());
+    money.analysis_scope = frozen.analysis_scope.clone();
+    c.policy(1);
+    // No cleanup: old page and searchable chunks are still physically retained.
+    c.fixture.runtime().block_on(async {
+        let p=PgPool::open(c.fixture.config("runtime")).await.unwrap();
+        let db=p.get().await.unwrap();
+        assert!(db.query_one("SELECT EXISTS(SELECT 1 FROM observation_query_content WHERE workspace=$1 AND control_epoch=$2 AND request_id='old-a')",&[&c.workspace.as_str(),&c.source]).await.unwrap().get::<_,bool>(0));
+    });
+    c.stale(&keyword, NOW);
+    c.old_not_searchable(NOW);
+    assert_eq!(
+        c.store
+            .observed_content_page(
+                &c.reader,
+                &ObservationContentQueryV2 {
+                    request_id: LogicalRequestId::parse("old-a").unwrap(),
+                    content_id: "body".into(),
+                    cursor: None,
+                    anchor_offset: None,
+                },
+                NOW
             )
-            .unwrap();
-        let old = all
-            .conversations
-            .iter()
-            .find(|g| g.first_at_ms == NOW - 2 * DAY)
-            .unwrap();
-        let mut money = ObservationAnalysisQueryV1::new(AnalysisViewV1::CostRanking);
-        money.basis = Some(AnalysisCostBasisV1::Recorded);
-        money.currency = Some("USD".into());
-        money.valuation_kind = Some(PriceValuationKindV1::UsageEstimate);
-        let frozen = c.read(&money, NOW).unwrap();
-        assert!(!frozen.costs.is_empty());
-        assert!(frozen.numeric_watermark.is_some());
-        money.analysis_scope = frozen.analysis_scope.clone();
-        c.policy(1);
-        // No cleanup: old page and searchable chunks are still physically retained.
-        c.fixture.runtime().block_on(async {
-            let p=PgPool::open(c.fixture.config("runtime")).await.unwrap();
-            let db=p.get().await.unwrap();
-            assert!(db.query_one("SELECT EXISTS(SELECT 1 FROM observation_query_content WHERE workspace=$1 AND control_epoch=$2 AND request_id='old-a')",&[&c.workspace.as_str(),&c.source]).await.unwrap().get::<_,bool>(0));
-        });
-        c.stale(&keyword, NOW);
-        c.old_not_searchable(NOW);
-        assert_eq!(
-            c.store
-                .observed_content_page(
-                    &c.reader,
-                    &ObservationContentQueryV2 {
-                        request_id: LogicalRequestId::parse("old-a").unwrap(),
-                        content_id: "body".into(),
-                        cursor: None,
-                        anchor_offset: None,
-                    },
-                    NOW
-                )
-                .unwrap_err(),
-            ObservationQueryError::NotFound,
-        );
-        let mut detail = ObservationAnalysisQueryV1::new(AnalysisViewV1::Conversation);
-        detail.analysis_scope = all.analysis_scope;
-        detail.session_id = Some(old.analysis_session_id.clone());
-        let page = c.read(&detail, NOW).unwrap();
-        assert_eq!(page.requests.len(), 1);
-        assert!(
-            page.requests[0].content.is_empty(),
-            "expired content must not produce even a reference"
-        );
-        let after = c.read(&money, NOW).unwrap();
-        assert_eq!(
-            serde_json::to_value(&after.costs).unwrap(),
-            serde_json::to_value(&frozen.costs).unwrap()
-        );
-        assert_eq!(after.numeric_watermark, frozen.numeric_watermark);
-        assert_eq!(after.price_capture_ref, frozen.price_capture_ref);
-        c.policy(7);
-        c.old_not_searchable(NOW);
-    }
+            .unwrap_err(),
+        ObservationQueryError::NotFound,
+    );
+    let mut detail = ObservationAnalysisQueryV1::new(AnalysisViewV1::Conversation);
+    detail.analysis_scope = all.analysis_scope;
+    detail.session_id = Some(old.analysis_session_id.clone());
+    let page = c.read(&detail, NOW).unwrap();
+    assert_eq!(page.requests.len(), 1);
+    assert!(
+        page.requests[0].content.is_empty(),
+        "expired content must not produce even a reference"
+    );
+    let after = c.read(&money, NOW).unwrap();
+    assert_eq!(
+        serde_json::to_value(&after.costs).unwrap(),
+        serde_json::to_value(&frozen.costs).unwrap()
+    );
+    assert_eq!(after.numeric_watermark, frozen.numeric_watermark);
+    assert_eq!(after.price_capture_ref, frozen.price_capture_ref);
+    c.policy(7);
+    c.old_not_searchable(NOW);
 }
 
 #[test]
 #[ignore = "requires fresh exclusive owned PostgreSQL16 fixture; no-GC original deadline"]
 fn keyword_scope_expires_with_its_matching_body_without_cleanup_or_visibility_write() {
-    for recovered in [false, true] {
-        let c = Case::open(recovered, NOW + 1000);
-        let page = c.keyword(NOW);
-        c.stale(&page, NOW + 1000);
-        c.old_not_searchable(NOW + 1000);
-    }
+    let c = Case::open(NOW + 1000);
+    let page = c.keyword(NOW);
+    c.stale(&page, NOW + 1000);
+    c.old_not_searchable(NOW + 1000);
 }
 
 #[test]
 #[ignore = "requires fresh exclusive owned PostgreSQL16 fixture; independent erasure writer"]
 fn current_keyword_scope_and_cursor_are_stale_after_content_only_deletion() {
-    let c = Case::open(false, NOW + DAY);
+    let c = Case::open(NOW + DAY);
     let page = c.keyword(NOW);
     let principal = ObservationPrincipalV1::local_user(c.workspace.clone());
     let spec = SessionDeletionSpecV1 {
@@ -424,48 +407,44 @@ fn current_keyword_scope_and_cursor_are_stale_after_content_only_deletion() {
 #[test]
 #[ignore = "requires fresh exclusive owned PostgreSQL16 fixture; retained scope upgrade"]
 fn legacy_keyword_scope_without_visibility_lease_requires_a_fresh_search() {
-    for recovered in [false, true] {
-        let c = Case::open(recovered, NOW + DAY);
-        let keyword = c.keyword(NOW);
-        let plain = c
-            .read(
-                &ObservationAnalysisQueryV1::new(AnalysisViewV1::Conversations),
-                NOW,
-            )
-            .unwrap();
-        c.fixture.operator_sql(&format!(
-            "UPDATE hiroute.observation_analysis_scope SET body=(body::jsonb-'keyword_visibility'-'keyword_expires_ms')::text WHERE workspace={}",
-            rows::literal(c.workspace.as_str())
-        ));
-        c.stale(&keyword, NOW);
-        let mut q = ObservationAnalysisQueryV1::new(AnalysisViewV1::Conversations);
-        q.analysis_scope = plain.analysis_scope;
-        assert_eq!(c.read(&q, NOW).unwrap().conversations.len(), 2);
-    }
+    let c = Case::open(NOW + DAY);
+    let keyword = c.keyword(NOW);
+    let plain = c
+        .read(
+            &ObservationAnalysisQueryV1::new(AnalysisViewV1::Conversations),
+            NOW,
+        )
+        .unwrap();
+    c.fixture.operator_sql(&format!(
+        "UPDATE hiroute.observation_analysis_scope SET body=(body::jsonb-'keyword_visibility'-'keyword_expires_ms')::text WHERE workspace={}",
+        rows::literal(c.workspace.as_str())
+    ));
+    c.stale(&keyword, NOW);
+    let mut q = ObservationAnalysisQueryV1::new(AnalysisViewV1::Conversations);
+    q.analysis_scope = plain.analysis_scope;
+    assert_eq!(c.read(&q, NOW).unwrap().conversations.len(), 2);
 }
 
 #[test]
 #[ignore = "requires fresh exclusive owned PostgreSQL16 fixture; expired partial index"]
 fn expired_unindexed_body_does_not_mark_a_fresh_keyword_population_partial() {
-    for recovered in [false, true] {
-        let c = Case::open(recovered, NOW + DAY);
-        c.fixture.operator_sql(&format!(
-            "DELETE FROM hiroute.observation_query_content_chunk WHERE workspace={} AND control_epoch={} AND request_id='old-a'",
-            rows::literal(c.workspace.as_str()), rows::literal(&c.source)
-        ));
-        assert!(
-            c.keyword(NOW)
-                .gaps
-                .iter()
-                .any(|gap| gap == "index_unavailable")
-        );
-        c.policy(1);
-        assert!(
-            !c.keyword(NOW)
-                .gaps
-                .iter()
-                .any(|gap| gap == "index_unavailable")
-        );
-        c.old_not_searchable(NOW);
-    }
+    let c = Case::open(NOW + DAY);
+    c.fixture.operator_sql(&format!(
+        "DELETE FROM hiroute.observation_query_content_chunk WHERE workspace={} AND control_epoch={} AND request_id='old-a'",
+        rows::literal(c.workspace.as_str()), rows::literal(&c.source)
+    ));
+    assert!(
+        c.keyword(NOW)
+            .gaps
+            .iter()
+            .any(|gap| gap == "index_unavailable")
+    );
+    c.policy(1);
+    assert!(
+        !c.keyword(NOW)
+            .gaps
+            .iter()
+            .any(|gap| gap == "index_unavailable")
+    );
+    c.old_not_searchable(NOW);
 }

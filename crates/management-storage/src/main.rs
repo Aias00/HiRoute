@@ -2,7 +2,6 @@ use clap::{Parser, Subcommand};
 use hiroute_management_storage::{PgConfig, PgError, PgPool};
 use std::path::PathBuf;
 mod employee_grant_cli;
-mod recovery_read_cli;
 
 #[derive(serde::Serialize)]
 #[serde(untagged)]
@@ -38,10 +37,6 @@ struct Args {
 enum Command {
     /// Issue or rotate a narrowly published employee bearer from trusted management.
     EmployeeGrant(employee_grant_cli::EmployeeGrantArgs),
-    /// Qualify restored observation bindings on a closed operator-owned target.
-    QualifyRecoveryReads(recovery_read_cli::RecoveryReadArgs),
-    /// Qualify restored compensation jobs, replica obligations and generation floors.
-    QualifyRecoveryObligations(recovery_read_cli::RecoveryOwnerArgs),
     Probe,
     /// Read the current Gateway accounting epoch without initializing or changing it.
     GatewayEpoch {
@@ -101,10 +96,6 @@ async fn execute(args: Args) -> Result<serde_json::Value, CommandError> {
     let pool = PgPool::open(config).await?;
     match args.command {
         Command::EmployeeGrant(employee) => Ok(employee_grant_cli::execute(&pool, employee).await?),
-        Command::QualifyRecoveryReads(input) => Ok(recovery_read_cli::execute(&pool, input).await?),
-        Command::QualifyRecoveryObligations(input) => {
-            Ok(recovery_read_cli::execute_obligations(&pool, input).await?)
-        }
         Command::Probe => Ok(serde_json::json!({"ready":true,"identity":pool.probe().await?})),
         Command::GatewayEpoch { workspace } => {
             Ok(serde_json::json!(pool.gateway_epoch(&workspace).await?))

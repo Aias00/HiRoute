@@ -4,7 +4,6 @@ use super::*;
 use hiroute_domain::{
     ContentCompleteness, ConversationContentDirectionV2, ConversationContentEnvelopeV1,
     LogicalRequestId, MessageInstanceId, ObservationInputAnchorV1, ObservationReaderContext,
-    WorkspaceId,
 };
 use tokio_postgres::Transaction;
 
@@ -25,12 +24,9 @@ pub(super) fn witness(event: &ConversationContentEnvelopeV1) -> Option<&str> {
         .map(MessageInstanceId::as_str)
 }
 
-#[allow(clippy::too_many_arguments)] // Same snapshot, original epoch and retention cut as catalog.
 pub(super) async fn read(
     tx: &Transaction<'_>,
     reader: &ObservationReaderContext,
-    bound: Option<&WorkspaceId>,
-    current: &str,
     epoch: &str,
     request: &LogicalRequestId,
     now: i64,
@@ -85,22 +81,12 @@ pub(super) async fn read(
         .map_err(|_| Error::Corrupt)?;
     let mut partial = false;
     if &source != request {
-        // The public source ID must independently resolve to this epoch. The
-        // recovery path also applies later deletion barriers to archived data.
-        match recovery::target(tx, bound, reader, current, &source, true).await {
-            Ok(target) if target.epoch == epoch => {}
-            Ok(_) | Err(Error::NotFound | Error::Unauthorized | Error::Corrupt) => {
-                return Ok((None, true));
-            }
-            Err(error) => return Err(error),
-        }
         match queries::authorize(tx, reader, epoch, source.as_str(), now).await {
             Ok(()) => {}
             Err(Error::Unauthorized) => return Ok((None, true)),
             Err(error) => return Err(error),
         }
-        let state =
-            content_state::catalog(tx, workspace, epoch, source.as_str(), current, now).await?;
+        let state = content_state::catalog(tx, workspace, epoch, source.as_str(), now).await?;
         if matches!(
             state,
             Some(

@@ -76,12 +76,8 @@ async fn ensure(tx: &Transaction<'_>, workspace: &str, epoch: &str) -> Result<()
 impl PgObservationStore {
     fn capture_reader(&self, reader: &ObservationReaderContext, now: i64) -> Result<(), Error> {
         reader.check(now, true, false)?;
-        if reader.allowed_runs().is_some()
-            || self
-                .read_workspace
-                .as_ref()
-                .is_some_and(|bound| bound != reader.workspace())
-        {
+        self.check_workspace(reader.workspace())?;
+        if reader.allowed_runs().is_some() {
             return Err(Error::Unauthorized);
         }
         Ok(())

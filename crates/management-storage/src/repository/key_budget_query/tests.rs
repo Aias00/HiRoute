@@ -41,7 +41,6 @@ impl Authority {
             opening_micros: 0,
             redis_target: "rediss://localhost:6379/0".into(),
             redis_prefix: "budget:".into(),
-            import: None,
         };
         Self {
             json: serde_json::to_string(&budget.definition).unwrap(),

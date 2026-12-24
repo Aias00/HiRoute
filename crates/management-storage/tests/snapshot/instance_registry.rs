@@ -1,10 +1,26 @@
-//! Exercise the registry through the real T07 transaction, not a supplied session write.
+//! Exercise instance fencing through the real T07 transaction.
 use super::*;
 
-fn visible(
-    repository: &hiroute_management_storage::repository::PgControlRepository,
-) -> serde_json::Value {
-    serde_json::to_value(repository.list_sync_instances(60_000).unwrap()).unwrap()
+fn visible(fixture: &Fixture, workspace: &WorkspaceId) -> serde_json::Value {
+    fixture.runtime().block_on(async {
+        let pool = PgPool::open(fixture.config("runtime")).await.unwrap();
+        let rows = pool
+            .get()
+            .await
+            .unwrap()
+            .query(
+                "SELECT row_to_json(s)::text FROM hiroute.gateway_sync_sessions s
+                 WHERE workspace_id=$1 AND NOT superseded ORDER BY namespace,pod_name",
+                &[&workspace.as_str()],
+            )
+            .await
+            .unwrap();
+        let sessions: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|row| serde_json::from_str(&row.get::<_, String>(0)).unwrap())
+            .collect();
+        json!(sessions)
+    })
 }
 
 #[test]
@@ -37,7 +53,7 @@ fn real_pg_sync_reply_commits_instance_fence_confirmation_and_server_contact_tog
         .mark_publication_active(&workspace, first.publication_revision, &first.digest)
         .unwrap();
     let first_version = publish(&store, 1000);
-    assert_eq!(visible(&repository), json!([]));
+    assert_eq!(visible(&fixture, &workspace), json!([]));
 
     let mut original = request(&workspace, "original-process");
     let reply = store
@@ -48,9 +64,8 @@ fn real_pg_sync_reply_commits_instance_fence_confirmation_and_server_contact_tog
     };
     // PG contact time must not replace the separate manifest/material clock.
     assert_eq!(bundle.validity.unwrap().issued_at_unix_ms, 1500);
-    let rows = visible(&repository);
+    let rows = visible(&fixture, &workspace);
     assert_eq!(rows.as_array().unwrap().len(), 1);
-    assert_eq!(rows[0]["status"], "unconfirmed");
     assert_eq!(rows[0]["confirmed_revision"], serde_json::Value::Null);
     assert!(rows[0]["last_contact_at_ms"].as_u64().unwrap() > 1500);
 
@@ -62,8 +77,7 @@ fn real_pg_sync_reply_commits_instance_fence_confirmation_and_server_contact_tog
         reply.configuration,
         Some(Configuration::Unchanged(_))
     ));
-    let confirmed = visible(&repository);
-    assert_eq!(confirmed[0]["status"], "contacted");
+    let confirmed = visible(&fixture, &workspace);
     assert_eq!(confirmed[0]["confirmed_revision"], 1);
     let mut delayed = original.clone();
     delayed.confirmed_version = None;
@@ -75,7 +89,7 @@ fn real_pg_sync_reply_commits_instance_fence_confirmation_and_server_contact_tog
             .code,
         PortErrorCode::Conflict
     );
-    assert_eq!(visible(&repository), confirmed);
+    assert_eq!(visible(&fixture, &workspace), confirmed);
 
     let mut replacement = request(&workspace, "replacement-process");
     replacement.instance.as_mut().unwrap().pod_uid = "replacement-uid".into();
@@ -93,7 +107,7 @@ fn real_pg_sync_reply_commits_instance_fence_confirmation_and_server_contact_tog
             .code,
         PortErrorCode::Conflict
     );
-    assert_eq!(visible(&repository), confirmed);
+    assert_eq!(visible(&fixture, &workspace), confirmed);
 
     replacement.confirmed_version = None;
     let reply = store
@@ -103,10 +117,9 @@ fn real_pg_sync_reply_commits_instance_fence_confirmation_and_server_contact_tog
         reply.configuration,
         Some(Configuration::FullBundle(_))
     ));
-    let replaced = visible(&repository);
+    let replaced = visible(&fixture, &workspace);
     assert_eq!(replaced.as_array().unwrap().len(), 1);
     assert_eq!(replaced[0]["pod_uid"], "replacement-uid");
-    assert_eq!(replaced[0]["status"], "unconfirmed");
     let mut retired_uid = request(&workspace, "never-seen-old-process");
     assert_eq!(
         store
@@ -116,7 +129,7 @@ fn real_pg_sync_reply_commits_instance_fence_confirmation_and_server_contact_tog
             .code,
         PortErrorCode::Conflict
     );
-    assert_eq!(visible(&repository), replaced);
+    assert_eq!(visible(&fixture, &workspace), replaced);
 
     let mut restarted = replacement.clone();
     restarted.instance.as_mut().unwrap().process_epoch = "restarted-process".into();
@@ -143,12 +156,12 @@ fn real_pg_sync_reply_commits_instance_fence_confirmation_and_server_contact_tog
     store
         .sync_reply(&restarted, "replacement-uid", 1950, 500, 2)
         .unwrap();
-    assert_eq!(visible(&repository)[0]["confirmed_revision"], 1);
+    assert_eq!(visible(&fixture, &workspace)[0]["confirmed_revision"], 1);
     restarted.confirmed_version = Some(second_version);
     store
         .sync_reply(&restarted, "replacement-uid", 2000, 500, 2)
         .unwrap();
-    let current = visible(&repository);
+    let current = visible(&fixture, &workspace);
     assert_eq!(current[0]["confirmed_revision"], 2);
     delayed = restarted.clone();
     delayed.confirmed_version = Some(first_version);
@@ -160,7 +173,7 @@ fn real_pg_sync_reply_commits_instance_fence_confirmation_and_server_contact_tog
             .code,
         PortErrorCode::Conflict
     );
-    assert_eq!(visible(&repository), current);
+    assert_eq!(visible(&fixture, &workspace), current);
 
     fixture.control("restart");
     let reopened =

@@ -613,14 +613,8 @@ fn managed_content_capture_revisions_invalidate_the_active_bundle() {
     assert_eq!(manifest.managed_content_capture_enabled, None);
 }
 
-#[path = "snapshot/rotation.rs"]
-mod rotation;
-
 #[path = "snapshot/instance_registry.rs"]
 mod instance_registry;
-
-#[path = "snapshot/recovery.rs"]
-mod recovery;
 
 #[path = "snapshot/tier2_permissions.rs"]
 mod tier2_permissions;

@@ -10,8 +10,6 @@ const MAX: usize = 200;
 // V1 query ports have no caller-supplied clock. Keep a single time across the
 // session status, search and message reads in the same snapshot.
 const NOW_SQL: &str = "(floor(extract(epoch FROM transaction_timestamp()) * 1000)::bigint)";
-mod details;
-mod list;
 
 fn parsed<T: serde::de::DeserializeOwned>(value: &str) -> Result<T, Error> {
     decode(&serde_json::to_string(value).map_err(storage)?)
@@ -32,7 +30,7 @@ async fn summary(
                                               ELSE {request_state} END AS content_state
                        FROM observation_query_request r
                        WHERE r.workspace=$1 AND r.control_epoch=$2 AND r.session_id=$3) states",
-                request_state = content_state::read_sql("r", "FALSE", NOW_SQL),
+                request_state = content_state::read_sql("r", NOW_SQL),
                 session_state = content_state::SESSION_SQL,
             ),
             &[&workspace.as_str(), &epoch, &id.as_str(), &stored_content],
@@ -180,6 +178,38 @@ async fn messages(
     }
     Ok(messages)
 }
+async fn receipt_row(
+    tx: &deadpool_postgres::Transaction<'_>,
+    workspace: &WorkspaceId,
+    epoch: &str,
+    id: &ReceiptId,
+) -> Result<tokio_postgres::Row, Error> {
+    let mut rows = tx.query(
+        "SELECT r.request_id,r.receipt,r.timeline_facts,
+         EXISTS(SELECT 1 FROM observation_query_tombstone t
+                WHERE t.workspace=r.workspace AND t.control_epoch=r.control_epoch AND t.request_id=r.request_id
+                UNION ALL SELECT 1 FROM observation_query_session_tombstone t
+                WHERE t.workspace=r.workspace AND t.control_epoch=r.control_epoch
+                  AND t.session_id=r.session_id AND t.through_ms>=r.started_at_ms)
+         FROM observation_query_request r
+         WHERE r.workspace=$1 AND r.control_epoch=$2 AND r.receipt_id=$3 LIMIT 2",
+        &[&workspace.as_str(), &epoch, &id.as_str()],
+    ).await.map_err(storage)?;
+    if rows.len() > 1 {
+        return Err(Error::Corrupt);
+    }
+    let row = rows.pop().ok_or(Error::NotFound)?;
+    if row.try_get::<_, bool>(3).map_err(storage)?
+        || row
+            .try_get::<_, Option<String>>(1)
+            .map_err(storage)?
+            .is_none()
+    {
+        return Err(Error::NotFound);
+    }
+    Ok(row)
+}
+
 impl PgObservationStore {
     pub(super) fn legacy_sessions(
         &self,
@@ -191,13 +221,12 @@ impl PgObservationStore {
         {
             return Err(Error::InvalidQuery);
         }
+        self.check_workspace(workspace)?;
         let workspace = workspace.clone();
         let q = q.clone();
         let epoch = self.epoch.clone();
-        let bound = self.read_workspace.clone();
         self.bridge.run(Some(Instant::now()+Duration::from_secs(1)),move|pool|async move{
-            let mut db=pool.get().await.map_err(storage)?;let tx=db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(storage)?;let scope=super::recovery::ListScope::capture_workspace(&*tx,bound.as_ref(),&workspace,&epoch).await?;
-            if scope.recovered(){let page=list::read(&tx,&workspace,&scope.epochs,&epoch,&q).await?;tx.commit().await.map_err(storage)?;scope.check(&**db).await?;return Ok(page)}
+            let mut db=pool.get().await.map_err(storage)?;let tx=db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(storage)?;let visible=visibility(&tx,workspace.as_str(),&epoch).await?;
             let rows=tx.query("SELECT session_id,correlation FROM observation_query_legacy_session WHERE workspace=$1 AND control_epoch=$2 AND ($3::bigint IS NULL OR updated_at_ms>=$3) AND ($4::bigint IS NULL OR updated_at_ms<=$4) AND ($5::text IS NULL OR agent_id=$5) ORDER BY updated_at_ms DESC,session_id LIMIT 201",&[&workspace.as_str(),&epoch,&q.from_ms,&q.to_ms,&q.agent_id]).await.map_err(storage)?;
             if rows.len()>MAX{return Err(Error::InvalidQuery)}let mut sessions=Vec::new();let mut search_count=0usize;let mut search_bytes=0usize;
             let search_sql = format!(
@@ -218,7 +247,7 @@ impl PgObservationStore {
                 }
                 sessions.push(item);
             }
-            tx.commit().await.map_err(storage)?;scope.check(&**db).await?;Ok(SessionListV1{sessions})
+            tx.commit().await.map_err(storage)?;check_visibility(&db,workspace.as_str(),&epoch,visible).await?;Ok(SessionListV1{sessions})
         })
     }
     pub(super) fn legacy_session(
@@ -227,21 +256,20 @@ impl PgObservationStore {
         id: &SessionId,
         mode: ContentMode,
     ) -> Result<SessionDetailV1, Error> {
+        self.check_workspace(workspace)?;
         let workspace = workspace.clone();
         let id = id.clone();
         let epoch = self.epoch.clone();
         let authority = self.authority.clone();
-        let bound = self.read_workspace.clone();
         self.bridge.run(Some(Instant::now()+Duration::from_secs(1)),move|pool|async move{
-            let mut db=pool.get().await.map_err(storage)?;let tx=db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(storage)?;let scope=super::recovery::ListScope::capture_workspace(&*tx,bound.as_ref(),&workspace,&epoch).await?;
-            if scope.recovered(){let detail=details::read(&tx,&workspace,&scope.epochs,&epoch,&id,mode,&authority).await?;tx.commit().await.map_err(storage)?;scope.check(&**db).await?;return Ok(detail)}
+            let mut db=pool.get().await.map_err(storage)?;let tx=db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(storage)?;let visible=visibility(&tx,workspace.as_str(),&epoch).await?;
             let summary=summary(&tx,&workspace,&epoch,&id).await?;
             let rows=tx.query("SELECT turn_id,request_id,started_at_ms,receipt_id,finished_at_ms FROM observation_query_request WHERE workspace=$1 AND control_epoch=$2 AND session_id=$3 ORDER BY started_at_ms,request_id LIMIT 201",&[&workspace.as_str(),&epoch,&id.as_str()]).await.map_err(storage)?;
             if rows.len()>MAX{return Err(Error::InvalidQuery)}let mut grouped:BTreeMap<String,TurnDetailV1>=BTreeMap::new();let mut receipt_times=BTreeMap::new();let mut identities=MAX;
             for row in rows{identities=identities.checked_sub(1).ok_or(Error::InvalidQuery)?;let turn:String=row.try_get(0).map_err(storage)?;let at:i64=row.try_get(2).map_err(storage)?;let request:String=row.try_get(1).map_err(storage)?;let detail=grouped.entry(turn.clone()).or_insert(TurnDetailV1{turn_id:TurnId::parse(turn).map_err(storage)?,started_at_ms:at,request_ids:Vec::new(),receipt_ids:Vec::new(),messages:Vec::new()});detail.started_at_ms=detail.started_at_ms.min(at);detail.request_ids.push(LogicalRequestId::parse(request).map_err(storage)?);if let Some(receipt)=row.try_get::<_,Option<String>>(3).map_err(storage)?{identities=identities.checked_sub(1).ok_or(Error::InvalidQuery)?;let receipt=ReceiptId::parse(receipt).map_err(storage)?;receipt_times.insert(receipt.to_string(),row.try_get::<_,Option<i64>>(4).map_err(storage)?.ok_or(Error::Corrupt)?);detail.receipt_ids.push(receipt);}}
             let mut turns=grouped.into_values().collect::<Vec<_>>();turns.sort_by(|a,b|a.started_at_ms.cmp(&b.started_at_ms).then_with(||a.turn_id.as_str().cmp(b.turn_id.as_str())));let mut remaining=128*1024;
             for turn in &mut turns{turn.receipt_ids.sort_by(|a,b|receipt_times.get(a.as_str()).cmp(&receipt_times.get(b.as_str())).then_with(||a.as_str().cmp(b.as_str())));if mode!=ContentMode::None{let ids=turn.request_ids.iter().map(ToString::to_string).collect::<Vec<_>>();turn.messages=messages(&tx,&workspace,&epoch,&ids,mode,&authority,&mut remaining).await?;}}
-            tx.commit().await.map_err(storage)?;scope.check(&**db).await?;Ok(SessionDetailV1{summary,turns,content_access:if mode==ContentMode::None{ContentAccess::NotRequested}else{ContentAccess::Authorized}})
+            tx.commit().await.map_err(storage)?;check_visibility(&db,workspace.as_str(),&epoch,visible).await?;Ok(SessionDetailV1{summary,turns,content_access:if mode==ContentMode::None{ContentAccess::NotRequested}else{ContentAccess::Authorized}})
         })
     }
     pub(super) fn legacy_receipt(
@@ -249,10 +277,10 @@ impl PgObservationStore {
         workspace: &WorkspaceId,
         id: &ReceiptId,
     ) -> Result<RoutingReceiptV1, Error> {
+        self.check_workspace(workspace)?;
         let workspace = workspace.clone();
         let id = id.clone();
         let epoch = self.epoch.clone();
-        let bound = self.read_workspace.clone();
         self.bridge.run(
             Some(Instant::now() + Duration::from_secs(1)),
             move |pool| async move {
@@ -264,14 +292,8 @@ impl PgObservationStore {
                     .start()
                     .await
                     .map_err(storage)?;
-                let scope = super::recovery::ListScope::capture_workspace(
-                    &*tx,
-                    bound.as_ref(),
-                    &workspace,
-                    &epoch,
-                )
-                .await?;
-                let row = details::receipt_row(&tx, &workspace, &scope.epochs, &id).await?;
+                let visible = visibility(&tx, workspace.as_str(), &epoch).await?;
+                let row = receipt_row(&tx, &workspace, &epoch, &id).await?;
                 let stored: String = row.try_get(1).map_err(storage)?;
                 if stored.len() > 1024 * 1024 {
                     return Err(Error::InvalidQuery);
@@ -314,7 +336,7 @@ impl PgObservationStore {
                     return Err(Error::Corrupt);
                 }
                 tx.commit().await.map_err(storage)?;
-                scope.check(&**db).await?;
+                check_visibility(&db, workspace.as_str(), &epoch, visible).await?;
                 Ok(result)
             },
         )

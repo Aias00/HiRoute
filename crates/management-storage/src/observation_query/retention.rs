@@ -9,9 +9,8 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use tokio_postgres::Transaction;
 
-mod history;
+pub(super) mod deletion;
 mod maintenance;
-pub(super) mod recovered;
 
 fn failure(stage: &'static str, error: Error) -> Error {
     if error != Error::ReaderBusy {
@@ -270,85 +269,6 @@ pub(crate) async fn erase_session_in(
 }
 
 impl PgObservationStore {
-    pub(super) fn preview_deletion(
-        &self,
-        p: &ObservationPrincipalV1,
-        spec: &SessionDeletionSpecV1,
-        through: i64,
-    ) -> Result<SessionDeletionPreviewV2, Error> {
-        authorize(p, spec)?;
-        if through < 0 {
-            return Err(Error::InvalidQuery);
-        }
-        let spec = spec.clone();
-        let epoch = self.epoch.clone();
-        let bound = self.read_workspace.clone();
-        self.bridge.run(None, move |pool| async move {
-            let mut db = pool.get().await.map_err(storage)?;
-            let tx = db
-                .build_transaction()
-                .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
-                .read_only(true)
-                .start()
-                .await
-                .map_err(storage)?;
-            let epochs = recovered::scope(&tx, bound.as_ref(), &spec.workspace_id, &epoch).await?;
-            let revision = recovered::revision(&tx, &spec.workspace_id, &epoch).await?;
-            let counts = recovered::counts(&tx, &spec, &epochs).await?;
-            let digest = recovered::digest(&epoch, &epochs, &spec, revision, through, &counts)?;
-            Ok(SessionDeletionPreviewV2 {
-                session: SessionDeletionPreviewV1 {
-                    spec,
-                    store_revision: revision,
-                    change_digest: digest.clone(),
-                    content_instances: counts.content,
-                    turns: 0,
-                    requests: counts.requests,
-                    receipts: 0,
-                    value_entries: counts.requests,
-                    rollup_contributions: counts.rollups,
-                    tombstones: 0,
-                },
-                through_ms: through,
-                managed_scopes: vec![],
-                change_digest: digest,
-            })
-        })
-    }
-    pub(super) fn apply_deletion(
-        &self,
-        p: &ObservationPrincipalV1,
-        preview: &SessionDeletionPreviewV2,
-        accepted: &CanonicalDigest,
-        now: i64,
-    ) -> Result<SessionDeletionOutcomeV2, Error> {
-        let spec = &preview.session.spec;
-        authorize(p, spec)?;
-        if preview.through_ms < 0 || now < 0 {
-            return Err(Error::InvalidQuery);
-        }
-
-        if !preview.managed_scopes.is_empty() || accepted != &preview.change_digest {
-            return Err(Error::StalePreview);
-        }
-        if self.deletion_workspace.is_some() {
-            return self.apply_distributed_deletion(p, preview, now);
-        }
-        let spec = spec.clone();
-        let epoch = self.epoch.clone();
-        let through = preview.through_ms;
-        let change_digest = preview.change_digest.to_string();
-        let preview = preview.clone();
-        let bound = self.read_workspace.clone();
-        self.bridge.run(None,move|pool|async move{
-            let mut db=pool.get().await.map_err(storage)?;let tx=db.transaction().await.map_err(storage)?;tx.batch_execute("SET LOCAL synchronous_commit=on").await.map_err(storage)?;let epochs=recovered::admit(&tx,&epoch,bound.as_ref(),&preview).await?;
-            if let Some(row)=tx.query_opt("SELECT outcome FROM observation_query_delete_job WHERE workspace=$1 AND control_epoch=$2 AND change_digest=$3",&[&spec.workspace_id.as_str(),&epoch,&change_digest]).await.map_err(storage)?{return decode(&row.get::<_,String>(0))}
-            recovered::verify_snapshot(&tx,&epoch,&epochs,&preview).await?;
-            let outcome=recovered::erase(&tx,&epoch,&epochs,&spec,through,now).await?;
-            tx.execute("INSERT INTO observation_query_delete_job(workspace,control_epoch,change_digest,outcome) VALUES($1,$2,$3,$4)",&[&spec.workspace_id.as_str(),&epoch,&change_digest,&encode(&outcome)?]).await.map_err(storage)?;tx.commit().await.map_err(storage)?;
-            Ok(outcome)
-        })
-    }
     /// One bounded maintenance pass. Detail and body expiry never retire a whole
     /// still-active session, and never change its shared Gateway state.
     pub fn run_retention(
@@ -378,12 +298,8 @@ impl PgObservationStore {
         if now < 0 {
             return Err(Error::InvalidQuery);
         }
-        if !principal.allows(ObservationCapabilityV1::ManageRetention)
-            || self
-                .read_workspace
-                .as_ref()
-                .is_some_and(|bound| bound != &principal.workspace_id)
-        {
+        self.check_workspace(&principal.workspace_id)?;
+        if !principal.allows(ObservationCapabilityV1::ManageRetention) {
             return Err(Error::Unauthorized);
         }
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -403,15 +319,12 @@ impl PgObservationStore {
         let _running = Running(&self.maintenance_running);
         let ws = principal.workspace_id.to_string();
         let epoch = self.epoch.clone();
-        let read_workspace = self.read_workspace.clone();
         let result=self.bridge.run(None,move|pool|async move{
             let mut db=pool.get().await.map_err(storage)?;let tx=db.transaction().await.map_err(|error| database_failure("current_query",error))?;tx.batch_execute("SET LOCAL synchronous_commit=on").await.map_err(|error| database_failure("current_query",error))?;
-            if let Some(workspace)=read_workspace.as_ref(){super::recovery::epochs(&*tx,workspace,&epoch).await.map_err(|error|failure("current_lineage",error))?;}
             // Read-only discovery happens before the deletion fence. Every
             // mutation reselects its work after obtaining the existing locks.
             if !maintenance::pending(&tx,&ws,&epoch,now).await? {
                 tx.commit().await.map_err(|error| database_failure("current_query",error))?;
-                super::analysis::expire_old_leases(&mut db,&ws,&epoch,now).await?;
                 return Ok(0);
             }
             maintenance::lock(&tx,&ws,&epoch,try_only).await?;
@@ -419,7 +332,6 @@ impl PgObservationStore {
             // Full request retirement below has its own accounting deadline.
             super::capture_storage::cleanup(&tx,&ws,&epoch,now,false).await?;
             let cutoff=now.saturating_sub(hiroute_observation::managed_text::RETENTION_MS);
-            super::capacity_import::drain(&tx,&ws,&epoch,128).await.map_err(|error|failure("current_capacity_tail",error))?;
             let rows=tx.query(&format!("{REQUESTS} AND started_at_ms<=$3 ORDER BY started_at_ms,request_id LIMIT 64"),&[&ws,&epoch,&cutoff]).await.map_err(|error| database_failure("current_query",error))?;
             let leases=super::analysis::lifecycle::expire(&tx,&ws,&epoch,now).await.map_err(|error|failure("current_analysis_expire",error))?;
             super::analysis::numeric::release(&tx,&ws,&epoch,leases.minimum_live_numeric).await.map_err(|error|failure("current_numeric_release",error))?;
@@ -427,30 +339,9 @@ impl PgObservationStore {
             for row in rows {erase_request(&tx,&ws,&epoch,&row.try_get::<_,String>(0).map_err(storage)?,&row.try_get::<_,String>(1).map_err(storage)?,false,false,now).await?;}
             super::analysis::numeric::reconcile(&tx,&ws,&epoch,200,now).await.map_err(|error|failure("current_numeric_reconcile",error))?;
             if count>0 {tx.execute("UPDATE observation_query_meta SET revision=revision+1,visibility=visibility+1,quality_revision=quality_revision+1 WHERE workspace=$1 AND control_epoch=$2",&[&ws,&epoch]).await.map_err(|error| database_failure("current_query",error))?;}
-            tx.commit().await.map_err(|error| database_failure("current_query",error))?;super::analysis::expire_old_leases(&mut db,&ws,&epoch,now).await.map_err(|error|failure("analysis_old_leases",error))?;Ok(count)
+            tx.commit().await.map_err(|error| database_failure("current_query",error))?;Ok(count)
         });
         let result = result.map_err(|error| failure("current_pass", error));
-        let result = result.and_then(|count| {
-            count
-                .checked_add(
-                    self.expire_recovered_observations(&principal.workspace_id, now, try_only)
-                        .map_err(|error| failure("historical_pass", error))?,
-                )
-                .ok_or(Error::Corrupt)
-        });
-        let result = result.and_then(|count| {
-            self.managed_text_recover_pending_chunks(now, 64)
-                .map_err(|error| failure("managed_pending_recovery", storage(error)))?;
-            self.managed_text_expire_pending(now, 64)
-                .map_err(|error| failure("managed_pending_expiry", storage(error)))?;
-            self.managed_text_gc(now, 200)
-                .map_err(|error| failure("managed_chunk_gc", storage(error)))?;
-            self.managed_text_progress_gc(now, 200)
-                .map_err(|error| failure("managed_progress_gc", storage(error)))?;
-            super::tier2::compact_receipts(self, &principal.workspace_id)
-                .map_err(|error| failure("tier2_receipt_compaction", error))?;
-            Ok(count)
-        });
         if result
             .as_ref()
             .is_err_and(|error| *error != Error::ReaderBusy)

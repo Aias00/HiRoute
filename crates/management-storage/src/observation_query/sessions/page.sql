@@ -2,15 +2,15 @@
     SELECT r.workspace,r.control_epoch,r.request_id,r.session_id,r.agent_id,r.started_at_ms,
            r.session_scope,r.correlation,r.content_completeness,r.content_capture_enabled,
            r.finished_at_ms,r.outcome,
-           {content_deleted} AS content_deleted, s.content_completeness AS session_content,
+           s.content_completeness AS session_content,
            l.run_id, l.conflicted,
            l.body::jsonb->>'harness_id' AS harness,
            (r.summary::jsonb->>'attempted_model_count')::bigint AS models
-    FROM {requests} r
+    FROM observation_query_request r
     JOIN observation_query_legacy_session s USING (workspace,control_epoch,session_id)
     LEFT JOIN observation_query_relation l USING (workspace,control_epoch,request_id)
     LEFT JOIN turn_changes n ON n.control_epoch=r.control_epoch AND n.request_id=r.request_id
-    WHERE r.workspace=$1 AND {scope}
+    WHERE r.workspace=$1 AND r.control_epoch=$2
       AND r.started_at_ms >= $3 AND r.started_at_ms < $4 AND r.id <= $5
       AND ($6::text IS NULL OR r.session_id=$6)
       AND ($7::text IS NULL OR r.request_id=$7)
@@ -47,8 +47,7 @@
     ORDER BY last_at DESC, session_id LIMIT $16
 ), request_states AS MATERIALIZED (
     SELECT r.session_id,
-           CASE WHEN r.content_deleted THEN 'deleted'
-                WHEN r.session_content IN ('deleted','expired') THEN r.session_content
+           CASE WHEN r.session_content IN ('deleted','expired') THEN r.session_content
                 ELSE {request_state} END AS content_state
     FROM visible r JOIN page USING (session_id)
 ), content AS (

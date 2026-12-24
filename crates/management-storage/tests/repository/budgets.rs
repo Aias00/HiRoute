@@ -289,7 +289,6 @@ fn verify_read_authority(
         opening_micros: 600_000,
         redis_target: target.into(),
         redis_prefix: prefix.into(),
-        import: None,
     };
     let budget = hiroute_control_protocol::snapshots::KeySpendingBudgetV1 {
         definition: definition.clone(),

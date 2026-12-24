@@ -37,10 +37,6 @@ pub(super) async fn pending(
         .query_one(
             "SELECT EXISTS(SELECT 1 FROM observation_query_request
              WHERE workspace=$1 AND control_epoch=$2 AND started_at_ms<=$3)
-         OR EXISTS(SELECT 1 FROM observation_query_capacity_request
-             WHERE workspace=$1 AND control_epoch=$2 AND NOT completed)
-         OR EXISTS(SELECT 1 FROM observation_query_capacity_blob
-             WHERE workspace=$1 AND control_epoch=$2 AND NOT completed)
          OR EXISTS(SELECT 1 FROM observation_analysis_scope
              WHERE workspace=$1 AND control_epoch=$2 AND expires_ms<=$4)
          OR EXISTS(SELECT 1 FROM observation_analysis_price p

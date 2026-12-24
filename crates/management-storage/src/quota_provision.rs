@@ -12,12 +12,10 @@ use sha2::{Digest, Sha256};
 use std::time::Duration;
 
 mod fresh;
-mod imported;
 pub(crate) mod read_install;
 pub use fresh::{QuotaAuthorizationReceipt, QuotaBudgetWitness};
 pub(crate) mod install;
 mod retired;
-pub use imported::QuotaImportBinding;
 
 #[derive(Clone, Copy)]
 enum ClaimMode {
@@ -58,8 +56,6 @@ pub struct QuotaProvisionGrant {
     /// Literal credential-free endpoint from the selected RedisConfig, including DB.
     pub redis_target: String,
     pub redis_prefix: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub import: Option<QuotaImportBinding>,
 }
 
 #[non_exhaustive]
@@ -249,9 +245,6 @@ impl PgPool {
         let grant: QuotaProvisionGrant =
             serde_json::from_str(&encoded).map_err(|_| Error::InvalidGrant)?;
         grant.validate()?;
-        if grant.import.is_some() {
-            return Err(Error::InvalidGrant);
-        }
         let grant_digest = CanonicalDigest::of(&grant).map_err(|_| Error::InvalidGrant)?;
         let stored_digest: String = row.try_get(1).map_err(|_| Error::InvalidGrant)?;
         let stored_workspace: String = row.try_get(3).map_err(|_| Error::InvalidGrant)?;
@@ -359,7 +352,6 @@ mod tests {
             opening_micros: 0,
             redis_target: "rediss://localhost:6379/0".into(),
             redis_prefix: "synthetic:".into(),
-            import: None,
         }
     }
 
@@ -401,12 +393,11 @@ mod tests {
     }
 
     #[test]
-    fn normal_grant_keeps_its_existing_canonical_shape_without_import_binding() {
+    fn ordinary_grant_preserves_its_canonical_shape_when_decoded() {
         let grant = grant();
         let old = serde_json::to_value(&grant).unwrap();
         assert!(old.get("import").is_none());
         let decoded: QuotaProvisionGrant = serde_json::from_value(old).unwrap();
-        assert!(decoded.import.is_none());
         assert_eq!(
             CanonicalDigest::of(&grant).unwrap(),
             CanonicalDigest::of(&decoded).unwrap()

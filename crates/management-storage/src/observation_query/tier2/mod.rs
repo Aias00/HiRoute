@@ -22,7 +22,6 @@ pub use hiroute_domain::{
 };
 pub use hiroute_observation::writer::IngestOutcome;
 pub(crate) use publish::{read_verified_legacy, textual, verify_live_chunk};
-pub(super) use receipt::compact_receipts;
 pub use record::Tier2Record;
 pub use registration::Tier2HolderGrant;
 pub use tail::Tier2TailNotice;
@@ -106,25 +105,6 @@ pub(crate) const TABLES: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "observation_tier2_event",
-        &[
-            "workspace",
-            "control_epoch",
-            "channel",
-            "producer_id",
-            "producer_epoch",
-            "stream_id",
-            "sequence",
-            "event_id",
-            "digest",
-            "bundle",
-            "request_id",
-            "session_id",
-            "feedback",
-            "data_record",
-        ],
-    ),
-    (
         "observation_tier2_receipt_stream",
         &[
             "id",
@@ -147,20 +127,6 @@ pub(crate) const TABLES: &[(&str, &[&str])] = &[
             "contiguous",
             "content_ack",
             "data_record",
-        ],
-    ),
-    (
-        "observation_tier2_receipt_compaction",
-        &[
-            "workspace",
-            "control_epoch",
-            "channel",
-            "producer_id",
-            "producer_epoch",
-            "stream_id",
-            "sequence",
-            "moved",
-            "drained",
         ],
     ),
     (

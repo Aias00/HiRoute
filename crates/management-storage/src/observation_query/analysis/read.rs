@@ -1,6 +1,6 @@
 //! One original deadline spans native admission, E/P capture, thin views and
 //! current evidence hydration. No Local database is opened by this adapter.
-use super::{cost, native, numeric, prices, reasons, recovery, scope, views};
+use super::{cost, native, numeric, prices, reasons, scope, views};
 use crate::{
     PgPool,
     observation_query::{PgObservationStore, read_deadline, storage},
@@ -49,6 +49,7 @@ impl PgObservationStore {
         capture: Option<&AnalysisPricesV1>,
         now: i64,
     ) -> Result<ObservationAnalysisPageV1, ObservationQueryError> {
+        self.check_workspace(reader.workspace())?;
         validate(reader, q, now)?;
         if q.analysis_scope.is_none() && q.cursor.is_none() && range.is_none() {
             return Err(ObservationQueryError::InvalidQuery);
@@ -113,18 +114,12 @@ async fn once(
         .start()
         .await
         .map_err(storage)?;
-    let admitted = recovery::capture(&tx, store, reader).await?;
-    let locks = if writer {
+    if writer {
         tx.batch_execute("SET LOCAL synchronous_commit=on")
             .await
             .map_err(storage)?;
-        let locks = recovery::lock_lineage(&tx, reader.workspace().as_str(), &admitted).await?;
-        let pg: &tokio_postgres::Transaction<'_> = &tx;
-        admitted.check(pg).await?;
-        Some(locks)
-    } else {
-        None
-    };
+        scope::lock(&tx, reader.workspace().as_str(), &store.epoch).await?;
+    }
     super::check_native_ready(&tx, reader.workspace().as_str(), &store.epoch).await?;
     let (mut s, offset) = if initial {
         let mut range = range.ok_or(ObservationQueryError::InvalidQuery)?.clone();
@@ -138,9 +133,7 @@ async fn once(
             .requested_from_ms
             .max(stable)
             .min(range.effective_to_ms);
-        let population = if admitted.recovered() {
-            recovery::resolve(&tx, store, reader, &admitted, q, &range, stable).await?
-        } else {
+        let population = {
             let rows=tx.query("SELECT DISTINCT r.session_id FROM observation_query_request r JOIN observation_query_legacy_session s ON s.workspace=r.workspace AND s.control_epoch=r.control_epoch AND s.session_id=r.session_id WHERE r.workspace=$1 AND r.control_epoch=$2 AND r.started_at_ms>=$3 AND r.started_at_ms<$4 AND ($5::text IS NULL OR r.plan_id=$5) AND ($6::text IS NULL OR s.agent_id=$6) AND ($7::text IS NULL OR r.request_id=$7)",&[&reader.workspace().as_str(),&store.epoch,&range.effective_from_ms,&range.effective_to_ms,&q.plan_id,&q.agent_id,&q.request_id]).await.map_err(storage)?;
             let mut physical = rows
                 .into_iter()
@@ -171,12 +164,6 @@ async fn once(
     } else {
         scope::load(&tx, store, reader, q, now).await?
     };
-    if recovery::epochs(&s) != admitted.epochs {
-        return Err(ObservationQueryError::StalePreview);
-    }
-    if s.recovery.is_some() {
-        scope::check_live(&tx, &s, now).await?;
-    }
     native::check_live(&tx, &s, now).await?;
     let original_scope = scope::digest(&s)?;
     let mut page = ObservationAnalysisPageV1 {
@@ -211,20 +198,13 @@ async fn once(
             s.reference = q.reference_binding_id.clone();
         }
         page.basis = s.basis;
-        let values =
-            numeric::read_with_locks(&tx, reader, &store.epoch, &s, q, now, locks.as_ref()).await?;
+        let values = numeric::read(&tx, reader, &store.epoch, &s, q, now).await?;
         if let Some(progress) = values.progress {
             page.status = AnalysisStatusV1::Pending;
             page.progress = Some(progress);
             complete_view = false;
         } else {
             scope::pin_numeric(&mut s, values.watermark);
-            if let Some(pins) = values.pins {
-                s.recovery
-                    .as_mut()
-                    .ok_or(ObservationQueryError::Corrupt)?
-                    .numeric = Some(pins);
-            }
             page.numeric_watermark = s.e;
             if s.basis == Some(AnalysisCostBasisV1::ApiEquivalent) && s.p.is_none() {
                 if let Some(capture) = capture {
@@ -264,9 +244,7 @@ async fn once(
                 views::group_members(&tx, &s, q, &mut page.conversations).await?;
             }
             AnalysisViewV1::Conversation => {
-                let values =
-                    numeric::read_with_locks(&tx, reader, &store.epoch, &s, q, now, locks.as_ref())
-                        .await?;
+                let values = numeric::read(&tx, reader, &store.epoch, &s, q, now).await?;
                 let rows = views::rows(&tx, &s, values.rows).await?;
                 let values = rows
                     .into_iter()
@@ -278,19 +256,11 @@ async fn once(
                     .map(|r| r.request)
                     .collect::<Vec<_>>();
                 (page.requests, page.next_cursor) = views::paginate(store, &s, q, &values, offset)?;
-                if s.recovery.is_some() {
-                    recovery::contexts(&tx, reader, &s, &mut page.requests).await?;
-                } else {
-                    views::contexts(&tx, reader, &store.epoch, &mut page.requests).await?;
-                }
+                views::contexts(&tx, reader, &store.epoch, &mut page.requests).await?;
             }
             AnalysisViewV1::Routing | AnalysisViewV1::Switches => {
-                let values =
-                    numeric::read_with_locks(&tx, reader, &store.epoch, &s, q, now, locks.as_ref())
-                        .await?;
-                let transitions = if s.recovery.is_some() {
-                    recovery::transitions(&tx, &s, values.rows).await?
-                } else {
+                let values = numeric::read(&tx, reader, &store.epoch, &s, q, now).await?;
+                let transitions = {
                     let rows = views::rows(&tx, &s, values.rows).await?;
                     hiroute_observation::query_v2::project_analysis_transitions(&rows)
                 };
@@ -329,28 +299,15 @@ async fn once(
                     .collect::<Vec<_>>();
                 (page.transitions, page.next_cursor) =
                     views::paginate(store, &s, q, &values, offset)?;
-                if s.recovery.is_some() {
-                    recovery::reasons(
-                        &tx,
-                        store,
-                        reader,
-                        &s,
-                        &mut page.transitions,
-                        q.include_decision_failure,
-                        now,
-                    )
-                    .await?;
-                } else {
-                    reasons::hydrate(
-                        &tx,
-                        reader,
-                        &store.epoch,
-                        &mut page.transitions,
-                        q.include_decision_failure,
-                        now,
-                    )
-                    .await?;
-                }
+                reasons::hydrate(
+                    &tx,
+                    reader,
+                    &store.epoch,
+                    &mut page.transitions,
+                    q.include_decision_failure,
+                    now,
+                )
+                .await?;
                 if page.transitions.iter().any(|t| t.reason.is_none()) {
                     page.gaps.push("recorded_reason_unavailable".into());
                     page.status = AnalysisStatusV1::Partial;
@@ -385,11 +342,7 @@ async fn once(
                 .start()
                 .await
                 .map_err(storage)?;
-            if s.recovery.is_some() {
-                recovery::content(&tx, store, reader, &s, &mut page.requests, now).await?;
-            } else {
-                views::content(&tx, store, reader, &mut page.requests, now).await?;
-            }
+            views::content(&tx, store, reader, &mut page.requests, now).await?;
             tx.commit().await.map_err(storage)?;
         }
         finish_page(store, &s, q, &mut page, offset)?;
@@ -407,7 +360,6 @@ async fn once(
     scope::check_live(&live, &s, now).await?;
     native::check_live(&live, &s, now).await?;
     live.commit().await.map_err(storage)?;
-    admitted.check(&**db).await?;
     reader.check(now, q.view.content(), q.query.is_some())?;
     Ok(page)
 }

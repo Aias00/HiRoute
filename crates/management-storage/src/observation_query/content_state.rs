@@ -15,14 +15,9 @@ pub(super) fn capture_policy(facts: &[ExecutionFactEnvelopeV1]) -> Option<bool> 
     })
 }
 
-/// The alias and closed-epoch expression are trusted query fragments. Only a
-/// recovery-authorized read can declare an original epoch closed to new writes.
-pub(super) fn request_sql(alias: &str, closed_epoch: &str) -> String {
-    format!(
-        include_str!("content_state.sql"),
-        r = alias,
-        closed_epoch = closed_epoch,
-    )
+/// The alias is a trusted query fragment for the serving epoch.
+pub(super) fn request_sql(alias: &str) -> String {
+    format!(include_str!("content_state.sql"), r = alias)
 }
 
 /// The same per-epoch policy and permanent cutoff used by content reads.
@@ -38,13 +33,13 @@ pub(super) fn cutoff_sql(r: &str, now: &str) -> String {
 
 /// Add read-time expiry to the stored and live capture evidence. All probes
 /// use the selected request's original workspace, epoch and request ID.
-pub(super) fn read_sql(r: &str, closed_epoch: &str, now: &str) -> String {
+pub(super) fn read_sql(r: &str, now: &str) -> String {
     format!(
         include_str!("content_visibility.sql"),
         r = r,
         now = now,
         cutoff = cutoff_sql(r, now),
-        request_state = request_sql(r, closed_epoch),
+        request_state = request_sql(r),
     )
 }
 
@@ -63,7 +58,6 @@ pub(super) async fn catalog(
     workspace: &str,
     epoch: &str,
     request: &str,
-    current: &str,
     now: i64,
 ) -> Result<Option<ContentCompleteness>, Error> {
     tx.query_opt(
@@ -73,9 +67,9 @@ pub(super) async fn catalog(
              FROM observation_query_request r
              JOIN observation_query_legacy_session s USING(workspace,control_epoch,session_id)
              WHERE r.workspace=$1 AND r.control_epoch=$2 AND r.request_id=$3",
-            request_state = read_sql("r", "r.control_epoch<>$5", "$4"),
+            request_state = read_sql("r", "$4"),
         ),
-        &[&workspace, &epoch, &request, &now, &current],
+        &[&workspace, &epoch, &request, &now],
     )
     .await
     .map_err(storage)?
@@ -99,7 +93,7 @@ fn request_update() -> String {
     format!(
         "UPDATE observation_query_request r SET content_completeness={}
          WHERE workspace=$1 AND control_epoch=$2 AND request_id=ANY($3::text[])",
-        request_sql("r", "FALSE")
+        request_sql("r")
     )
 }
 

@@ -96,46 +96,10 @@ pub(crate) async fn resolve(
         members,
         used_roots,
         index_partial,
-        recovery: None,
     })
 }
 
 pub(crate) async fn check_live(tx: &Transaction<'_>, scope: &Scope, now: i64) -> Result<(), Error> {
-    if let Some(capture) = &scope.recovery {
-        for lease in &capture.native {
-            super::check_native_ready(tx, &scope.workspace, &lease.epoch).await?;
-            let mut partition = scope.clone();
-            partition.epoch = lease.epoch.clone();
-            partition.recovery = None;
-            partition.r = lease.r;
-            partition.used_edges = lease.used_edges.clone();
-            partition.used_roots = lease.used_roots.clone();
-            if lease.epoch != scope.epoch
-                && (!lease.used_edges.is_empty() || !lease.used_roots.is_empty())
-            {
-                let edges = lease
-                    .used_edges
-                    .iter()
-                    .map(|value| i64::try_from(*value).map_err(|_| Error::Corrupt))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let roots = lease
-                    .used_roots
-                    .iter()
-                    .map(|(root, _)| root.clone())
-                    .collect::<Vec<_>>();
-                let cut:bool=tx.query_one("SELECT EXISTS(SELECT 1 FROM observation_query_session_tombstone t WHERE t.workspace=$1 AND t.control_epoch=ANY($2) AND NOT t.content_only AND t.through_ms>=$6 AND (t.session_id=ANY($5) OR EXISTS(SELECT 1 FROM observation_query_native_edge e WHERE e.workspace=$1 AND e.control_epoch=$3 AND e.revision=ANY($4) AND t.session_id IN(e.parent_id,e.child_id))))",&[&scope.workspace,&capture.epochs,&lease.epoch,&edges,&roots,&scope.expires_ms.saturating_sub(hiroute_observation::managed_text::RETENTION_MS).saturating_add(1)]).await.map_err(storage)?.get(0);
-                if cut {
-                    return Err(Error::StalePreview);
-                }
-            }
-            check_single(tx, &partition, now).await?;
-        }
-        return Ok(());
-    }
-    check_single(tx, scope, now).await
-}
-
-async fn check_single(tx: &Transaction<'_>, scope: &Scope, now: i64) -> Result<(), Error> {
     if scope.expires_ms <= now {
         return Err(Error::StalePreview);
     }

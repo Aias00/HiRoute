@@ -22,7 +22,6 @@ fn scope(reader: &ObservationReaderContext, epoch: &str, now: i64) -> Scope {
         binding: reader.analysis_scope_binding().unwrap(),
         workspace: reader.workspace().to_string(),
         epoch: epoch.into(),
-        recovery: None,
         generation: 0,
         created_ms: now,
         expires_ms: now + 3_600_000,

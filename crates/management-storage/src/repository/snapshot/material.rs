@@ -2,6 +2,12 @@ use super::*;
 use hiroute_domain::{CanonicalDigest, CredentialRefV1, ProtectedSecret};
 
 impl PgGatewaySnapshots {
+    /// The same explicit root derives source fingerprints and protects their exact
+    /// immutable generations. Input owners use this before committing metadata.
+    pub fn credential_fingerprint(&self, secret: &ProtectedSecret) -> PortResult<CanonicalDigest> {
+        self.protection.fingerprint(secret)
+    }
+
     pub fn credential_material(
         &self,
         reference: &CredentialRefV1,

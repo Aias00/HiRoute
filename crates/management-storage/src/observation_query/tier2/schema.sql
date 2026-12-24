@@ -1,28 +1,12 @@
 CREATE TABLE IF NOT EXISTS observation_tier2_version(singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),version integer NOT NULL);
 ALTER TABLE observation_tier2_version DROP CONSTRAINT IF EXISTS observation_tier2_version_version_check;
-INSERT INTO observation_tier2_version(singleton,version) VALUES(true,2) ON CONFLICT (singleton)
- DO UPDATE SET version=excluded.version WHERE observation_tier2_version.version=1;
+INSERT INTO observation_tier2_version(singleton,version) VALUES(true,2) ON CONFLICT (singleton) DO NOTHING;
 ALTER TABLE observation_tier2_version ADD CONSTRAINT observation_tier2_version_version_check CHECK(version=2);
 CREATE TABLE IF NOT EXISTS observation_tier2_stream (
  workspace text NOT NULL,control_epoch text NOT NULL,channel text NOT NULL,producer_id text NOT NULL,producer_epoch text NOT NULL,stream_id text NOT NULL,
  contiguous numeric(20,0) NOT NULL DEFAULT 0,accounted numeric(20,0) NOT NULL DEFAULT 0,received numeric(20,0) NOT NULL DEFAULT 0,
  PRIMARY KEY(workspace,control_epoch,channel,producer_id,producer_epoch,stream_id),CHECK(contiguous>=0 AND accounted>=contiguous AND received>=0)
 );
-CREATE TABLE IF NOT EXISTS observation_tier2_event (
- workspace text NOT NULL,control_epoch text NOT NULL,channel text NOT NULL,producer_id text NOT NULL,producer_epoch text NOT NULL,stream_id text NOT NULL,
- sequence numeric(20,0) NOT NULL,event_id text NOT NULL,digest text NOT NULL,bundle bytea NOT NULL,request_id text,session_id text,feedback text NOT NULL,data_record boolean NOT NULL,
- PRIMARY KEY(workspace,control_epoch,channel,producer_id,producer_epoch,stream_id,sequence),UNIQUE(workspace,control_epoch,channel,producer_id,producer_epoch,stream_id,event_id)
-);
--- The v1 table is the input to incremental receipt compaction. Its request
--- locator was never used for admission, replay, loss checks or erasure.
-DROP INDEX IF EXISTS observation_tier2_event_request;
-CREATE OR REPLACE FUNCTION observation_tier2_legacy_receipts_read_only() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
- RAISE EXCEPTION 'Tier2 v1 receipt writes are closed' USING ERRCODE='55000';
-END $$;
-DROP TRIGGER IF EXISTS observation_tier2_legacy_receipts_read_only ON observation_tier2_event;
-CREATE TRIGGER observation_tier2_legacy_receipts_read_only BEFORE INSERT OR UPDATE ON observation_tier2_event
- FOR EACH STATEMENT EXECUTE FUNCTION observation_tier2_legacy_receipts_read_only();
 CREATE TABLE IF NOT EXISTS observation_tier2_receipt_stream (
  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
  workspace text NOT NULL,control_epoch text NOT NULL,channel text NOT NULL,producer_id text NOT NULL,producer_epoch text NOT NULL,stream_id text NOT NULL,
@@ -38,15 +22,6 @@ CREATE TABLE IF NOT EXISTS observation_tier2_receipt (
 );
 CREATE INDEX IF NOT EXISTS observation_tier2_receipt_data_sequence
  ON observation_tier2_receipt(receipt_stream_id,sequence) WHERE data_record;
-CREATE TABLE IF NOT EXISTS observation_tier2_receipt_compaction (
- workspace text NOT NULL,control_epoch text NOT NULL,
- channel text NOT NULL DEFAULT '',producer_id text NOT NULL DEFAULT '',
- producer_epoch text NOT NULL DEFAULT '',stream_id text NOT NULL DEFAULT '',
- sequence numeric(20,0) NOT NULL DEFAULT 0,
- moved bigint NOT NULL DEFAULT 0 CHECK(moved>=0),
- drained boolean NOT NULL DEFAULT false,
- PRIMARY KEY(workspace,control_epoch)
-);
 CREATE TABLE IF NOT EXISTS observation_tier2_capacity_rejection (
  workspace text NOT NULL,control_epoch text NOT NULL,channel text NOT NULL,producer_id text NOT NULL,producer_epoch text NOT NULL,stream_id text NOT NULL,
  sequence numeric(20,0) NOT NULL CHECK(sequence>0),

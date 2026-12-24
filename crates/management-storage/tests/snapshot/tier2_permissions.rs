@@ -11,8 +11,6 @@ use std::time::{Duration, Instant};
 mod capacity;
 #[path = "tier2_input_anchor.rs"]
 mod input_anchor;
-#[path = "tier2_receipts.rs"]
-mod receipts;
 
 #[test]
 #[ignore = "requires an exclusive owned PostgreSQL 16.16 fixture; unified lane only"]
@@ -28,7 +26,6 @@ fn runtime_role_announces_and_admits_content_without_bundle_update_privilege() {
         migration.install_tier1_schema().await.unwrap();
         migration.install_observation_query_schema().await.unwrap();
     });
-    receipts::upgrade_v1(&fixture);
     let workspace = WorkspaceId::parse("t35/runtime-permissions").unwrap();
     let repository = fixture.repository(workspace.clone());
     commit_initial_configuration(
@@ -113,7 +110,7 @@ fn runtime_role_announces_and_admits_content_without_bundle_update_privilege() {
         assert!(store.announce(&instance,&wrong,&streams,&grants,false,Instant::now()+Duration::from_secs(5)).await.is_err());
         checkpoint_regression(&pool, &store, &instance, &grant, &version, &active).await;
         capacity::rejected_append_commits_prefix_and_allows_gap_and_suffix(
-            &fixture, &db, &store, &instance, &grant, &version, authority.digester(),
+            &db, &store, &instance, &grant, &version, authority.digester(),
         ).await;
         input_anchor::verify(&pool, &db, &store, &instance, &grant, &version, &active, authority.digester(), fixture.config("runtime")).await;
     });

@@ -70,22 +70,21 @@ impl PgObservationStore {
         now: i64,
     ) -> Result<ObservationSearchPageV2, Error> {
         validate(reader, q, now)?;
+        self.check_workspace(reader.workspace())?;
         let r = reader.clone();
         let q = q.clone();
         let epoch = self.epoch.clone();
         let authority = self.authority.clone();
-        let bound = self.read_workspace.clone();
         self.bridge.run(read_deadline(&r),move|pool|async move {
             let mut db=pool.get().await.map_err(storage)?;let tx=db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(storage)?;
-            let scope=recovery::ListScope::capture(&*tx,bound.as_ref(),&r,&epoch).await?;let visibility=scope.visibility()?;let from=q.from_ms.max(now.saturating_sub(hiroute_observation::managed_text::RETENTION_MS).saturating_add(1));let mut normalized=q.clone();normalized.cursor=None;normalized.keyword=q.keyword.trim().to_lowercase();
-            let binding=if scope.recovered(){CanonicalDigest::of(&("pg-text-search/recovery-v1",r.binding()?,&scope.epochs,&scope.visible,&normalized))}else{CanonicalDigest::of(&("pg-text-search/v1",r.binding()?,&epoch,&normalized))}.map_err(storage)?.to_string();
-            let mut cursor=if let Some(c)=&q.cursor{let c:Cursor=decode_cursor(&authority,c)?;if c.binding!=binding||c.visibility!=visibility{return Err(Error::StalePreview)}c}else{Cursor{binding,visibility,watermark:tx.query_one("SELECT COALESCE(MAX(id),0) FROM observation_query_content WHERE workspace=$1 AND control_epoch=ANY($2::text[])",&[&r.workspace().as_str(),&scope.epochs]).await.map_err(storage)?.get(0),request_watermark:tx.query_one("SELECT COALESCE(MAX(id),0) FROM observation_query_request WHERE workspace=$1 AND control_epoch=ANY($2::text[])",&[&r.workspace().as_str(),&scope.epochs]).await.map_err(storage)?.get(0),content:0,ordinal:0,position:0}};
-            let window:i64=tx.query_one("SELECT COALESCE(MAX(id),$4) FROM(SELECT id FROM observation_query_content WHERE workspace=$1 AND control_epoch=ANY($2::text[]) AND id>=$3 AND id<=$4 ORDER BY id LIMIT 256) bounded",&[&r.workspace().as_str(),&scope.epochs,&cursor.content,&cursor.watermark]).await.map_err(storage)?.get(0);
+            let visibility=visibility(&tx,r.workspace().as_str(),&epoch).await?;let from=q.from_ms.max(now.saturating_sub(hiroute_observation::managed_text::RETENTION_MS).saturating_add(1));let mut normalized=q.clone();normalized.cursor=None;normalized.keyword=q.keyword.trim().to_lowercase();
+            let binding=CanonicalDigest::of(&("pg-text-search/v1",r.binding()?,&epoch,&normalized)).map_err(storage)?.to_string();
+            let mut cursor=if let Some(c)=&q.cursor{let c:Cursor=decode_cursor(&authority,c)?;if c.binding!=binding||c.visibility!=visibility{return Err(Error::StalePreview)}c}else{Cursor{binding,visibility,watermark:tx.query_one("SELECT COALESCE(MAX(id),0) FROM observation_query_content WHERE workspace=$1 AND control_epoch=$2",&[&r.workspace().as_str(),&epoch]).await.map_err(storage)?.get(0),request_watermark:request_watermark(&tx,r.workspace().as_str(),&epoch).await?,content:0,ordinal:0,position:0}};
+            let window:i64=tx.query_one("SELECT COALESCE(MAX(id),$4) FROM(SELECT id FROM observation_query_content WHERE workspace=$1 AND control_epoch=$2 AND id>=$3 AND id<=$4 ORDER BY id LIMIT 256) bounded",&[&r.workspace().as_str(),&epoch,&cursor.content,&cursor.watermark]).await.map_err(storage)?.get(0);
             let runs=r.allowed_runs().map(|r|r.iter().cloned().collect::<Vec<_>>());
-            let population=scope.population(&*tx,from,q.to_ms,cursor.request_watermark,runs.as_ref(),recovery::ListParameters{epochs:"$2",from:"$5",to:"$6",watermark:"$8"}).await?;
-            let cte=native_turns::scoped_cte(&population.prefix,population.requests,&population.scope,"$5","$6","$8","$10");
-            let sql=cte+", "+&format!(include_str!("search/candidates.sql"),requests=population.requests,scope=population.scope,content_deleted=population.content_deleted,visible_content=capture_storage::visible_content_sql("r","c","$7"));
-            let rows=tx.query(&sql,&[&r.workspace().as_str(),&scope.epochs,&cursor.content,&cursor.watermark,&from,&q.to_ms,&now,&cursor.request_watermark,&q.session_id,&runs,&q.agent_id,&q.plan_id,&q.native_model,&q.outcome,&q.only_model_switch,&cursor.ordinal]).await.map_err(storage)?;
+            let cte=native_turns::scoped_cte("$5", "$6", Some("$8"), "$10");
+            let sql=cte+", "+&format!(include_str!("search/candidates.sql"),visible_content=capture_storage::visible_content_sql("r","c","$7"));
+            let rows=tx.query(&sql,&[&r.workspace().as_str(),&epoch,&cursor.content,&cursor.watermark,&from,&q.to_ms,&now,&cursor.request_watermark,&q.session_id,&runs,&q.agent_id,&q.plan_id,&q.native_model,&q.outcome,&q.only_model_switch,&cursor.ordinal]).await.map_err(storage)?;
             let mut hits=Vec::new();let mut bytes=0;let mut more=false;let mut budget_exhausted=false;
             'blocks:for row in rows.iter().take(8){
                 let id:i64=row.get("id");let ordinal:i64=row.get("ordinal");let text:String=row.get("folded");let offsets:Vec<u8>=row.get("offsets");
@@ -105,7 +104,7 @@ impl PgObservationStore {
             if !more {
                 if rows.len()>8{more=true;budget_exhausted=true}else{cursor.content=window.saturating_add(1);cursor.ordinal=0;cursor.position=0;more=window<cursor.watermark;budget_exhausted|=more;}
             }
-            tx.commit().await.map_err(storage)?;scope.check(&**db).await?;r.check(now,true,true)?;
+            tx.commit().await.map_err(storage)?;check_visibility(&db,r.workspace().as_str(),&epoch,visibility).await?;r.check(now,true,true)?;
             Ok(ObservationSearchPageV2{hits,next_cursor:more.then(||encode_cursor(&authority,&cursor)).transpose()?,index_partial:false,budget_exhausted})
         })
     }
@@ -120,8 +119,6 @@ mod tests {
         let original =
             serde_json::json!({"binding":"query","visibility":1,"last_at":2,"last_id":"session"});
         let cursor: SessionCursor = serde_json::from_value(original.clone()).unwrap();
-        assert!(cursor.request_watermark.is_none());
-        assert!(cursor.content_watermark.is_none());
         assert_eq!(serde_json::to_value(cursor).unwrap(), original);
     }
 
@@ -183,10 +180,6 @@ mod tests {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SessionCursor {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    request_watermark: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    content_watermark: Option<i64>,
     binding: String,
     visibility: i64,
     last_at: i64,
@@ -200,33 +193,30 @@ impl PgObservationStore {
         now: i64,
     ) -> Result<ObservationSessionSearchPageV1, Error> {
         validate(reader, q, now)?;
+        self.check_workspace(reader.workspace())?;
         let r = reader.clone();
         let q = q.clone();
         let epoch = self.epoch.clone();
         let authority = self.authority.clone();
-        let bound = self.read_workspace.clone();
         self.bridge.run(read_deadline(&r),move|pool|async move {
             let mut db=pool.get().await.map_err(storage)?;let tx=db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(storage)?;
-            let scope=recovery::ListScope::capture(&*tx,bound.as_ref(),&r,&epoch).await?;let visibility=scope.visibility()?;let from=q.from_ms.max(now.saturating_sub(hiroute_observation::managed_text::RETENTION_MS).saturating_add(1));let mut normalized=q.clone();normalized.cursor=None;normalized.keyword=q.keyword.trim().to_lowercase();
-            let binding=if scope.recovered(){CanonicalDigest::of(&("pg-session-search/recovery-v1",r.binding()?,&scope.epochs,&scope.visible,&normalized))}else{CanonicalDigest::of(&("pg-session-search/v1",r.binding()?,&epoch,&normalized))}.map_err(storage)?.to_string();
-            let mut cursor=if let Some(c)=&q.cursor{let c:SessionCursor=decode_cursor(&authority,c)?;if c.binding!=binding||c.visibility!=visibility{return Err(Error::StalePreview)}c}else{SessionCursor{binding,visibility,last_at:i64::MAX,last_id:String::new(),request_watermark:if scope.recovered(){Some(scope.watermark(&*tx).await?)}else{None},content_watermark:if scope.recovered(){Some(tx.query_one("SELECT COALESCE(MAX(id),0) FROM observation_query_content WHERE workspace=$1 AND control_epoch=ANY($2)",&[&r.workspace().as_str(),&scope.epochs]).await.map_err(storage)?.get(0))}else{None}}};
-            if scope.recovered()&&(cursor.request_watermark.is_none()||cursor.content_watermark.is_none()){return Err(Error::StalePreview)}
-            let request_watermark=cursor.request_watermark.unwrap_or(i64::MAX);let content_watermark=cursor.content_watermark.unwrap_or(i64::MAX);
+            let visibility=visibility(&tx,r.workspace().as_str(),&epoch).await?;let from=q.from_ms.max(now.saturating_sub(hiroute_observation::managed_text::RETENTION_MS).saturating_add(1));let mut normalized=q.clone();normalized.cursor=None;normalized.keyword=q.keyword.trim().to_lowercase();
+            let binding=CanonicalDigest::of(&("pg-session-search/v1",r.binding()?,&epoch,&normalized)).map_err(storage)?.to_string();
+            let mut cursor=if let Some(c)=&q.cursor{let c:SessionCursor=decode_cursor(&authority,c)?;if c.binding!=binding||c.visibility!=visibility{return Err(Error::StalePreview)}c}else{SessionCursor{binding,visibility,last_at:i64::MAX,last_id:String::new()}};
             let size=normalized.keyword.chars().count().min(3);let grams=hiroute_observation::text_index::literal_search_grams(&normalized.keyword,size..=size).into_iter().map(str::to_owned).collect::<Vec<_>>();
             let runs=r.allowed_runs().map(|r|r.iter().cloned().collect::<Vec<_>>());
             // GIN narrows literal candidates before matching current authorized
             // requests. Select the latest matching request once per session.
-            let population=scope.population(&*tx,from,q.to_ms,request_watermark,runs.as_ref(),recovery::ListParameters{epochs:"$2",from:"$5",to:"$6",watermark:"$18"}).await?;
-            let cte=native_turns::scoped_cte(&population.prefix,population.requests,&population.scope,"$5","$6","$18","$9");
-            let sql=cte+", "+&format!(include_str!("search/sessions.sql"),requests=population.requests,scope=population.scope,content_deleted=population.content_deleted,visible_content=capture_storage::visible_content_sql("r","c","$7"));
-            let rows=tx.query(&sql,&[&r.workspace().as_str(),&scope.epochs,&grams,&normalized.keyword,&from,&q.to_ms,&now,&q.session_id,&runs,&q.agent_id,&q.plan_id,&q.native_model,&q.outcome,&q.only_model_switch,&cursor.last_at,&cursor.last_id,&(i64::from(q.limit)+1),&request_watermark,&content_watermark]).await.map_err(storage)?;
+            let cte=native_turns::scoped_cte("$5", "$6", None, "$9");
+            let sql=cte+", "+&format!(include_str!("search/sessions.sql"),visible_content=capture_storage::visible_content_sql("r","c","$7"));
+            let rows=tx.query(&sql,&[&r.workspace().as_str(),&epoch,&grams,&normalized.keyword,&from,&q.to_ms,&now,&q.session_id,&runs,&q.agent_id,&q.plan_id,&q.native_model,&q.outcome,&q.only_model_switch,&cursor.last_at,&cursor.last_id,&(i64::from(q.limit)+1)]).await.map_err(storage)?;
             let more=rows.len()>usize::from(q.limit);let mut hits=Vec::new();
             for row in rows.iter().take(usize::from(q.limit)){
-                let block=tx.query_one("SELECT b.folded,b.offsets,b.search_start,r.session_id,r.request_id,c.page,CASE WHEN NOT l.conflicted THEN l.body END AS link FROM observation_query_content_chunk b JOIN observation_query_content c USING(workspace,control_epoch,request_id,content_id) JOIN observation_query_request r USING(workspace,control_epoch,request_id) LEFT JOIN observation_query_relation l USING(workspace,control_epoch,request_id) WHERE b.workspace=$1 AND b.control_epoch=$2 AND b.request_id=$3 AND b.content_id=$4 AND b.ordinal=$5",&[&r.workspace().as_str(),&row.get::<_,String>("control_epoch"),&row.get::<_,String>("request_id"),&row.get::<_,String>("content_id"),&row.get::<_,i64>("ordinal")]).await.map_err(storage)?;
+                let block=tx.query_one("SELECT b.folded,b.offsets,b.search_start,r.session_id,r.request_id,c.page,CASE WHEN NOT l.conflicted THEN l.body END AS link FROM observation_query_content_chunk b JOIN observation_query_content c USING(workspace,control_epoch,request_id,content_id) JOIN observation_query_request r USING(workspace,control_epoch,request_id) LEFT JOIN observation_query_relation l USING(workspace,control_epoch,request_id) WHERE b.workspace=$1 AND b.control_epoch=$2 AND b.request_id=$3 AND b.content_id=$4 AND b.ordinal=$5",&[&r.workspace().as_str(),&epoch,&row.get::<_,String>("request_id"),&row.get::<_,String>("content_id"),&row.get::<_,i64>("ordinal")]).await.map_err(storage)?;
                 let folded:String=block.get("folded");let found=folded.find(&normalized.keyword).ok_or(Error::Corrupt)?;
                 hits.push(anchor(&block,found)?);cursor.last_at=row.get("started_at_ms");cursor.last_id=row.get("session_id");
             }
-            tx.commit().await.map_err(storage)?;scope.check(&**db).await?;r.check(now,true,true)?;
+            tx.commit().await.map_err(storage)?;check_visibility(&db,r.workspace().as_str(),&epoch,visibility).await?;r.check(now,true,true)?;
             Ok(ObservationSessionSearchPageV1{hits,next_cursor:more.then(||encode_cursor(&authority,&cursor)).transpose()?,index_partial:false})
         })
     }

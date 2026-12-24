@@ -8,9 +8,7 @@ use hiroute_control_protocol::snapshots::KeySpendingBudgetV1;
 use hiroute_domain::{CanonicalDigest, KeyBudgetDefinitionV1};
 use hiroute_management_storage::{
     PgPool,
-    quota_provision::{
-        QuotaImportBinding, QuotaProvisionError as Error, QuotaProvisionGrant, companion_schema,
-    },
+    quota_provision::{QuotaProvisionError as Error, QuotaProvisionGrant, companion_schema},
 };
 
 fn literal(value: &str) -> String {
@@ -129,7 +127,6 @@ fn real_pg_retired_quota_preserves_grants_and_restricts_authority_and_privileges
         opening_micros: 1000,
         redis_target: "rediss://localhost:6379/0".into(),
         redis_prefix: "retired-fixture:".into(),
-        import: None,
     };
     server.operator_sql(&format!(
         "INSERT INTO hiroute.workspace_revision_heads(workspace_id,revision) VALUES('{workspace}',1);
@@ -223,16 +220,8 @@ fn real_pg_retired_quota_preserves_grants_and_restricts_authority_and_privileges
             assert!(matches!(pool.retired_quota_provision(&workspace, &grant.grant_id, target, prefix).await, Err(Error::InvalidGrant)));
             assert!(matches!(runtime_pool.managed_retired_quota_provision(&workspace, &grant.grant_id, target, prefix).await, Err(Error::InvalidGrant)));
         }
-        let mut imported = variant(&grant, "retired-imported");
-        imported.import = Some(QuotaImportBinding {
-            source_id: "frozen-source".into(), manifest_digest: CanonicalDigest::of(&"manifest").unwrap(),
-            source_budget_epoch: 1, source_renewal_index: 0,
-        });
-        insert_grant(&server, &imported, true, false);
-        assert!(matches!(retired(&pool, &imported).await, Err(Error::InvalidGrant)));
-        assert!(matches!(managed(&imported).await, Err(Error::InvalidGrant)));
-        // Discover via the restricted provisioner role. The import, active,
-        // unclaimed, wrong epoch and wrong Redis bindings must never be selected.
+        // Discover via the restricted provisioner role. Active, unclaimed,
+        // wrong epoch and wrong Redis bindings must never be selected.
         let mut previous = variant(&grant, "retired-previous");
         previous.control_epoch = "replacement-control".into();
         insert_grant(&server, &previous, true, false);

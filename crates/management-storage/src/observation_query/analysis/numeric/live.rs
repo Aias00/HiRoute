@@ -20,9 +20,6 @@ pub(super) async fn read(
     q: &ObservationAnalysisQueryV1,
     now: i64,
 ) -> Result<NumericRead, Error> {
-    if scope.recovery.is_some() {
-        return super::recovered_live::read(tx, reader, scope, q, now).await;
-    }
     let routing = matches!(q.view, AnalysisViewV1::Routing | AnalysisViewV1::Switches);
     let from = if routing {
         scope
@@ -107,7 +104,6 @@ pub(super) async fn read(
     }
     // Non-monetary reads do not acquire a numeric lease.
     Ok(NumericRead {
-        pins: None,
         watermark: scope.e.unwrap_or(0),
         progress: None,
         rows,

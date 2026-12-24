@@ -15,31 +15,15 @@ pub(super) async fn rows(
     s: &Scope,
     numeric: Vec<AnalysisNumericRow>,
 ) -> Result<Vec<ProjectedAnalysisRoutingRow>, ObservationQueryError> {
-    let members = if s.recovery.is_some() {
-        super::recovery::members(tx, s).await?
-    } else {
-        scope::members(tx, s)
-            .await?
-            .into_iter()
-            .map(|member| super::recovery::EpochMember {
-                epoch: s.epoch.clone(),
-                member,
-            })
-            .collect()
-    };
-    let members = members
+    let members = scope::members(tx, s)
+        .await?
         .into_iter()
-        .map(|m| ((m.epoch, m.member.id.clone()), m.member))
+        .map(|m| (m.id.clone(), m))
         .collect::<BTreeMap<_, _>>();
     let mut rows = Vec::with_capacity(numeric.len());
     for n in numeric {
-        let source_epoch = if n.source_epoch.is_empty() {
-            &s.epoch
-        } else {
-            &n.source_epoch
-        };
         let member = members
-            .get(&(source_epoch.clone(), n.session_id.clone()))
+            .get(&n.session_id)
             .ok_or(ObservationQueryError::Corrupt)?;
         let models = n
             .attempts
@@ -109,9 +93,6 @@ pub(super) async fn conversations(
     s: &Scope,
     q: &ObservationAnalysisQueryV1,
 ) -> Result<Vec<AnalysisConversationV1>, ObservationQueryError> {
-    if s.recovery.is_some() {
-        return super::recovery::conversations(tx, s, q).await;
-    }
     let sql = "SELECT m.anchor_id,min(r.started_at_ms),max(r.started_at_ms),count(*),count(DISTINCT m.session_id),bool_or(m.gap IS NOT NULL) FROM observation_query_request r JOIN observation_query_legacy_session se ON se.workspace=r.workspace AND se.control_epoch=r.control_epoch AND se.session_id=r.session_id JOIN observation_analysis_member m ON m.workspace=r.workspace AND m.control_epoch=r.control_epoch AND m.scope_id=$3 AND m.session_id=r.session_id WHERE r.workspace=$1 AND r.control_epoch=$2 AND r.started_at_ms>=$4 AND r.started_at_ms<$5 AND r.id<=$6 AND ($7::text IS NULL OR r.plan_id=$7) AND ($8::text IS NULL OR se.agent_id=$8) AND ($9::text IS NULL OR r.request_id=$9) AND ($10::text IS NULL OR m.anchor_id=$10 OR m.anchor_id=(SELECT anchor_id FROM observation_analysis_member WHERE workspace=$1 AND control_epoch=$2 AND scope_id=$3 AND session_id=$10)) AND ($11::text IS NULL OR r.request_id=$11) GROUP BY m.anchor_id ORDER BY max(r.started_at_ms) DESC,m.anchor_id";
     let rows = tx
         .query(
@@ -153,9 +134,6 @@ pub(super) async fn group_members(
     q: &ObservationAnalysisQueryV1,
     groups: &mut [AnalysisConversationV1],
 ) -> Result<(), ObservationQueryError> {
-    if s.recovery.is_some() {
-        return super::recovery::group_members(tx, s, q, groups).await;
-    }
     let mut remaining = 512usize;
     for g in groups {
         let limit = remaining.min(usize::try_from(g.member_count).map_err(storage)?);

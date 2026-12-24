@@ -16,7 +16,6 @@ pub mod observation_query;
 mod pool;
 pub mod provider_secrets;
 pub mod quota_provision;
-pub mod recovery_qualification;
 pub mod repository;
 mod schema;
 pub use repository::snapshot;

@@ -90,26 +90,24 @@ impl PgObservationStore {
         now: i64,
     ) -> Result<ObservationCatalogPageV2, Error> {
         reader.check(now, true, false)?;
+        self.check_workspace(reader.workspace())?;
         if q.limit == 0 || q.limit > 200 {
             return Err(Error::InvalidQuery);
         }
         let r = reader.clone();
         let q = q.clone();
-        let current = self.epoch.clone();
-        let bound = self.read_workspace.clone();
+        let epoch = self.epoch.clone();
         let authority = self.authority.clone();
         self.bridge.run(read_deadline(&r),move|pool|async move {
             let mut db=pool.get().await.map_err(storage)?;
             let tx=db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(storage)?;
-            let target=recovery::target(&tx,bound.as_ref(),&r,&current,&q.request_id,true).await?;
-            let epoch=target.epoch.clone();
             let retention_cutoff=capture_storage::cutoff(&tx,r.workspace().as_str(),&epoch,now).await?;
             queries::authorize(&tx,&r,&epoch,q.request_id.as_str(),now).await?;
             let visibility=visibility(&tx,r.workspace().as_str(),&epoch).await?;
             let mut normalized=q.clone();normalized.cursor=None;
             let binding=CanonicalDigest::of(&("pg-catalog/v1",r.binding()?,&epoch,normalized)).map_err(storage)?.to_string();
             let (input_anchor, anchor_partial) = if q.include_semantic_metadata {
-                input_anchor::read(&tx, &r, bound.as_ref(), &current, &epoch, &q.request_id, now, retention_cutoff).await?
+                input_anchor::read(&tx, &r, &epoch, &q.request_id, now, retention_cutoff).await?
             } else {
                 (None, false)
             };
@@ -120,7 +118,7 @@ impl PgObservationStore {
             for row in rows.into_iter().take(usize::from(q.limit)) {let mut e:ObservationCatalogEntryV2=decode(&row.get::<_,String>(0))?;cursor.after=Some((e.direction.clone(),e.fork_id.clone(),e.message_ordinal,e.part_ordinal));if !q.include_semantic_metadata{e.attempt_id=None;e.capture=None;}contents.push(e);}
             let roots=tx.query("SELECT t.root FROM observation_query_transcript t JOIN observation_query_request r USING(workspace,control_epoch,request_id) LEFT JOIN observation_tier2_capture f ON (f.workspace,f.control_epoch,f.request_id,f.direction,f.fork_id)=(t.workspace,t.control_epoch,t.request_id,t.root::jsonb->>'direction',t.root::jsonb->>'fork_id') WHERE t.workspace=$1 AND t.control_epoch=$2 AND t.request_id=$3 AND r.started_at_ms>$4 AND (f.expires_at_ms IS NULL OR f.expires_at_ms>$5) ORDER BY t.transcript_root LIMIT 33",&[&r.workspace().as_str(),&epoch,&q.request_id.as_str(),&retention_cutoff,&now]).await.map_err(storage)?;
             let content_completeness = content_state::catalog(
-                &tx, r.workspace().as_str(), &epoch, q.request_id.as_str(), &current,
+                &tx, r.workspace().as_str(), &epoch, q.request_id.as_str(),
                 now,
             ).await?;
             let roots_partial = anchor_partial || roots.len() > 32 || content_completeness == Some(ContentCompleteness::Partial);
@@ -129,7 +127,7 @@ impl PgObservationStore {
                 let row=tx.query_opt("SELECT jsonb_agg(f)::text FROM observation_query_request r CROSS JOIN LATERAL jsonb_array_elements(r.timeline_facts::jsonb) f WHERE r.workspace=$1 AND r.control_epoch=$2 AND r.request_id=$3 AND r.started_at_ms>$4 AND jsonb_array_length(r.timeline_facts::jsonb)<=128 AND f->'fact'->>'kind'='request_input_selection' AND octet_length(f::text)<=65536 AND NOT EXISTS(SELECT 1 FROM observation_query_tombstone t WHERE t.workspace=r.workspace AND t.control_epoch=r.control_epoch AND t.request_id=r.request_id)",&[&r.workspace().as_str(),&epoch,&q.request_id.as_str(),&retention_cutoff]).await.map_err(storage)?;
                 row.and_then(|row|row.get::<_,Option<String>>(0)).and_then(|body|decode::<Vec<ExecutionFactEnvelopeV1>>(&body).ok()).filter(|facts|facts.len()==1).and_then(|mut facts|{let f=facts.pop()?;if f.validate_persisted_contract().is_err()||f.correlation.workspace_id!=*r.workspace()||f.correlation.request_id!=q.request_id{return None}match f.fact{ExecutionFactV1::RequestInputSelection(selection)=>Some(selection),_=>None}})
             }else{None};
-            tx.commit().await.map_err(storage)?;check_visibility(&db,r.workspace().as_str(),&epoch,visibility).await?;recovery::check(&db,r.workspace(),&current,&target).await?;
+            tx.commit().await.map_err(storage)?;check_visibility(&db,r.workspace().as_str(),&epoch,visibility).await?;
             Ok(ObservationCatalogPageV2{contents,next_cursor:more.then(||encode_cursor(&authority,&cursor)).transpose()?,transcript_roots,roots_partial,content_completeness,input_selection,input_anchor})
         })
     }
@@ -140,17 +138,15 @@ impl PgObservationStore {
         now: i64,
     ) -> Result<ObservationAncestryV2, Error> {
         reader.check(now, true, false)?;
+        self.check_workspace(reader.workspace())?;
         if !identifier(&q.transcript_root) {
             return Err(Error::InvalidQuery);
         }
         let r = reader.clone();
         let q = q.clone();
-        let current = self.epoch.clone();
-        let bound = self.read_workspace.clone();
+        let epoch = self.epoch.clone();
         self.bridge.run(read_deadline(&r),move|pool|async move {
             let mut db=pool.get().await.map_err(storage)?;let tx=db.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(storage)?;
-            let target=recovery::target(&tx,bound.as_ref(),&r,&current,&q.request_id,true).await?;
-            let epoch=target.epoch.clone();
             let retention_cutoff=capture_storage::cutoff(&tx,r.workspace().as_str(),&epoch,now).await?;
             queries::authorize(&tx,&r,&epoch,q.request_id.as_str(),now).await?;
             let visibility=visibility(&tx,r.workspace().as_str(),&epoch).await?;
@@ -163,11 +159,10 @@ impl PgObservationStore {
                 let Some(row)=row else{gap=Some("history_unavailable".into());break};
                 let root:ObservationTranscriptRootV2=decode(&row.get::<_,String>(0))?;
                 if roots.is_empty()&&root.request_id!=q.request_id{return Err(Error::InvalidQuery)}
-                let linked=recovery::target(&tx,bound.as_ref(),&r,&current,&root.request_id,true).await;
-                if !matches!(linked,Ok(ref value) if value.epoch==epoch) || queries::authorize(&tx,&r,&epoch,root.request_id.as_str(),now).await.is_err(){gap=Some("history_unavailable".into());break}
+                if queries::authorize(&tx,&r,&epoch,root.request_id.as_str(),now).await.is_err(){gap=Some("history_unavailable".into());break}
                 roots.push(root);next=row.get(1);
             }
-            tx.commit().await.map_err(storage)?;check_visibility(&db,r.workspace().as_str(),&epoch,visibility).await?;recovery::check(&db,r.workspace(),&current,&target).await?;Ok(ObservationAncestryV2{roots,gap})
+            tx.commit().await.map_err(storage)?;check_visibility(&db,r.workspace().as_str(),&epoch,visibility).await?;Ok(ObservationAncestryV2{roots,gap})
         })
     }
 }

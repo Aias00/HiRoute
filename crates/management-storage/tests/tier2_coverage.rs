@@ -50,11 +50,9 @@ async fn tier2_report_preserves_unknowns_and_requires_current_workspace_authorit
     ));
     let pool = PgPool::open(fixture.config("runtime")).await.unwrap();
     let authority = Arc::new(hiroute_observation::DigestAuthority::new([43; 32]));
-    let mut store =
+    let store =
         PgObservationStore::from_pool(pool.clone(), epoch.clone(), authority.clone()).unwrap();
-    // This binding is SELECT-only. Report reads must not call bind_authority,
-    // whose INSERT would fail under this genuinely read-only runtime role.
-    store.bind_recovery_reads(&workspace).unwrap();
+    // Report reads must succeed under the read-only runtime role.
     let now = 1000;
     let reader = ObservationReaderContext::local_user(
         workspace.clone(),

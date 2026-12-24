@@ -1,6 +1,5 @@
 //! One durable admitted population; relation and numeric authorities remain separate.
 use super::super::{PgObservationStore, decode, decode_cursor, encode, encode_cursor, storage};
-use super::recovery;
 use deadpool_postgres::Transaction;
 use hiroute_domain::{ObservationQueryError as Error, *};
 use serde::{Deserialize, Serialize};
@@ -23,7 +22,6 @@ pub(crate) struct Population {
     pub members: Vec<Member>,
     pub used_roots: Vec<(String, String)>,
     pub index_partial: bool,
-    pub recovery: Option<super::recovery::Population>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,8 +30,6 @@ pub(crate) struct Scope {
     pub binding: String,
     pub workspace: String,
     pub epoch: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recovery: Option<super::recovery::Capture>,
     pub generation: u64,
     pub created_ms: i64,
     pub expires_ms: i64,
@@ -140,43 +136,6 @@ pub(crate) async fn lock(tx: &Transaction<'_>, workspace: &str, epoch: &str) -> 
 
 const SOURCES: &str = "SELECT r.request_id,r.session_id,r.started_at_ms FROM observation_query_request r JOIN observation_analysis_member m ON m.workspace=r.workspace AND m.control_epoch=r.control_epoch AND m.session_id=r.session_id AND m.scope_id=$3 JOIN observation_query_legacy_session s ON s.workspace=r.workspace AND s.control_epoch=r.control_epoch AND s.session_id=r.session_id WHERE r.workspace=$1 AND r.control_epoch=$2 AND r.started_at_ms>=$4 AND r.started_at_ms<$5 AND ($6::text IS NULL OR r.plan_id=$6) AND ($7::text IS NULL OR s.agent_id=$7) AND ($8::text IS NULL OR r.request_id=$8) AND r.id<=$9 ORDER BY r.request_id";
 async fn population(tx: &Transaction<'_>, scope: &Scope) -> Result<(u64, String), Error> {
-    if scope.recovery.is_some() {
-        let sql = recovery::sources(tx, scope).await?
-            + "SELECT request_id,session_id,started_at_ms,source_epoch FROM analysis_sources ORDER BY request_id";
-        let epochs = recovery::epochs(scope);
-        let rows = tx
-            .query(
-                &sql,
-                &[
-                    &scope.workspace,
-                    &scope.epoch,
-                    &scope.id,
-                    &scope.range.effective_from_ms,
-                    &scope.range.effective_to_ms,
-                    &scope.plan,
-                    &scope.agent,
-                    &scope.initial_request,
-                    &scope.source_watermark,
-                    &epochs,
-                ],
-            )
-            .await
-            .map_err(storage)?;
-        let mut hash = Sha256::new();
-        let count = u64::try_from(rows.len()).map_err(storage)?;
-        for (index, row) in rows.into_iter().enumerate() {
-            if index.is_multiple_of(512) {
-                tokio::task::yield_now().await;
-            }
-            for column in [3, 0, 1] {
-                let text: String = row.try_get(column).map_err(storage)?;
-                hash.update((text.len() as u64).to_be_bytes());
-                hash.update(text.as_bytes());
-            }
-            hash.update(row.try_get::<_, i64>(2).map_err(storage)?.to_be_bytes());
-        }
-        return Ok((count, format!("{:x}", hash.finalize())));
-    }
     let rows = tx
         .query(
             SOURCES,
@@ -212,13 +171,6 @@ async fn population(tx: &Transaction<'_>, scope: &Scope) -> Result<(u64, String)
     Ok((count, format!("{:x}", hash.finalize())))
 }
 async fn revision(tx: &Transaction<'_>, scope: &Scope) -> Result<i64, Error> {
-    if scope.recovery.is_some() {
-        return recovery::revisions(tx, scope)
-            .await?
-            .last()
-            .copied()
-            .ok_or(Error::Corrupt);
-    }
     let row = tx
         .query_opt(
             "SELECT revision FROM observation_query_meta WHERE workspace=$1 AND control_epoch=$2",
@@ -238,25 +190,11 @@ pub(crate) async fn check_live(tx: &Transaction<'_>, scope: &Scope, now: i64) ->
         if scope.keyword_expires_ms.is_none_or(|expiry| now >= expiry) {
             return Err(Error::StalePreview);
         }
-        if scope.recovery.is_none()
-            && scope.keyword_visibility
-                != Some(super::super::visibility(tx, &scope.workspace, &scope.epoch).await?)
+        if scope.keyword_visibility
+            != Some(super::super::visibility(tx, &scope.workspace, &scope.epoch).await?)
         {
             return Err(Error::StalePreview);
         }
-    }
-    if let Some(capture) = &scope.recovery {
-        let admitted = recovery::authorize(tx, scope).await?;
-        if scope.keyword_digest.is_some() && capture.visibility != admitted.visible {
-            return Err(Error::StalePreview);
-        }
-        if recovery::revisions(tx, scope).await? == capture.source_revisions {
-            return Ok(());
-        }
-        if population(tx, scope).await? != (scope.source_count, scope.source_digest.clone()) {
-            return Err(Error::StalePreview);
-        }
-        return Ok(());
     }
     if scope.source_revision == Some(revision(tx, scope).await?) {
         return Ok(());
@@ -267,13 +205,6 @@ pub(crate) async fn check_live(tx: &Transaction<'_>, scope: &Scope, now: i64) ->
     Ok(())
 }
 pub(crate) async fn members(tx: &Transaction<'_>, scope: &Scope) -> Result<Vec<Member>, Error> {
-    if scope.recovery.is_some() {
-        return Ok(recovery::members(tx, scope)
-            .await?
-            .into_iter()
-            .map(|m| m.member)
-            .collect());
-    }
     let rows=tx.query("SELECT session_id,anchor_id,predecessor,gap,edge_versions FROM observation_analysis_member WHERE workspace=$1 AND control_epoch=$2 AND scope_id=$3 ORDER BY session_id",&[&scope.workspace,&scope.epoch,&scope.id]).await.map_err(storage)?;
     rows.into_iter()
         .map(|r| {
@@ -288,9 +219,6 @@ pub(crate) async fn members(tx: &Transaction<'_>, scope: &Scope) -> Result<Vec<M
         .collect()
 }
 pub(crate) async fn save(tx: &Transaction<'_>, scope: &mut Scope) -> Result<(), Error> {
-    if let Some(capture) = &scope.recovery {
-        capture.validate(&scope.epoch)?;
-    }
     let expected = i64::try_from(scope.generation).map_err(|_| Error::Corrupt)?;
     let mut saved = scope.clone();
     saved.generation = scope.generation.checked_add(1).ok_or(Error::Corrupt)?;
@@ -348,7 +276,7 @@ pub(crate) async fn create(
     reader: &ObservationReaderContext,
     q: &ObservationAnalysisQueryV1,
     mut range: AnalysisTimeRangeV1,
-    mut population_input: Population,
+    population_input: Population,
     now: i64,
 ) -> Result<Scope, Error> {
     reader.check(now, q.view.content(), q.query.is_some())?;
@@ -380,28 +308,16 @@ pub(crate) async fn create(
         q,
         nonce,
     ))?;
-    let mut recovered = population_input.recovery.take();
-    let watermark=match &recovered{Some(v)=>v.watermark,None=>tx.query_one("SELECT COALESCE(MAX(id),0) FROM observation_query_request WHERE workspace=$1 AND control_epoch=$2",&[&reader.workspace().as_str(),&store.epoch]).await.map_err(storage)?.try_get::<_,i64>(0).map_err(storage)?};
-    let mut selected = match &mut recovered {
-        Some(v) => std::mem::take(&mut v.members),
-        None => population_input
-            .members
-            .into_iter()
-            .map(|member| recovery::EpochMember {
-                epoch: store.epoch.clone(),
-                member,
-            })
-            .collect(),
-    };
-    recovery::validate_anchors(&selected)?;
+    let watermark = tx.query_one("SELECT COALESCE(MAX(id),0) FROM observation_query_request WHERE workspace=$1 AND control_epoch=$2", &[&reader.workspace().as_str(), &store.epoch]).await.map_err(storage)?.try_get::<_, i64>(0).map_err(storage)?;
+    let mut selected = population_input.members;
     let selected_anchor = q
         .session_id
         .as_ref()
         .map(|requested| {
             let anchors = selected
                 .iter()
-                .filter(|m| &m.member.id == requested || &m.member.anchor == requested)
-                .map(|m| m.member.anchor.clone())
+                .filter(|m| &m.id == requested || &m.anchor == requested)
+                .map(|m| m.anchor.clone())
                 .collect::<BTreeSet<_>>();
             if anchors.len() != 1 {
                 return Err(Error::InvalidQuery);
@@ -412,90 +328,42 @@ pub(crate) async fn create(
     let mut index_partial = population_input.index_partial;
     let mut keyword_expires_ms = None;
     if q.query.is_some() {
-        let (matching, partial, expires) = if let Some(population) = &recovered {
-            recovery::keyword_matches(tx, store, reader, q, &range, population, now).await?
-        } else {
-            let (matching, partial, expires) =
-                keyword_matches(tx, store, reader, q, &range, now).await?;
-            (
-                matching
-                    .into_iter()
-                    .map(|id| (store.epoch.clone(), id))
-                    .collect(),
-                partial,
-                expires,
-            )
-        };
+        let (matching, partial, expires) =
+            keyword_matches(tx, store, reader, q, &range, now).await?;
         let anchors = selected
             .iter()
-            .filter(|m| matching.contains(&(m.epoch.clone(), m.member.id.clone())))
-            .map(|m| m.member.anchor.clone())
+            .filter(|m| matching.contains(&m.id))
+            .map(|m| m.anchor.clone())
             .collect::<BTreeSet<_>>();
-        selected.retain(|m| anchors.contains(&m.member.anchor));
+        selected.retain(|m| anchors.contains(&m.anchor));
         index_partial |= partial;
         keyword_expires_ms = Some(expires.unwrap_or(expiry).min(expiry));
     }
     if let Some(anchor) = selected_anchor {
-        selected.retain(|m| m.member.anchor == anchor);
+        selected.retain(|m| m.anchor == anchor);
     }
     let mut identities = BTreeSet::new();
     let mut edges = BTreeSet::<u64>::new();
     let mut anchors = BTreeSet::new();
-    for captured in &selected {
-        let member = &captured.member;
+    for member in &selected {
         SessionId::parse(&member.id).map_err(|_| Error::Corrupt)?;
         SessionId::parse(&member.anchor).map_err(|_| Error::Corrupt)?;
-        if !identities.insert((captured.epoch.as_str(), member.id.as_str())) {
+        if !identities.insert(member.id.as_str()) {
             return Err(Error::Corrupt);
         }
         anchors.insert(member.anchor.clone());
-        if captured.epoch == store.epoch {
-            edges.extend(member.edge_versions.iter().copied());
-        }
+        edges.extend(member.edge_versions.iter().copied());
     }
-    let mut used_roots = population_input
+    let used_roots = population_input
         .used_roots
         .into_iter()
         .filter(|(root, _)| anchors.contains(root))
         .collect::<Vec<_>>();
-    let capture = if let Some(mut population) = recovered {
-        for lease in &mut population.native {
-            lease.used_edges = selected
-                .iter()
-                .filter(|m| m.epoch == lease.epoch)
-                .flat_map(|m| m.member.edge_versions.iter().copied())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            lease.used_roots.retain(|(root, _)| {
-                let anchor = if lease.epoch == store.epoch {
-                    Ok(root.clone())
-                } else {
-                    recovery::anchor(reader.workspace().as_str(), &lease.epoch, root)
-                };
-                anchor.is_ok_and(|anchor| anchors.contains(&anchor))
-            });
-            if lease.epoch == store.epoch {
-                used_roots = lease.used_roots.clone();
-            }
-        }
-        Some(recovery::Capture {
-            source_revisions: vec![0; population.epochs.len()],
-            visibility: population.visibility,
-            epochs: population.epochs,
-            native: population.native,
-            numeric: None,
-        })
-    } else {
-        None
-    };
-    let current_keyword = q.query.is_some() && capture.is_none();
     let mut scope = Scope {
         id,
         binding,
         workspace: reader.workspace().to_string(),
         epoch: store.epoch.clone(),
-        recovery: capture,
         generation: 0,
         created_ms: now,
         expires_ms: expiry,
@@ -516,7 +384,7 @@ pub(crate) async fn create(
             .as_ref()
             .map(|text| digest(&hiroute_observation::text_index::fold(text.trim()).0))
             .transpose()?,
-        keyword_visibility: if current_keyword {
+        keyword_visibility: if q.query.is_some() {
             Some(super::super::visibility(tx, reader.workspace().as_str(), &store.epoch).await?)
         } else {
             None
@@ -531,32 +399,13 @@ pub(crate) async fn create(
         index_partial,
     };
     tx.execute("INSERT INTO observation_analysis_scope(workspace,control_epoch,id,body,generation,created_ms,expires_ms) VALUES($1,$2,$3,$4,0,$5,$6)",&[&scope.workspace,&scope.epoch,&scope.id,&encode(&scope)?,&now,&expiry]).await.map_err(storage)?;
-    for captured in selected {
+    for member in selected {
         reader.check(now, q.view.content(), q.query.is_some())?;
-        let member = captured.member;
-        if scope.recovery.is_some() {
-            tx.execute("INSERT INTO observation_analysis_epoch_member(workspace,control_epoch,scope_id,source_epoch,session_id,anchor_id,predecessor,gap,edge_versions) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",&[&scope.workspace,&scope.epoch,&scope.id,&captured.epoch,&member.id,&member.anchor,&member.predecessor,&member.gap,&encode(&member.edge_versions)?]).await.map_err(storage)?;
-        } else {
-            tx.execute("INSERT INTO observation_analysis_member(workspace,control_epoch,scope_id,session_id,anchor_id,predecessor,gap,edge_versions) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",&[&scope.workspace,&scope.epoch,&scope.id,&member.id,&member.anchor,&member.predecessor,&member.gap,&encode(&member.edge_versions)?]).await.map_err(storage)?;
-        }
+        tx.execute("INSERT INTO observation_analysis_member(workspace,control_epoch,scope_id,session_id,anchor_id,predecessor,gap,edge_versions) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",&[&scope.workspace,&scope.epoch,&scope.id,&member.id,&member.anchor,&member.predecessor,&member.gap,&encode(&member.edge_versions)?]).await.map_err(storage)?;
     }
-    if scope.recovery.is_some() {
-        let prefix = recovery::sources(tx, &scope).await?;
-        let epochs = recovery::epochs(&scope);
-        tx.execute(&(prefix+"INSERT INTO observation_analysis_source(workspace,control_epoch,scope_id,request_id,session_id,started_at_ms,source_epoch) SELECT $1,$2,$3,request_id,session_id,started_at_ms,source_epoch FROM analysis_sources"),&[&scope.workspace,&scope.epoch,&scope.id,&scope.range.effective_from_ms,&scope.range.effective_to_ms,&scope.plan,&scope.agent,&scope.initial_request,&scope.source_watermark,&epochs]).await.map_err(storage)?;
-    } else {
-        tx.execute(&format!("INSERT INTO observation_analysis_source(workspace,control_epoch,scope_id,request_id,session_id,started_at_ms) SELECT $1,$2,$3,request_id,session_id,started_at_ms FROM ({SOURCES}) selected"),&[&scope.workspace,&scope.epoch,&scope.id,&scope.range.effective_from_ms,&scope.range.effective_to_ms,&scope.plan,&scope.agent,&scope.initial_request,&scope.source_watermark]).await.map_err(storage)?;
-    }
+    tx.execute(&format!("INSERT INTO observation_analysis_source(workspace,control_epoch,scope_id,request_id,session_id,started_at_ms) SELECT $1,$2,$3,request_id,session_id,started_at_ms FROM ({SOURCES}) selected"),&[&scope.workspace,&scope.epoch,&scope.id,&scope.range.effective_from_ms,&scope.range.effective_to_ms,&scope.plan,&scope.agent,&scope.initial_request,&scope.source_watermark]).await.map_err(storage)?;
     (scope.source_count, scope.source_digest) = population(tx, &scope).await?;
     scope.source_revision = Some(revision(tx, &scope).await?);
-    if scope.recovery.is_some() {
-        let revisions = recovery::revisions(tx, &scope).await?;
-        scope
-            .recovery
-            .as_mut()
-            .ok_or(Error::Corrupt)?
-            .source_revisions = revisions;
-    }
     // The initial row exists only inside this transaction, so it cannot race another scope editor.
     tx.execute("UPDATE observation_analysis_scope SET body=$4 WHERE workspace=$1 AND control_epoch=$2 AND id=$3",&[&scope.workspace,&scope.epoch,&scope.id,&encode(&scope)?]).await.map_err(storage)?;
     Ok(scope)
@@ -601,9 +450,6 @@ pub(crate) async fn load(
     }
     let row=tx.query_opt("SELECT body,generation,created_ms,expires_ms,numeric_revision::text,price_id FROM observation_analysis_scope WHERE workspace=$1 AND control_epoch=$2 AND id=$3",&[&reader.workspace().as_str(),&store.epoch,&token.scope]).await.map_err(storage)?.ok_or(Error::StalePreview)?;
     let mut scope: Scope = decode(&row.try_get::<_, String>(0).map_err(storage)?)?;
-    if let Some(capture) = &scope.recovery {
-        capture.validate(&scope.epoch)?;
-    }
     let e = row
         .try_get::<_, Option<String>>(4)
         .map_err(storage)?
@@ -624,17 +470,6 @@ pub(crate) async fn load(
     }
     if scope.expires_ms <= now || scope.binding != token.binding {
         return Err(Error::StalePreview);
-    }
-    if scope.recovery.is_some() {
-        recovery::authorize(tx, &scope).await?;
-        if let Some(requested) = &q.session_id {
-            let selected = recovery::selector(tx, &scope, requested).await?;
-            if let Some(initial) = &scope.initial_session
-                && recovery::selector(tx, &scope, initial).await? != selected
-            {
-                return Err(Error::InvalidQuery);
-            }
-        }
     }
 
     if !q.time.is_empty()
@@ -664,8 +499,7 @@ pub(crate) async fn load(
     {
         return Err(Error::InvalidQuery);
     }
-    if scope.recovery.is_none()
-        && let Some(initial) = &scope.initial_session
+    if let Some(initial) = &scope.initial_session
         && let Some(requested) = &q.session_id
     {
         let allowed:bool=tx.query_one("SELECT EXISTS(SELECT 1 FROM observation_analysis_member a JOIN observation_analysis_member b ON b.workspace=a.workspace AND b.control_epoch=a.control_epoch AND b.scope_id=a.scope_id AND b.anchor_id=a.anchor_id WHERE a.workspace=$1 AND a.control_epoch=$2 AND a.scope_id=$3 AND a.session_id=$4 AND (b.session_id=$5 OR b.anchor_id=$5))",&[&scope.workspace,&scope.epoch,&scope.id,&initial,&requested]).await.map_err(storage)?.try_get(0).map_err(storage)?;
@@ -689,14 +523,6 @@ pub(crate) async fn load(
     };
     check_live(tx, &scope, now).await?;
     scope.source_revision = Some(revision(tx, &scope).await?);
-    if scope.recovery.is_some() {
-        let revisions = recovery::revisions(tx, &scope).await?;
-        scope
-            .recovery
-            .as_mut()
-            .ok_or(Error::Corrupt)?
-            .source_revisions = revisions;
-    }
     Ok((scope, offset))
 }
 

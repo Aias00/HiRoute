@@ -4,13 +4,13 @@ CASE
         SELECT 1 FROM observation_tier2_capture c
         WHERE (c.workspace,c.control_epoch,c.request_id)=({r}.workspace,{r}.control_epoch,{r}.request_id)
           AND (c.partial OR c.state='abort'
-               OR (c.state='open' AND ({closed_epoch} OR EXISTS (
+               OR (c.state='open' AND EXISTS (
                    SELECT 1 FROM observation_tier2_binding b
                    JOIN observation_tier2_grant g USING (workspace,control_epoch,authorization_id,channel)
                    WHERE (b.workspace,b.control_epoch,b.channel,b.producer_id,b.producer_epoch,b.stream_id)
                        = (c.workspace,c.control_epoch,'conversation_content',c.producer_id,c.producer_epoch,c.stream_id)
                      AND g.revoked
-               )))
+               ))
                OR (c.state='finish' AND NOT EXISTS (
                    SELECT 1 FROM observation_query_transcript t
                    WHERE (t.workspace,t.control_epoch,t.request_id)=(c.workspace,c.control_epoch,c.request_id)

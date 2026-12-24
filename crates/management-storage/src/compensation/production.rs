@@ -138,7 +138,6 @@ pub(crate) async fn acknowledge_sync(
     // published protocol or pretending the original cursor itself was smaller.
     let cleared = i64::try_from(cleared).unwrap_or(i64::MAX);
     tx.execute("UPDATE deletion_compensation_replica r SET cleared_through=greatest(coalesce(r.cleared_through,0),$5) FROM deletion_compensation c JOIN gateway_deletion_barriers b ON b.workspace_id=c.workspace AND b.control_epoch=c.control_epoch AND b.operation_id=c.operation_id AND b.sequence=c.sequence AND b.session_id=c.session_id AND b.session_generation=c.session_generation JOIN observation_query_delete_job d ON d.workspace=c.workspace AND d.control_epoch=c.control_epoch AND d.change_digest=c.accepted_change_digest JOIN observation_query_session_tombstone t ON t.workspace=c.workspace AND t.control_epoch=c.control_epoch AND t.session_id=c.session_id AND t.through_ms>=c.through_ms AND (NOT t.content_only OR c.content_only) AND (NOT c.delete_rollups OR t.delete_rollups) WHERE r.workspace=c.workspace AND r.control_epoch=c.control_epoch AND r.operation_id=c.operation_id AND c.workspace=$1 AND c.control_epoch=$2 AND r.pod_uid=$3 AND r.process_epoch=$4 AND c.sequence<=$5 AND (r.cleared_through IS NULL OR r.cleared_through<$5)",&[&scope.workspace,&scope.control_epoch,&replica.pod_uid,&replica.process_epoch,&cleared]).await?;
-    super::recovery_witness::acknowledge(tx, scope, replica, cleared).await?;
     Ok(())
 }
 
@@ -152,7 +151,7 @@ pub(crate) async fn validate_job(
     scope.check(&job.workspace, &job.control_epoch)?;
     let closed:bool=tx.query_one("SELECT EXISTS(SELECT 1 FROM deletion_compensation c JOIN gateway_deletion_barriers b ON b.workspace_id=c.workspace AND b.control_epoch=c.control_epoch AND b.operation_id=c.operation_id AND b.sequence=c.sequence AND b.session_id=c.session_id AND b.session_generation=c.session_generation JOIN observation_query_delete_job d ON d.workspace=c.workspace AND d.control_epoch=c.control_epoch AND d.change_digest=c.accepted_change_digest JOIN observation_query_session_tombstone t ON t.workspace=c.workspace AND t.control_epoch=c.control_epoch AND t.session_id=c.session_id AND t.through_ms>=c.through_ms AND (NOT t.content_only OR c.content_only) AND (NOT c.delete_rollups OR t.delete_rollups) WHERE c.workspace=$1 AND c.control_epoch=$2 AND c.operation_id=$3 AND c.session_id=$4 AND c.sequence=$5 AND c.session_generation=$6)",&[&scope.workspace,&scope.control_epoch,&job.operation_id,&job.session_id,&job.sequence,&job.session_generation]).await?.try_get(0)?;
     if !closed {
-        return super::recovery_witness::validate(tx, scope, job).await;
+        return Err(Error::Conflict);
     }
     Ok(())
 }

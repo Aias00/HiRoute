@@ -192,13 +192,7 @@ impl PgObservationStore {
         now: i64,
     ) -> Result<Tier2CoverageReportV1, Error> {
         reader.check(now, false, false)?;
-        if self
-            .read_workspace
-            .as_ref()
-            .is_some_and(|bound| bound != reader.workspace())
-        {
-            return Err(Error::Unauthorized);
-        }
+        self.check_workspace(reader.workspace())?;
         if reader.allowed_runs().is_some() {
             return Err(Error::Unauthorized);
         }

@@ -17,7 +17,7 @@ pub(crate) async fn minimum_live_numeric(
     epoch: &str,
     now: i64,
 ) -> Result<Option<u64>, Error> {
-    let row=tx.query_one("SELECT MIN(e)::text FROM(SELECT numeric_revision AS e FROM observation_analysis_scope WHERE workspace=$1 AND control_epoch=$2 AND expires_ms>$3 AND numeric_revision IS NOT NULL UNION ALL SELECT (s.body::jsonb->'recovery'->'numeric'->>((source.ord-1)::integer))::numeric AS e FROM observation_analysis_scope s CROSS JOIN LATERAL jsonb_array_elements_text(s.body::jsonb->'recovery'->'epochs') WITH ORDINALITY source(epoch,ord) WHERE s.workspace=$1 AND s.expires_ms>$3 AND source.epoch=$2 AND jsonb_typeof(s.body::jsonb->'recovery'->'numeric')='array') retained",&[&workspace,&epoch,&now]).await.map_err(storage)?;
+    let row=tx.query_one("SELECT MIN(numeric_revision)::text FROM observation_analysis_scope WHERE workspace=$1 AND control_epoch=$2 AND expires_ms>$3 AND numeric_revision IS NOT NULL",&[&workspace,&epoch,&now]).await.map_err(storage)?;
     row.try_get::<_, Option<String>>(0)
         .map_err(storage)?
         .map(|n| n.parse().map_err(|_| Error::Corrupt))

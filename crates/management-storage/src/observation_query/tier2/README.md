@@ -135,30 +135,15 @@ content acknowledgement. The receipt sequence supplies the original accounted
 watermark. The data-record flag distinguishes received events from gap
 heartbeats when a later loss declaration overlaps old sequences.
 
-Take a complete management PostgreSQL backup and stop the Management processes
-sharing that schema before running `bootstrap-observation` with the migration
-role. Start those processes on the new revision together. Version 1 receivers
-only read the legacy table. The migration rejects legacy inserts and updates,
-including writes from a stale process. For binary rollback use the complete
-pre-upgrade backup with its matching binary. Apply the same schema upgrade to
-version 1 restores before qualifying or starting the new Management processes.
+Receive replay checks read the receipt's exact event identity, digest and source
+bundle before returning the original acknowledgement. Content admission and
+erasure barriers apply before replay feedback. Full request retirement cascades
+to `observation_tier2_lifecycle` through its request foreign key. Content-only
+erasure retains its existing lifecycle behavior.
 
-The existing retention worker converts up to 128 receipts from one stream in the
-current epoch and up to 128 from one rotating, authorized historical epoch per
-pass. A first pass may allocate the stream key. Subsequent batches seek from a
-durable cursor. Copy, legacy deletion and cursor advancement commit together.
-Content admission, erasure barriers and replay checks still apply. Full request
-retirement already cascades to `observation_tier2_lifecycle` through its request
-foreign key. Content-only erasure retains its existing lifecycle behavior.
-
-Use the PostgreSQL catalog and per-epoch progress row to monitor physical size and
-conversion backlog. Replace `hiroute` with the configured schema. The first query
-reports relation-wide heap, TOAST and index allocation, plus estimated live and
-dead rows. The live-row estimate for `observation_tier2_event` is the total
-legacy backlog across all scopes. The second query uses the progress primary
-key. `moved` counts committed copies and `drained` means the cursor reached the
-end of that epoch. A missing progress row means the pass has yet to report
-progress. Epochs outside authorized recovery lineage retain their original rows.
+Use the PostgreSQL catalog to monitor physical size. Replace `hiroute` with the
+configured schema. This query reports relation-wide heap, TOAST and index
+allocation, plus estimated live and dead rows.
 
 ```sql
 SELECT relname, pg_table_size(relid) AS table_bytes,
@@ -166,28 +151,16 @@ SELECT relname, pg_table_size(relid) AS table_bytes,
        n_live_tup, n_dead_tup, last_autovacuum, last_autoanalyze
 FROM pg_stat_user_tables
 WHERE schemaname = 'hiroute' AND relname IN (
-  'observation_tier2_event', 'observation_tier2_receipt',
-  'observation_tier2_receipt_stream', 'observation_tier2_lifecycle'
+  'observation_tier2_receipt', 'observation_tier2_receipt_stream',
+  'observation_tier2_lifecycle'
 );
-
-SELECT moved, drained
-FROM hiroute.observation_tier2_receipt_compaction
-WHERE workspace = :workspace AND control_epoch = :control_epoch;
 ```
 
-Track the legacy table, compact receipts and lifecycle separately from the
-staging/wire byte quota. Compaction makes dead pages eligible for PostgreSQL
-vacuum and reuse. Physical volume recovery depends on vacuum and index layout.
-Size the volume for the migration overlap and retained replay identities.
-Compaction keeps one proof per accepted sequence, including for a lost ACK
-that arrives long after the original request. A finite receipt retention limit
-would need an authenticated producer replay closure contract.
-
-The existing retention error counter and `management Tier2 receipt compaction`
-log report unexpected errors. A failed transaction leaves its cursor and legacy
-rows available for retry. The worker yields when a database lock wait reaches
-25 ms. Investigate persistent errors with the recorded SQLSTATE and progress
-row. Use the existing backup and database maintenance procedures for bloat.
+Track receipts and lifecycle separately from the staging/wire byte quota.
+PostgreSQL vacuum and index layout determine physical volume reuse. Receipts
+keep one proof per accepted sequence, including for a lost ACK that arrives
+long after the original request. A finite receipt retention limit would need
+an authenticated producer replay closure contract.
 
 ## Management capture storage policy
 
@@ -229,10 +202,8 @@ physical cleanup. Maintenance and the owner cleanup command share a 64-request
 pass under the observation write lock. It expires individual attempts, forks
 and content IDs and keeps their replay markers. Only explicit deletion or
 full request retirement uses the request tombstone. Late Tier 1 usage can still
-settle after capture expiry. Recovery maintenance rotates through one authorized
-historical epoch per pass and invalidates current read cursors in the same transaction.
-Run `bootstrap-observation` before starting the upgraded management service to
+settle after capture expiry. Run `bootstrap-observation` before starting the upgraded management service to
 install capture expiry markers and the Tier 2 capacity rejection table.
 `cleanup_pending` reports whether further expired captured requests remain.
 This byte counter covers staged Tier2 chunks and upstream wire payloads; published
-managed-text storage retains its existing accounting and garbage collection.
+text follows its existing request retention policy.

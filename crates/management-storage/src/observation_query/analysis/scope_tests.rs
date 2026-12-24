@@ -187,7 +187,6 @@ impl Fixture {
                 .collect(),
             used_roots: vec![],
             index_partial: false,
-            recovery: None,
         }
     }
     async fn create(

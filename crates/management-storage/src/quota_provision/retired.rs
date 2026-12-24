@@ -97,8 +97,7 @@ impl PgPool {
                 WHERE workspace_id=$1 AND redis_target=$2 AND redis_prefix=$3
                   AND claimed AND ($4::text IS NULL OR grant_id > $4)
                   AND CASE WHEN grant_json IS JSON OBJECT THEN
-                    (grant_json::json->>'import') IS NULL
-                    AND CASE WHEN (grant_json::json->>'expires_at_unix_ms') ~ '^[0-9]{{1,16}}$'
+                    CASE WHEN (grant_json::json->>'expires_at_unix_ms') ~ '^[0-9]{{1,16}}$'
                         THEN (grant_json::json->>'expires_at_unix_ms')::bigint
                              <= floor(extract(epoch FROM statement_timestamp())*1000)::bigint
                         ELSE false END
@@ -122,7 +121,7 @@ impl PgPool {
             .collect()
     }
 
-    /// Verify an already claimed, expired, non-import grant in the current
+    /// Verify an already claimed, expired grant in the current
     /// control epoch. This never registers, claims or changes a grant. The
     /// returned original expiry must also be checked against Redis server time
     /// and its terminal-state retention window before Redis cleanup.

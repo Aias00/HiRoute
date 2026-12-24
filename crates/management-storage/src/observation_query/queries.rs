@@ -156,24 +156,22 @@ impl ObservationQueryPort for PgObservationStore {
         n: i64,
     ) -> Result<ObservationValuationSummaryV2, Error> {
         r.check(n, false, false)?;
+        self.check_workspace(r.workspace())?;
         let r = r.clone();
         let request = request.clone();
-        let current = self.epoch.clone();
-        let bound = self.read_workspace.clone();
+        let epoch = self.epoch.clone();
         self.bridge.run(read_deadline(&r), move |pool| async move {
             let mut db = pool.get().await.map_err(storage)?;
             let tx = db.build_transaction()
                 .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
                 .read_only(true).start().await.map_err(storage)?;
-            let target = recovery::target(&tx, bound.as_ref(), &r, &current, &request, false).await?;
-            authorize(&tx, &r, &target.epoch, request.as_str(), n).await?;
+            authorize(&tx, &r, &epoch, request.as_str(), n).await?;
             let row = tx.query_opt(
                 "SELECT valuation FROM observation_query_request WHERE workspace=$1 AND control_epoch=$2 AND request_id=$3",
-                &[&r.workspace().as_str(), &target.epoch, &request.as_str()],
+                &[&r.workspace().as_str(), &epoch, &request.as_str()],
             ).await.map_err(storage)?.ok_or(Error::NotFound)?;
             let value = decode(&row.get::<_, String>(0))?;
             tx.commit().await.map_err(storage)?;
-            recovery::check(&db, r.workspace(), &current, &target).await?;
             Ok(value)
         })
     }
@@ -184,22 +182,20 @@ impl ObservationQueryPort for PgObservationStore {
         n: i64,
     ) -> Result<ObservationFactsPageV2, Error> {
         r.check(n, false, false)?;
+        self.check_workspace(r.workspace())?;
         if q.limit == 0 || q.limit > 200 {
             return Err(Error::InvalidQuery);
         }
         let r = r.clone();
         let q = q.clone();
-        let current = self.epoch.clone();
-        let bound = self.read_workspace.clone();
+        let epoch = self.epoch.clone();
         let authority = self.authority.clone();
         self.bridge.run(read_deadline(&r), move |pool| async move {
             let mut db = pool.get().await.map_err(storage)?;
             let tx = db.build_transaction()
                 .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
                 .read_only(true).start().await.map_err(storage)?;
-            let target = recovery::target(&tx, bound.as_ref(), &r, &current, &q.request_id, false).await?;
-            let epoch = &target.epoch;
-            authorize(&tx, &r, epoch, q.request_id.as_str(), n).await?;
+            authorize(&tx, &r, &epoch, q.request_id.as_str(), n).await?;
             let exists: bool = tx.query_one(
                 "SELECT EXISTS(SELECT 1 FROM observation_query_request WHERE workspace=$1 AND control_epoch=$2 AND request_id=$3)",
                 &[&r.workspace().as_str(), &epoch, &q.request_id.as_str()],
@@ -207,12 +203,11 @@ impl ObservationQueryPort for PgObservationStore {
             if !exists {
                 return Err(Error::Unavailable);
             }
-            let identity = (r.binding()?, epoch, &q.request_id, q.limit, q.include_routing_observations);
-            let binding = match (q.include_failure_evidence, target.current_visibility) {
-                (true, Some(visibility)) => CanonicalDigest::of(&(identity, true, &current, visibility)),
-                (true, None) => CanonicalDigest::of(&(identity, true)),
-                (false, Some(visibility)) => CanonicalDigest::of(&(identity, &current, visibility)),
-                (false, None) => CanonicalDigest::of(&identity),
+            let identity = (r.binding()?, &epoch, &q.request_id, q.limit, q.include_routing_observations);
+            let binding = if q.include_failure_evidence {
+                CanonicalDigest::of(&(identity, true))
+            } else {
+                CanonicalDigest::of(&identity)
             }.map_err(storage)?.to_string();
             let visibility: i64 = tx.query_one(
                 "SELECT visibility FROM observation_query_meta WHERE workspace=$1 AND control_epoch=$2",
@@ -244,9 +239,6 @@ impl ObservationQueryPort for PgObservationStore {
                 let mut fact: ObservationSafeFactV2 = decode(&row.get::<_, String>(1))?;
                 fact.routing_context = None;
                 fact.pre_applicability_schema_digest = None;
-                if target.sensitive_fields_deleted {
-                    fact.sensitive_fields_deleted = true;
-                }
                 if !q.include_routing_observations {
                     fact.routing_observation = None;
                     fact.decision_protocol = None;
@@ -257,8 +249,7 @@ impl ObservationQueryPort for PgObservationStore {
                 facts.push(fact);
             }
             tx.commit().await.map_err(storage)?;
-            check_visibility(&db, r.workspace().as_str(), epoch, visibility).await?;
-            recovery::check(&db, r.workspace(), &current, &target).await?;
+            check_visibility(&db, r.workspace().as_str(), &epoch, visibility).await?;
             Ok(ObservationFactsPageV2 {
                 facts,
                 next_cursor: more.then(|| encode_cursor(&authority, &cursor)).transpose()?,
@@ -273,10 +264,10 @@ impl ObservationQueryPort for PgObservationStore {
         n: i64,
     ) -> Result<ObservationContentPageV2, Error> {
         r.check(n, true, false)?;
+        self.check_workspace(r.workspace())?;
         let r = r.clone();
         let q = q.clone();
-        let current = self.epoch.clone();
-        let bound = self.read_workspace.clone();
+        let epoch = self.epoch.clone();
         let authority = self.authority.clone();
         self.bridge.run(read_deadline(&r), move |pool| async move {
             let mut db = pool.get().await.map_err(storage)?;
@@ -287,13 +278,9 @@ impl ObservationQueryPort for PgObservationStore {
                 .start()
                 .await
                 .map_err(storage)?;
-            let target =
-                recovery::target(&tx, bound.as_ref(), &r, &current, &q.request_id, true).await?;
-            let epoch = &target.epoch;
-            let (page, visibility) = content::page(&tx, &r, &q, epoch, &authority, n).await?;
+            let (page, visibility) = content::page(&tx, &r, &q, &epoch, &authority, n).await?;
             tx.commit().await.map_err(storage)?;
-            check_visibility(&db, r.workspace().as_str(), epoch, visibility).await?;
-            recovery::check(&db, r.workspace(), &current, &target).await?;
+            check_visibility(&db, r.workspace().as_str(), &epoch, visibility).await?;
             Ok(page)
         })
     }
@@ -377,6 +364,7 @@ impl ObservationQueryPort for PgObservationStore {
         n: i64,
     ) -> Result<(u64, u64), Error> {
         r.check(n, false, false)?;
+        self.check_workspace(r.workspace())?;
         let r = r.clone();
         let epoch = self.epoch.clone();
         self.bridge.run(read_deadline(&r),move|pool|async move{let db=pool.get().await.map_err(storage)?;let row=db.query_opt("SELECT quality_revision,visibility FROM observation_query_meta WHERE workspace=$1 AND control_epoch=$2",&[&r.workspace().as_str(),&epoch]).await.map_err(storage)?;row.map(|row|Ok((u64::try_from(row.try_get::<_,i64>(0).map_err(storage)?).map_err(storage)?,u64::try_from(row.try_get::<_,i64>(1).map_err(storage)?).map_err(storage)?))).unwrap_or(Ok((0,0)))})

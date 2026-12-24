@@ -290,9 +290,6 @@ async fn read_period(
         period_digest,
         &owner,
     )?;
-    if grant.import.is_some() {
-        return Err(unavailable("compute.pg.budget_import_baseline_missing"));
-    }
     Ok(KeyBudgetReadPeriod {
         budget,
         control_epoch: epoch.into(),

@@ -8,7 +8,6 @@ pub(crate) mod numeric;
 pub(crate) mod prices;
 mod read;
 pub(crate) mod reasons;
-pub(crate) mod recovery;
 pub(crate) mod scope;
 #[cfg(test)]
 #[path = "../../../tests/support/usage_records.rs"]
@@ -52,27 +51,5 @@ pub(crate) async fn check_native_ready(
     epoch: &str,
 ) -> Result<(), ObservationQueryError> {
     if tx.query_opt("SELECT ready FROM observation_query_native_ready WHERE workspace=$1 AND control_epoch=$2",&[&workspace,&epoch]).await.map_err(storage)?.is_some_and(|r|!r.get::<_,bool>(0)){return Err(ObservationQueryError::Unavailable)}
-    Ok(())
-}
-
-/// Derived leases from a retired epoch still expire. Use a separate transaction
-/// per bounded namespace so maintenance never holds epoch locks in a cycle.
-pub(crate) async fn expire_old_leases(
-    db: &mut crate::PgSession,
-    workspace: &str,
-    active_epoch: &str,
-    now: i64,
-) -> Result<(), ObservationQueryError> {
-    let epochs=db.query("SELECT control_epoch FROM((SELECT control_epoch,expires_ms FROM observation_analysis_scope WHERE workspace=$1 AND control_epoch<>$2 AND expires_ms<=$3 ORDER BY expires_ms,control_epoch LIMIT 8) UNION ALL(SELECT p.control_epoch,p.expires_ms FROM observation_analysis_price p WHERE p.workspace=$1 AND p.control_epoch<>$2 AND p.expires_ms<=$3 AND NOT EXISTS(SELECT 1 FROM observation_analysis_scope s WHERE s.workspace=p.workspace AND s.control_epoch=p.control_epoch AND s.price_id=p.id AND s.expires_ms>$3) ORDER BY p.expires_ms,p.control_epoch LIMIT 8)) candidates GROUP BY control_epoch ORDER BY min(expires_ms),control_epoch LIMIT 8",&[&workspace,&active_epoch,&now]).await.map_err(storage)?;
-    for row in epochs {
-        let epoch: String = row.get(0);
-        let tx = db.transaction().await.map_err(storage)?;
-        tx.batch_execute("SET LOCAL synchronous_commit=on")
-            .await
-            .map_err(storage)?;
-        let leases = lifecycle::expire(&tx, workspace, &epoch, now).await?;
-        numeric::release(&tx, workspace, &epoch, leases.minimum_live_numeric).await?;
-        tx.commit().await.map_err(storage)?;
-    }
     Ok(())
 }

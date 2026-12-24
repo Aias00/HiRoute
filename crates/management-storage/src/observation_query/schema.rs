@@ -7,19 +7,12 @@ pub(super) async fn validate(
 ) -> Result<(), PgError> {
     capture_storage::validate_schema(client, schema, false).await?;
     upstream_wire::validate_schema(client, schema, false).await?;
-    managed_text::validate(client, schema, false).await?;
-    capacity_import::validate_schema(client, schema, false).await?;
-    analysis::recovery::validate_schema(client, schema, false).await?;
-    validate_shape(client, schema, Some(2), true, true).await?;
+    validate_shape(client, schema, true, true, true).await?;
     let installed: bool = client
         .query_one(
             "SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=$1
                AND table_name='observation_query_request' AND column_name='content_capture_enabled'
                AND data_type='boolean' AND is_nullable='YES' AND column_default IS NULL)
-             AND EXISTS(SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
-               JOIN pg_namespace n ON n.oid=c.relnamespace
-               WHERE n.nspname=$1 AND c.relname='observation_tier2_event'
-                 AND t.tgname='observation_tier2_legacy_receipts_read_only' AND t.tgenabled IN ('O','A'))
              AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema=$1
                AND table_name='observation_tier2_capture' AND column_name='input_anchor'
                AND data_type='jsonb' AND is_nullable='YES' AND column_default IS NULL)",
@@ -45,9 +38,6 @@ pub(super) async fn before_install(
     let registrations: bool = client.query_one("SELECT EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname=ANY($2::text[]::name[]))", &[&schema,&vec!["observation_tier2_grant","observation_tier2_binding","observation_tier2_revoked"]]).await.map_err(PgError::database)?.get(0);
     capture_storage::validate_schema(client, schema, true).await?;
     upstream_wire::validate_schema(client, schema, true).await?;
-    managed_text::validate(client, schema, true).await?;
-    capacity_import::validate_schema(client, schema, true).await?;
-    analysis::recovery::validate_schema(client, schema, true).await?;
     let capacity_rejections: bool = client
         .query_one(
             "SELECT EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
@@ -57,35 +47,13 @@ pub(super) async fn before_install(
         .await
         .map_err(PgError::database)?
         .get(0);
-    let tier2_version = if tier2 {
-        let receipts: bool = client
-            .query_one(
-                "SELECT EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-                 WHERE n.nspname=$1 AND c.relname IN ('observation_tier2_receipt',
-                     'observation_tier2_receipt_stream','observation_tier2_receipt_compaction'))",
-                &[&schema],
-            )
-            .await
-            .map_err(PgError::database)?
-            .get(0);
-        Some(if receipts { 2 } else { 1 })
-    } else {
-        None
-    };
-    validate_shape(
-        client,
-        schema,
-        tier2_version,
-        registrations,
-        capacity_rejections,
-    )
-    .await
+    validate_shape(client, schema, tier2, registrations, capacity_rejections).await
 }
 
 async fn validate_shape(
     client: &impl deadpool_postgres::GenericClient,
     schema: &str,
-    tier2_version: Option<i32>,
+    with_tier2: bool,
     with_registrations: bool,
     with_capacity_rejections: bool,
 ) -> Result<(), PgError> {
@@ -303,14 +271,7 @@ async fn validate_shape(
         .iter()
         .chain(analysis::TABLES.iter())
         .chain(tier2::TABLES.iter().filter(|(name, _)| {
-            tier2_version.is_some()
-                && (tier2_version == Some(2)
-                    || !matches!(
-                        *name,
-                        "observation_tier2_receipt"
-                            | "observation_tier2_receipt_stream"
-                            | "observation_tier2_receipt_compaction"
-                    ))
+            with_tier2
                 && (with_capacity_rejections || *name != "observation_tier2_capacity_rejection")
                 && (with_registrations
                     || !matches!(
@@ -361,7 +322,7 @@ async fn validate_shape(
     if row.try_get::<_, i32>(0).map_err(|_| PgError::Schema)? != 1 {
         return Err(PgError::Schema);
     }
-    if let Some(expected_version) = tier2_version {
+    if with_tier2 {
         let version: i32 = client
             .query_one(
                 "SELECT version FROM observation_tier2_version WHERE singleton=true",
@@ -371,7 +332,7 @@ async fn validate_shape(
             .map_err(PgError::database)?
             .try_get(0)
             .map_err(|_| PgError::Schema)?;
-        if version != expected_version {
+        if version != 2 {
             return Err(PgError::Schema);
         }
     }

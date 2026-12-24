@@ -12,12 +12,6 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 #[path = "support/observation_content.rs"]
 mod observation_content;
-#[allow(dead_code)]
-#[path = "repository/common.rs"]
-mod recovery_fixture;
-#[path = "support/restored_legacy_details.rs"]
-mod restored_legacy_details;
-
 #[path = "support/usage_records.rs"]
 mod usage_records;
 
@@ -294,15 +288,6 @@ fn real_pg_default_cli_session_and_receipt_reads_match_local_received_records() 
                 local_session(content_session, mode)
             );
         }
-        restored_legacy_details::assert_reads(
-            &pg,
-            &workspace,
-            &epoch,
-            content_session,
-            &authority,
-            content_at,
-        )
-        .await;
         let searched = SessionListQueryV1 {
             query: Some("needle".into()),
             include_unlinked: true,

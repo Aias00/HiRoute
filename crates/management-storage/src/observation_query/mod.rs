@@ -4,7 +4,6 @@
 pub(crate) mod analysis;
 mod api_equivalent;
 mod bridge;
-pub(crate) mod capacity_import;
 pub mod capture_storage;
 mod catalog;
 mod content;
@@ -15,15 +14,9 @@ pub(crate) mod fence;
 pub(crate) mod ingest;
 mod input_anchor;
 mod legacy;
-pub(crate) mod managed_text;
 mod native_turns;
 mod quality;
 mod queries;
-mod recovery;
-pub use crate::recovery_qualification::{
-    RecoveryOwnerReceipt as RecoveryReadReceipt, RecoveryQualification as RecoveryReadQualification,
-};
-pub(crate) use recovery::qualification::qualify as qualify_recovery_binding;
 mod retention;
 mod schema;
 mod search;
@@ -46,14 +39,22 @@ pub struct PgObservationStore {
     bridge: Arc<bridge::Bridge>,
     maintenance_running: Arc<std::sync::atomic::AtomicBool>,
     maintenance_errors: Arc<std::sync::atomic::AtomicU64>,
-    historical_capture_scan: Arc<std::sync::atomic::AtomicUsize>,
-    historical_receipt_scan: Arc<std::sync::atomic::AtomicUsize>,
     epoch: String,
     authority: Arc<hiroute_observation::DigestAuthority>,
     deletion_workspace: Option<hiroute_domain::WorkspaceId>,
-    read_workspace: Option<hiroute_domain::WorkspaceId>,
 }
 impl PgObservationStore {
+    fn check_workspace(&self, workspace: &hiroute_domain::WorkspaceId) -> Result<(), Error> {
+        if self
+            .deletion_workspace
+            .as_ref()
+            .is_some_and(|bound| bound != workspace)
+        {
+            return Err(Error::Unauthorized);
+        }
+        Ok(())
+    }
+
     /// A workspace/epoch uses one deployment cursor identity across replicas and
     /// reopen. Persist only its domain-separated proof, never the signing key.
     pub fn bind_authority(&self, workspace: &hiroute_domain::WorkspaceId) -> Result<(), Error> {
@@ -114,11 +115,8 @@ impl PgObservationStore {
             epoch: control_epoch,
             maintenance_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             maintenance_errors: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            historical_capture_scan: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            historical_receipt_scan: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             authority,
             deletion_workspace: None,
-            read_workspace: None,
         }
     }
 }
@@ -145,14 +143,7 @@ impl PgPool {
         tx.batch_execute(include_str!("schema.sql"))
             .await
             .map_err(PgError::database)?;
-        tx.batch_execute(include_str!("capacity_import-schema.sql"))
-            .await
-            .map_err(PgError::database)?;
-        capacity_import::protect_jobs(&tx, &self.config.schema).await?;
         tx.batch_execute(include_str!("analysis/schema.sql"))
-            .await
-            .map_err(PgError::database)?;
-        tx.batch_execute(include_str!("analysis/recovery/schema.sql"))
             .await
             .map_err(PgError::database)?;
         tx.batch_execute(include_str!("analysis/native/schema.sql"))
@@ -183,9 +174,6 @@ impl PgPool {
             tx.batch_execute("CREATE INDEX IF NOT EXISTS gateway_deletion_session_generation ON gateway_deletion_barriers(workspace_id,control_epoch,session_id,session_generation DESC)").await.map_err(PgError::database)?;
         }
 
-        tx.batch_execute(include_str!("managed_text/schema.sql"))
-            .await
-            .map_err(PgError::database)?;
         tier2::install(&tx).await?;
         tx.batch_execute(include_str!("upstream_wire/schema.sql"))
             .await
@@ -247,6 +235,21 @@ fn decode_cursor<T: serde::de::DeserializeOwned>(
         return Err(Error::StalePreview);
     }
     decode(&body)
+}
+
+async fn request_watermark(
+    tx: &tokio_postgres::Transaction<'_>,
+    workspace: &str,
+    epoch: &str,
+) -> Result<i64, Error> {
+    tx.query_one(
+        "SELECT COALESCE(MAX(id),0) FROM observation_query_request WHERE workspace=$1 AND control_epoch=$2",
+        &[&workspace, &epoch],
+    )
+    .await
+    .map_err(storage)?
+    .try_get(0)
+    .map_err(storage)
 }
 
 async fn visibility(

@@ -2,23 +2,16 @@
 //! Display filters run after this scoped population; opaque native IDs alone
 //! never prove reliable adjacency or an accepted final model.
 // Fragments are selected by the query modules; all request values remain SQL parameters.
-pub(super) fn scoped_cte(
-    prefix: &str,
-    requests: &str,
-    scope: &str,
-    from: &str,
-    to: &str,
-    watermark: &str,
-    runs: &str,
-) -> String {
+pub(super) fn scoped_cte(from: &str, to: &str, watermark: Option<&str>, runs: &str) -> String {
+    let watermark = watermark.map_or_else(String::new, |param| format!(" AND r.id<={param}"));
     format!(
-        r#"{prefix} turn_input AS (
+        r#"WITH turn_input AS (
  SELECT r.control_epoch,r.request_id,r.session_id,r.started_at_ms,l.run_id,l.conflicted,
  l.body::jsonb->>'native_session_id' AS native_session,l.body::jsonb->>'native_turn_id' AS native_turn,l.body::jsonb->>'harness_id' AS harness,
  (r.valuation::jsonb->>'terminal_observed')::boolean AS terminal,(r.valuation::jsonb->>'facts_partial')::boolean AS partial,r.summary::jsonb->>'final_native_model' AS model_id,
  row_number() OVER(PARTITION BY r.control_epoch,r.session_id,l.run_id,l.body::jsonb->>'native_session_id',l.body::jsonb->>'native_turn_id',l.body::jsonb->>'harness_id' ORDER BY r.started_at_ms DESC,r.request_id DESC) AS latest
- FROM {requests} r LEFT JOIN observation_query_relation l USING(workspace,control_epoch,request_id)
- WHERE r.workspace=$1 AND {scope} AND r.started_at_ms>={from} AND r.started_at_ms<{to} AND r.id<={watermark}
+ FROM observation_query_request r LEFT JOIN observation_query_relation l USING(workspace,control_epoch,request_id)
+ WHERE r.workspace=$1 AND r.control_epoch=$2 AND r.started_at_ms>={from} AND r.started_at_ms<{to}{watermark}
  AND ({runs}::text[] IS NULL OR(NOT l.conflicted AND l.run_id=ANY({runs})))
  ), turn_groups AS(
  SELECT control_epoch,session_id,run_id,native_session,native_turn,harness,min(started_at_ms) AS first_at,max(started_at_ms) AS last_at,

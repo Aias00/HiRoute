@@ -76,7 +76,6 @@ impl PgObservationStore {
         let spec = preview.session.spec.clone();
         let epoch = self.epoch.clone();
         let preview = preview.clone();
-        let bound = self.read_workspace.clone();
         let through = preview.through_ms;
         let accepted = preview.change_digest.clone();
         let change_digest = accepted.to_string();
@@ -94,16 +93,15 @@ impl PgObservationStore {
             let global_head:String=tx.query_one("SELECT deletion_head::text FROM gateway_sync_workspaces WHERE workspace_id=$1 AND control_epoch=$2",&[&scope.workspace,&epoch]).await.map_err(storage)?.try_get(0).map_err(storage)?;
             let global_head=global_head.parse::<i64>().map_err(storage)?;
             let maximum:i64=tx.query_one("SELECT coalesce(max(sequence),0) FROM deletion_compensation WHERE workspace=$1 AND control_epoch=$2",&[&scope.workspace,&epoch]).await.map_err(storage)?.try_get(0).map_err(storage)?;
-            let recovery=compensation::recovery::floor(&tx,scope,spec.session_id.as_str()).await.map_err(map_compensation)?;
-            if component_head>global_head || component_head!=maximum.max(recovery.component_head) {return Err(Error::Corrupt);}
-            let epochs=super::retention::recovered::admit(&tx,&epoch,bound.as_ref(),&preview).await?;
+            if component_head>global_head || component_head!=maximum {return Err(Error::Corrupt);}
+            super::retention::deletion::admit(&tx,&epoch,&preview).await?;
             let local=tx.query_opt("SELECT outcome FROM observation_query_delete_job WHERE workspace=$1 AND control_epoch=$2 AND change_digest=$3",&[&scope.workspace,&epoch,&change_digest]).await.map_err(storage)?;
             let mut outcome=match local{
                 Some(row)=>decode::<SessionDeletionOutcomeV2>(&row.get::<_,String>(0))?,
                 None=>{
                     if existing.is_some(){return Err(Error::Corrupt);}
-                    super::retention::recovered::verify_snapshot(&tx,&epoch,&epochs,&preview).await?;
-                    let value=super::retention::recovered::erase(&tx,&epoch,&epochs,&spec,through,now).await?;
+                    super::retention::deletion::verify_snapshot(&tx,&epoch,&preview).await?;
+                    let value=super::retention::erase_session_in(&tx,&spec,&epoch,through,now).await?;
                     tx.execute("INSERT INTO observation_query_delete_job(workspace,control_epoch,change_digest,outcome) VALUES($1,$2,$3,$4)",&[&scope.workspace,&epoch,&change_digest,&encode(&value)?]).await.map_err(storage)?;value
                 }
             };
@@ -115,7 +113,7 @@ impl PgObservationStore {
                 let replicas=rows.iter().map(|row|Ok(Replica{pod_uid:row.try_get(0).map_err(storage)?,process_epoch:row.try_get(1).map_err(storage)?})).collect::<Result<Vec<_>,Error>>()?;
                 let sequence=global_head.checked_add(1).ok_or(Error::Corrupt)?;
                 let generation:String=tx.query_one("SELECT greatest(coalesce((SELECT max(session_generation) FROM gateway_deletion_barriers WHERE workspace_id=$1 AND control_epoch=$2 AND session_id=$3),0),coalesce((SELECT max(session_generation) FROM deletion_compensation WHERE workspace=$1 AND control_epoch=$2 AND session_id=$3),0))::text",&[&scope.workspace,&epoch,&spec.session_id.as_str()]).await.map_err(storage)?.try_get(0).map_err(storage)?;
-                let generation=generation.parse::<i64>().map_err(storage)?.max(recovery.session_generation).checked_add(1).ok_or(Error::Corrupt)?;
+                let generation=generation.parse::<i64>().map_err(storage)?.checked_add(1).ok_or(Error::Corrupt)?;
                 let recorded=compensation::record_at(&tx,scope,&deletion,sequence,Some(generation),&replicas).await.map_err(map_compensation)?;
                 tx.execute("INSERT INTO gateway_deletion_barriers(workspace_id,control_epoch,sequence,session_id,session_generation,operation_id) VALUES($1,$2,$3::text::numeric,$4,$5::text::numeric,$6)",&[&scope.workspace,&epoch,&sequence.to_string(),&spec.session_id.as_str(),&recorded.session_generation.to_string(),&operation]).await.map_err(storage)?;
                 tx.execute("UPDATE gateway_sync_workspaces SET deletion_head=$3::text::numeric WHERE workspace_id=$1 AND control_epoch=$2",&[&scope.workspace,&epoch,&sequence.to_string()]).await.map_err(storage)?;

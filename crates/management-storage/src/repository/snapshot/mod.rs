@@ -6,7 +6,6 @@ mod epoch;
 mod inputs;
 mod key;
 mod material;
-mod rotation;
 mod schema;
 mod state;
 mod stored;

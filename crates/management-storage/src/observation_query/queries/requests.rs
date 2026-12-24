@@ -1,6 +1,5 @@
 //! Request list and session timeline over one captured, deletion-fenced population.
 use super::*;
-use crate::observation_query::recovery::{ListParameters, ListScope};
 
 impl PgObservationStore {
     pub(super) fn requests(
@@ -11,6 +10,7 @@ impl PgObservationStore {
         ascending: bool,
     ) -> Result<ObservationRequestPage, Error> {
         reader.check(now, false, false)?;
+        self.check_workspace(reader.workspace())?;
         if query.from_ms < 0
             || query.from_ms >= query.to_ms
             || query.limit == 0
@@ -34,7 +34,6 @@ impl PgObservationStore {
         let reader = reader.clone();
         let query = query.clone();
         let epoch = self.epoch.clone();
-        let bound = self.read_workspace.clone();
         let authority = self.authority.clone();
         self.bridge
             .run(read_deadline(&reader), move |pool| async move {
@@ -46,25 +45,13 @@ impl PgObservationStore {
                     .start()
                     .await
                     .map_err(storage)?;
-                let scope = ListScope::capture(&*tx, bound.as_ref(), &reader, &epoch).await?;
-                let visibility = scope.visibility()?;
+                let visibility = visibility(&tx, reader.workspace().as_str(), &epoch).await?;
                 let mut normalized = query.clone();
                 normalized.cursor = None;
-                let binding = if scope.recovered() {
-                    CanonicalDigest::of(&(
-                        "pg-requests/recovery-v1",
-                        reader.binding()?,
-                        &scope.epochs,
-                        &scope.visible,
-                        normalized,
-                        ascending,
-                    ))
-                } else {
-                    // Preserve the released single-epoch cursor identity.
+                let binding =
                     CanonicalDigest::of(&(reader.binding()?, &epoch, normalized, ascending))
-                }
-                .map_err(storage)?
-                .to_string();
+                        .map_err(storage)?
+                        .to_string();
                 let cursor = if let Some(encoded) = &query.cursor {
                     let cursor: Cursor = decode_cursor(&authority, encoded)?;
                     if cursor.binding != binding || cursor.visibility != visibility {
@@ -75,7 +62,8 @@ impl PgObservationStore {
                     Cursor {
                         binding,
                         visibility,
-                        watermark: scope.watermark(&*tx).await?,
+                        watermark: request_watermark(&tx, reader.workspace().as_str(), &epoch)
+                            .await?,
                         last: if ascending { i64::MIN } else { i64::MAX },
                         after_id: String::new(),
                     }
@@ -87,35 +75,10 @@ impl PgObservationStore {
                 let runs = reader
                     .allowed_runs()
                     .map(|runs| runs.iter().cloned().collect::<Vec<_>>());
-                let population = scope
-                    .population(
-                        &*tx,
-                        from,
-                        query.to_ms,
-                        cursor.watermark,
-                        runs.as_ref(),
-                        ListParameters {
-                            epochs: "$2",
-                            from: "$3",
-                            to: "$4",
-                            watermark: "$5",
-                        },
-                    )
-                    .await?;
-                let cte = native_turns::scoped_cte(
-                    &population.prefix,
-                    population.requests,
-                    &population.scope,
-                    "$3",
-                    "$4",
-                    "$5",
-                    "$12",
-                );
+                let cte = native_turns::scoped_cte("$3", "$4", Some("$5"), "$12");
                 let sql = cte
                     + &format!(
                         include_str!("requests.sql"),
-                        requests = population.requests,
-                        scope = population.scope,
                         comparison = if ascending { ">" } else { "<" },
                         order = if ascending { "ASC" } else { "DESC" }
                     );
@@ -124,7 +87,7 @@ impl PgObservationStore {
                         &sql,
                         &[
                             &reader.workspace().as_str(),
-                            &scope.epochs,
+                            &epoch,
                             &from,
                             &query.to_ms,
                             &cursor.watermark,
@@ -163,7 +126,7 @@ impl PgObservationStore {
                     None
                 };
                 tx.commit().await.map_err(storage)?;
-                scope.check(&**db).await?;
+                check_visibility(&db, reader.workspace().as_str(), &epoch, visibility).await?;
                 reader.check(now, false, false)?;
                 Ok(ObservationRequestPage {
                     requests,
