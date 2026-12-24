@@ -108,7 +108,7 @@ pub(crate) async fn retired(
 pub(crate) type AffectedRequests<'a> = BTreeMap<String, Vec<(i64, &'a UsageRecord)>>;
 
 pub(crate) async fn refresh(
-    tx: &Transaction<'_>,
+    tx: &deadpool_postgres::Transaction<'_>,
     ws: &str,
     epoch: &str,
     requests: &AffectedRequests<'_>,
@@ -120,7 +120,7 @@ pub(crate) async fn refresh(
     // quality, numeric generations and native graphs span multiple requests.
     // NO KEY UPDATE is compatible with the other writers' deletion fences.
     // Never upgrade to FOR UPDATE here, including in nested maintenance.
-    tx.query_one("SELECT revision FROM observation_query_meta WHERE workspace=$1 AND control_epoch=$2 FOR NO KEY UPDATE",&[&ws,&epoch]).await?;
+    tx.query_one(&tx.prepare_cached("SELECT revision FROM observation_query_meta WHERE workspace=$1 AND control_epoch=$2 FOR NO KEY UPDATE").await?,&[&ws,&epoch]).await?;
     let mut memberships = Vec::new();
     let mut changed = false;
     'requests: for (request, late) in requests {
@@ -146,13 +146,8 @@ pub(crate) async fn refresh(
             let Some(committed) = committed::load(tx, ws, epoch, request).await? else {
                 continue 'requests;
             };
-            for committed::Record {
-                stream_id,
-                record,
-                fact,
-                persisted,
-            } in committed
-            {
+            committed::persist_missing(tx, ws, epoch, &committed).await?;
+            for committed::Record { record, fact, .. } in committed {
                 if record.stream == UsageStream::RunRelation as i32 {
                     let link: RunObservationLink = serde_json::from_slice(&record.envelope)
                         .map_err(|_| crate::tier1::ReportError::DataLoss)?;
@@ -175,10 +170,6 @@ pub(crate) async fn refresh(
                         .map_err(|_| crate::tier1::ReportError::DataLoss)?;
                     tx.execute("INSERT INTO observation_query_relation(workspace,control_epoch,request_id,body,scope_digest,run_id) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(workspace,control_epoch,request_id) DO UPDATE SET conflicted=observation_query_relation.conflicted OR observation_query_relation.scope_digest<>excluded.scope_digest",&[&ws,&epoch,&request,&body,&scope,&link.run_id]).await?;
                 } else if let Some(fact) = fact {
-                    if !persisted {
-                        persist_fact(tx, ws, epoch, stream_id, &fact, &record.envelope, false)
-                            .await?;
-                    }
                     facts.push(fact);
                     records.push(record);
                 }
@@ -462,25 +453,15 @@ pub(crate) async fn refresh(
     Ok(())
 }
 
-async fn persist_fact(
-    tx: &Transaction<'_>,
-    ws: &str,
-    epoch: &str,
-    stream_id: i64,
+fn safe_fact_json(
     fact: &ExecutionFactEnvelopeV1,
     original: &[u8],
     sensitive_fields_deleted: bool,
-) -> Result<(), ReportError> {
+) -> Result<String, ReportError> {
     let mut safe = project_safe_fact(fact, &CanonicalDigest::of_bytes(original))
         .map_err(|_| ReportError::DataLoss)?;
     safe.sensitive_fields_deleted = sensitive_fields_deleted;
-    let safe = serde_json::to_string(&safe).map_err(|_| ReportError::DataLoss)?;
-    tx.execute(
-        "INSERT INTO observation_query_fact(workspace,control_epoch,request_id,stream_id,sequence,safe_fact)
-         VALUES($1,$2,$3,$4,$5::text::numeric,$6) ON CONFLICT DO NOTHING",
-        &[&ws,&epoch,&fact.correlation.request_id.as_str(),&stream_id,&fact.sequence.to_string(),&safe],
-    ).await?;
-    Ok(())
+    serde_json::to_string(&safe).map_err(|_| ReportError::DataLoss)
 }
 
 async fn apply_late_accounting(
@@ -544,7 +525,12 @@ async fn apply_late_accounting(
         {
             return Err(ReportError::DataLoss);
         }
-        persist_fact(tx, ws, epoch, stream_id, &fact, &record.envelope, true).await?;
+        let safe = safe_fact_json(&fact, &record.envelope, true)?;
+        tx.execute(
+            "INSERT INTO observation_query_fact(workspace,control_epoch,request_id,stream_id,sequence,safe_fact)
+             VALUES($1,$2,$3,$4,$5::text::numeric,$6) ON CONFLICT DO NOTHING",
+            &[&ws,&epoch,&fact.correlation.request_id.as_str(),&stream_id,&fact.sequence.to_string(),&safe],
+        ).await?;
         facts.push(fact);
     }
     Ok((facts.len() > original_count).then_some((facts, billing)))

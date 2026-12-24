@@ -3,21 +3,22 @@ use super::*;
 use prost::Message;
 
 pub(super) struct Record {
-    pub stream_id: i64,
+    stream_id: i64,
     pub record: UsageRecord,
     pub fact: Option<ExecutionFactEnvelopeV1>,
-    pub persisted: bool,
+    persisted: bool,
 }
 
 pub(super) async fn load(
-    tx: &Transaction<'_>,
+    tx: &deadpool_postgres::Transaction<'_>,
     ws: &str,
     epoch: &str,
     request: &str,
 ) -> Result<Option<Vec<Record>>, ReportError> {
     let rows = tx
         .query(
-            "SELECT e.stream_id,e.record,EXISTS(
+            &tx.prepare_cached(
+                "SELECT e.stream_id,e.record,EXISTS(
              SELECT 1 FROM observation_query_fact f
              WHERE f.workspace=$1 AND f.control_epoch=$2
                AND f.request_id=e.request_id
@@ -26,6 +27,8 @@ pub(super) async fn load(
          WHERE s.workspace=$1 AND s.control_epoch=$2 AND e.request_id=$3
            AND e.sequence<=s.through_sequence AND octet_length(e.record)>0
          ORDER BY s.producer_epoch,s.stream,e.sequence",
+            )
+            .await?,
             &[&ws, &epoch, &request],
         )
         .await?;
@@ -85,7 +88,7 @@ pub(super) async fn load(
 
 /// One deletion-fenced lookup for all sessions in an incoming or retained batch.
 pub(crate) async fn session_tombstones(
-    tx: &Transaction<'_>,
+    tx: &deadpool_postgres::Transaction<'_>,
     ws: &str,
     epoch: &str,
     sessions: &[String],
@@ -95,12 +98,53 @@ pub(crate) async fn session_tombstones(
     }
     Ok(tx
         .query(
-            "SELECT session_id,through_ms FROM observation_query_session_tombstone
+            &tx.prepare_cached(
+                "SELECT session_id,through_ms FROM observation_query_session_tombstone
          WHERE workspace=$1 AND control_epoch=$2 AND session_id=ANY($3::text[])",
+            )
+            .await?,
             &[&ws, &epoch, &sessions],
         )
         .await?
         .into_iter()
         .map(|row| (row.get::<_, String>(0), row.get::<_, i64>(1)))
         .collect())
+}
+
+/// Preserve original projection order, including during backfill of raw events
+/// that predate the query schema. Bound each bind independently of history size.
+pub(super) async fn persist_missing(
+    tx: &deadpool_postgres::Transaction<'_>,
+    ws: &str,
+    epoch: &str,
+    rows: &[Record],
+) -> Result<(), ReportError> {
+    for chunk in rows.chunks(32) {
+        let mut requests = Vec::new();
+        let mut streams = Vec::new();
+        let mut sequences = Vec::new();
+        let mut bodies = Vec::new();
+        for row in chunk.iter().filter(|row| !row.persisted) {
+            let Some(fact) = &row.fact else { continue };
+            requests.push(fact.correlation.request_id.as_str());
+            streams.push(row.stream_id);
+            sequences.push(fact.sequence.to_string());
+            bodies.push(safe_fact_json(fact, &row.record.envelope, false)?);
+        }
+        if bodies.is_empty() {
+            continue;
+        }
+        let write = tx.prepare_cached(
+            "INSERT INTO observation_query_fact(workspace,control_epoch,request_id,stream_id,sequence,safe_fact)
+             SELECT $1,$2,request,stream,seq::numeric,body
+             FROM unnest($3::text[],$4::bigint[],$5::text[],$6::text[]) WITH ORDINALITY AS f(request,stream,seq,body,ord)
+             ORDER BY ord ON CONFLICT DO NOTHING"
+        ).await?;
+        tx.execute(
+            &write,
+            &[&ws, &epoch, &requests, &streams, &sequences, &bodies],
+        )
+        .await?;
+    }
+    Ok(())
 }
