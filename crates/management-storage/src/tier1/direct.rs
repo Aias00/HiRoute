@@ -44,10 +44,15 @@ impl PgPool {
         validate_batch(workspace, control_epoch, batch)?;
 
         let mut streams: BTreeMap<(&str, i32), Vec<&UsageRecord>> = BTreeMap::new();
-        let mut sessions = std::collections::BTreeSet::new();
+        let mut first_seen = BTreeMap::<String, i64>::new();
         for record in &batch.records {
-            if let Some(session) = validate_record_scope(workspace, control_epoch, record)? {
-                sessions.insert(session);
+            if let Some((session, occurred)) =
+                validate_record_scope(workspace, control_epoch, record)?
+            {
+                first_seen
+                    .entry(session)
+                    .and_modify(|time| *time = (*time).min(occurred))
+                    .or_insert(occurred);
             }
             streams
                 .entry((&record.producer_epoch, record.stream))
@@ -78,14 +83,20 @@ impl PgPool {
         // A session tombstone can retire earlier events in this very batch.
         // Keep wire order for that rare case under the same deletion fence.
         let check_sessions = query_enabled
-            && !ingest::session_tombstones(
+            && !first_seen.is_empty()
+            && ingest::session_tombstones(
                 &tx,
                 workspace,
                 control_epoch,
-                &sessions.into_iter().collect::<Vec<_>>(),
+                &first_seen.keys().cloned().collect::<Vec<_>>(),
             )
             .await?
-            .is_empty();
+            .iter()
+            .any(|(session, through)| {
+                first_seen
+                    .get(session)
+                    .is_some_and(|first| first <= through)
+            });
         let mut affected = AffectedRequests::new();
         let mut native_ready = Vec::new();
         let mut committed = Vec::with_capacity(streams.len());
@@ -125,8 +136,9 @@ impl PgPool {
                 kind: stream,
                 query_enabled,
             };
-            for chunk in records.chunks(if check_sessions { 1 } else { 32 }) {
-                if check_sessions {
+            let checks_cutoff = check_sessions && stream == UsageStream::ExecutionFact as i32;
+            for chunk in records.chunks(if checks_cutoff { 1 } else { 32 }) {
+                if checks_cutoff {
                     ingest::retire_deleted_session(&tx, workspace, control_epoch, chunk[0]).await?;
                 }
                 for (record, erasure) in target.insert(&tx, chunk).await? {
@@ -248,7 +260,7 @@ fn validate_record_scope(
     workspace: &str,
     control_epoch: &str,
     record: &UsageRecord,
-) -> Result<Option<String>, ReportError> {
+) -> Result<Option<(String, i64)>, ReportError> {
     let bundle = record
         .bundle_version
         .as_ref()

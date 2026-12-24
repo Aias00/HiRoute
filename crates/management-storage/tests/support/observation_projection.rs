@@ -59,7 +59,7 @@ async fn incremental_projection_skips_old_fact_inserts_and_backfills_missing_fac
     // makes the regression fail if a later batch retries any old safe-fact write.
     let guard = format!("projection_guard_{suffix}");
     admin.batch_execute(&format!(
-        "CREATE FUNCTION {guard}() RETURNS trigger LANGUAGE plpgsql AS $$
+        "CREATE FUNCTION hiroute.{guard}() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
            IF NEW.control_epoch='{epoch}' AND EXISTS(
              SELECT 1 FROM observation_query_fact WHERE stream_id=NEW.stream_id AND sequence=NEW.sequence)
@@ -67,7 +67,7 @@ async fn incremental_projection_skips_old_fact_inserts_and_backfills_missing_fac
            RETURN NEW;
          END $$;
          CREATE TRIGGER {guard} BEFORE INSERT ON observation_query_fact
-           FOR EACH ROW EXECUTE FUNCTION {guard}()"
+           FOR EACH ROW EXECUTE FUNCTION hiroute.{guard}()"
     )).await.unwrap();
     let result = pg
         .commit_direct_tier1_batch(
@@ -78,7 +78,7 @@ async fn incremental_projection_skips_old_fact_inserts_and_backfills_missing_fac
         .await;
     admin
         .batch_execute(&format!(
-            "DROP TRIGGER {guard} ON observation_query_fact; DROP FUNCTION {guard}()"
+            "DROP TRIGGER {guard} ON observation_query_fact; DROP FUNCTION hiroute.{guard}()"
         ))
         .await
         .unwrap();
