@@ -9,29 +9,37 @@ pub(super) const MODEL_FACTS: &str = "(SELECT json_agg(f.fact ORDER BY f.positio
     FROM json_array_elements(r.timeline_facts::json) WITH ORDINALITY AS f(fact,position)
     WHERE f.fact->'fact'->>'kind' IN ('attempt_started','candidate_decision','agent_turn_admitted'))";
 
-async fn processing_time(tx: &Transaction<'_>) -> Result<i64, Error> {
-    tx.query_one(
-        "SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint",
-        &[],
-    )
-    .await
-    .map_err(storage)?
-    .try_get(0)
-    .map_err(storage)
-}
 async fn target(tx: &Transaction<'_>, workspace: &str, epoch: &str) -> Result<Option<i64>, Error> {
-    let active=tx.query_opt("SELECT target_sequence FROM observation_query_numeric_progress p WHERE workspace=$1 AND control_epoch=$2 AND running AND EXISTS(SELECT 1 FROM observation_query_numeric_dirty d WHERE d.workspace=p.workspace AND d.control_epoch=p.control_epoch AND d.queue_sequence<=p.target_sequence)",&[&workspace,&epoch]).await.map_err(storage)?;
-    if let Some(row) = active {
-        return Ok(Some(row.try_get(0).map_err(storage)?));
-    }
-    let row=tx.query_one("SELECT MAX(queue_sequence) FROM observation_query_numeric_dirty WHERE workspace=$1 AND control_epoch=$2",&[&workspace,&epoch]).await.map_err(storage)?;
+    let row = tx
+        .query_one(
+            "WITH active AS (SELECT target_sequence FROM observation_query_numeric_progress p
+         WHERE workspace=$1 AND control_epoch=$2 AND running
+           AND EXISTS(SELECT 1 FROM observation_query_numeric_dirty d
+               WHERE d.workspace=p.workspace AND d.control_epoch=p.control_epoch
+                 AND d.queue_sequence<=p.target_sequence))
+         SELECT COALESCE((SELECT target_sequence FROM active),
+             (SELECT MAX(queue_sequence) FROM observation_query_numeric_dirty
+              WHERE workspace=$1 AND control_epoch=$2)), EXISTS(SELECT 1 FROM active)",
+            &[&workspace, &epoch],
+        )
+        .await
+        .map_err(storage)?;
     let Some(target) = row.try_get::<_, Option<i64>>(0).map_err(storage)? else {
         return Ok(None);
     };
-    let started = processing_time(tx).await?;
-    tx.execute("INSERT INTO observation_query_numeric_progress(workspace,control_epoch,target_sequence,started_ms,last_progress_ms,running) VALUES($1,$2,$3,$4,0,true) ON CONFLICT(workspace,control_epoch) DO UPDATE SET target_sequence=excluded.target_sequence,started_ms=excluded.started_ms,last_progress_ms=0,running=true",&[&workspace,&epoch,&target,&started]).await.map_err(storage)?;
+    if !row.try_get::<_, bool>(1).map_err(storage)? {
+        tx.execute("INSERT INTO observation_query_numeric_progress
+            (workspace,control_epoch,target_sequence,started_ms,last_progress_ms,running)
+            VALUES($1,$2,$3,(floor(extract(epoch FROM clock_timestamp())*1000)::bigint),0,true)
+            ON CONFLICT(workspace,control_epoch) DO UPDATE SET
+              target_sequence=excluded.target_sequence,started_ms=excluded.started_ms,last_progress_ms=0,running=true",
+            &[&workspace,&epoch,&target]).await.map_err(storage)?;
+    }
     Ok(Some(target))
 }
+
+mod batch;
+
 /// Reconcile at most 200 dirty requests. A failed extraction rolls back with the
 /// enclosing transaction, leaving both the previous E and the work item intact.
 pub(crate) async fn reconcile(
@@ -65,75 +73,52 @@ pub(in crate::observation_query) async fn reconcile_locked(
     };
     let keys = tx
         .query(
-            "SELECT request_id FROM observation_query_numeric_dirty
-         WHERE workspace=$1 AND control_epoch=$2 AND queue_sequence<=$3 ORDER BY queue_sequence,request_id LIMIT $4",
+            "SELECT d.request_id,
+             COALESCE(octet_length(r.timeline_facts)::bigint,0)
+             + COALESCE(octet_length(r.billing)::bigint,0)
+             + COALESCE(octet_length(r.valuation)::bigint,0)
+             + COALESCE(octet_length(t.state)::bigint,0)
+             + COALESCE(octet_length(v.body)::bigint,0)
+         FROM observation_query_numeric_dirty d
+         LEFT JOIN observation_query_request r USING(workspace,control_epoch,request_id)
+         LEFT JOIN observation_query_turn_member t USING(workspace,control_epoch,request_id)
+         LEFT JOIN observation_query_numeric_version v
+           ON (v.workspace,v.control_epoch,v.request_id)=(d.workspace,d.control_epoch,d.request_id)
+             AND v.superseded_at IS NULL
+         WHERE d.workspace=$1 AND d.control_epoch=$2 AND d.queue_sequence<=$3
+         ORDER BY d.queue_sequence,d.request_id LIMIT $4",
             &[&workspace, &epoch, &target, &i64::from(limit)],
         )
         .await
         .map_err(storage)?;
-    let source_sql = format!(
-        "SELECT r.request_id,r.session_id,r.turn_id,r.started_at_ms,r.finished_at_ms,
-                    r.plan_id,s.agent_id,r.traffic_kind,r.accepted_ordinal,r.native_model,
-                    r.valuation,r.billing,{MODEL_FACTS},t.state,r.outcome,r.receipt_id
-             FROM observation_query_request r JOIN observation_query_legacy_session s USING(workspace,control_epoch,session_id)
-             LEFT JOIN observation_query_turn_member t
-             USING(workspace,control_epoch,request_id)
-             WHERE r.workspace=$1 AND r.control_epoch=$2 AND r.request_id=$3"
-    );
+    let keys = keys
+        .into_iter()
+        .map(|row| {
+            Ok((
+                row.try_get::<_, String>(0).map_err(storage)?,
+                row.try_get::<_, i64>(1).map_err(storage)?,
+            ))
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
     let mut revision = None;
-    for key in &keys {
-        let id: &str = key.try_get(0).map_err(storage)?;
-        let source = tx
-            .query_one(&source_sql, &[&workspace, &epoch, &id])
-            .await
-            .map_err(storage)?;
-        let input = project(workspace, &source)?;
-        let body = encode(&input)?;
-        let changed: bool = tx
-            .query_one(
-                "SELECT NOT EXISTS (SELECT 1 FROM observation_query_numeric_version
-             WHERE workspace=$1 AND control_epoch=$2 AND request_id=$3
-             AND superseded_at IS NULL AND body=$4)",
-                &[&workspace, &epoch, &id, &body],
-            )
-            .await
-            .map_err(storage)?
-            .get(0);
-        if changed {
-            let e = if let Some(e) = revision {
-                e
-            } else {
-                let advanced = tx
-                    .query_one(
-                        "UPDATE observation_query_meta SET numeric_revision=numeric_revision+1
-                     WHERE workspace=$1 AND control_epoch=$2 RETURNING numeric_revision",
-                        &[&workspace, &epoch],
-                    )
-                    .await
-                    .map_err(storage)?;
-                let e: i64 = advanced.try_get(0).map_err(storage)?;
-                revision = Some(e);
-                e
-            };
-            tx.execute("UPDATE observation_query_numeric_version SET superseded_at=$4
-                WHERE workspace=$1 AND control_epoch=$2 AND request_id=$3 AND superseded_at IS NULL",
-                &[&workspace,&epoch,&id,&e]).await.map_err(storage)?;
-            let thin = encode(&metadata(input))?;
-            tx.execute("INSERT INTO observation_query_numeric_version
-                (workspace,control_epoch,request_id,e,projected_ms,body,metadata) VALUES($1,$2,$3,$4,(floor(extract(epoch FROM clock_timestamp())*1000)::bigint),$5,$6)",
-                &[&workspace,&epoch,&id,&e,&body,&thin]).await.map_err(storage)?;
-        }
+    let mut pending = keys.as_slice();
+    while !pending.is_empty() {
+        let count = batch::group_len(pending);
+        batch::apply(tx, workspace, epoch, &pending[..count], &mut revision).await?;
+        pending = &pending[count..];
+    }
+    if !keys.is_empty() {
         tx.execute(
-            "DELETE FROM observation_query_numeric_dirty
-            WHERE workspace=$1 AND control_epoch=$2 AND request_id=$3",
-            &[&workspace, &epoch, &id],
+            "UPDATE observation_query_numeric_progress p
+            SET last_progress_ms=(floor(extract(epoch FROM clock_timestamp())*1000)::bigint),
+                running=EXISTS(SELECT 1 FROM observation_query_numeric_dirty d
+                    WHERE d.workspace=p.workspace AND d.control_epoch=p.control_epoch
+                      AND d.queue_sequence<=p.target_sequence)
+            WHERE workspace=$1 AND control_epoch=$2 AND target_sequence=$3",
+            &[&workspace, &epoch, &target],
         )
         .await
         .map_err(storage)?;
-    }
-    if !keys.is_empty() {
-        let progressed = processing_time(tx).await?;
-        tx.execute("UPDATE observation_query_numeric_progress p SET last_progress_ms=$4,running=EXISTS(SELECT 1 FROM observation_query_numeric_dirty d WHERE d.workspace=p.workspace AND d.control_epoch=p.control_epoch AND d.queue_sequence<=p.target_sequence) WHERE workspace=$1 AND control_epoch=$2 AND target_sequence=$3",&[&workspace,&epoch,&target,&progressed]).await.map_err(storage)?;
     }
     Ok(keys.len())
 }

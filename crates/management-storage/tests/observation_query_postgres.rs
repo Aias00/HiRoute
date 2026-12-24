@@ -17,6 +17,8 @@ mod observation_failure_replay;
 mod observation_maintenance;
 #[path = "support/observation_native.rs"]
 mod observation_native;
+#[path = "support/observation_numeric_batch.rs"]
+mod observation_numeric_batch;
 #[path = "support/observation_policy_replay.rs"]
 mod observation_policy_replay;
 #[path = "support/observation_projection.rs"]
