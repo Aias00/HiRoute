@@ -285,9 +285,18 @@ and request-pinned BundleVersion.
 With query projection enabled, ordinary Direct batches (up to 32 records)
 hold a shared deletion fence on the workspace and control epoch. Writers acquire
 transaction-scoped request and event locks in sorted order before stream locks.
-Independent producers can write events concurrently. Shared session, turn,
-quality, native graph and numeric projections take a single ordered turn under
-`FOR NO KEY UPDATE` before commit. Erasure and maintenance retain `FOR UPDATE`.
+Independent producers prepare request history, safe facts, billing, receipts and
+request-specific indexes concurrently inside their transactions. The writer takes
+`FOR NO KEY UPDATE` before assigning request IDs or running request-row triggers.
+This keeps pagination watermarks in commit order and prevents numeric queue locks
+from preceding the shared projection lock. The writer retains that lock for all
+remaining request, session, quality-owner, turn, native and numeric updates.
+
+Prepared requests flush after 32 rows or roughly 4 MiB of serialized projections.
+A large request can flush alone. Every flush stays in the original transaction,
+so a later failure rolls back earlier groups and a successful batch publishes one
+query revision. Numeric reconciliation keeps its FIFO target and advances at most
+one numeric revision across the source groups in that pass. Erasure and maintenance retain `FOR UPDATE`.
 Larger reports take the exclusive path to bound advisory lock use. These are
 internal lock modes. The tables, payload format and ACK boundary are unchanged.
 
