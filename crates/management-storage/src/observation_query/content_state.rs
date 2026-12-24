@@ -89,35 +89,54 @@ pub(super) async fn request(
     epoch: &str,
     id: &str,
 ) -> Result<(), Error> {
-    tx.execute(
-        &format!(
-            "UPDATE observation_query_request r SET content_completeness={}
-             WHERE workspace=$1 AND control_epoch=$2 AND request_id=$3",
-            request_sql("r", "FALSE")
-        ),
-        &[&ws, &epoch, &id],
-    )
-    .await
-    .map_err(storage)?;
+    tx.execute(&request_update(), &[&ws, &epoch, &&[id][..]])
+        .await
+        .map_err(storage)?;
     Ok(())
 }
+
+fn request_update() -> String {
+    format!(
+        "UPDATE observation_query_request r SET content_completeness={}
+         WHERE workspace=$1 AND control_epoch=$2 AND request_id=ANY($3::text[])",
+        request_sql("r", "FALSE")
+    )
+}
+
 pub(super) async fn session_facts(
     tx: &Transaction<'_>,
     ws: &str,
     epoch: &str,
     session: &str,
 ) -> Result<(), Error> {
-    tx.execute(
-        "UPDATE observation_query_legacy_session s
-         SET facts_completeness=CASE
-             WHEN EXISTS(SELECT 1 FROM observation_query_request r WHERE r.workspace=$1 AND r.control_epoch=$2 AND r.session_id=$3 AND r.facts_completeness='partial') THEN 'partial'
-             WHEN EXISTS(SELECT 1 FROM observation_query_request r WHERE r.workspace=$1 AND r.control_epoch=$2 AND r.session_id=$3 AND r.facts_completeness='unknown')
-                  OR NOT EXISTS(SELECT 1 FROM observation_query_request r WHERE r.workspace=$1 AND r.control_epoch=$2 AND r.session_id=$3) THEN 'unknown'
-             ELSE 'complete' END
-         WHERE s.workspace=$1 AND s.control_epoch=$2 AND s.session_id=$3",
-        &[&ws, &epoch, &session],
-    )
-    .await
-    .map_err(storage)?;
+    tx.execute(SESSION_FACTS, &[&ws, &epoch, &&[session][..]])
+        .await
+        .map_err(storage)?;
+    Ok(())
+}
+
+const SESSION_FACTS: &str = "UPDATE observation_query_legacy_session s
+     SET facts_completeness=CASE
+         WHEN EXISTS(SELECT 1 FROM observation_query_request r WHERE r.workspace=$1 AND r.control_epoch=$2 AND r.session_id=s.session_id AND r.facts_completeness='partial') THEN 'partial'
+         WHEN EXISTS(SELECT 1 FROM observation_query_request r WHERE r.workspace=$1 AND r.control_epoch=$2 AND r.session_id=s.session_id AND r.facts_completeness='unknown')
+              OR NOT EXISTS(SELECT 1 FROM observation_query_request r WHERE r.workspace=$1 AND r.control_epoch=$2 AND r.session_id=s.session_id) THEN 'unknown'
+         ELSE 'complete' END
+     WHERE s.workspace=$1 AND s.control_epoch=$2 AND s.session_id=ANY($3::text[])";
+
+/// The two updates read independent columns. Request writes and session
+/// upserts have already completed under the projection lock.
+pub(super) async fn refresh_direct(
+    tx: &deadpool_postgres::Transaction<'_>,
+    ws: &str,
+    epoch: &str,
+    requests: &[&str],
+    sessions: &[&str],
+) -> Result<(), tokio_postgres::Error> {
+    if !requests.is_empty() {
+        let update = tx.prepare_cached(&request_update()).await?;
+        tx.execute(&update, &[&ws, &epoch, &requests]).await?;
+    }
+    let update = tx.prepare_cached(SESSION_FACTS).await?;
+    tx.execute(&update, &[&ws, &epoch, &sessions]).await?;
     Ok(())
 }

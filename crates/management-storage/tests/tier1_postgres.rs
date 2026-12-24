@@ -577,28 +577,37 @@ async fn direct_writers_overlap_before_projection_and_drain_a_queued_eraser() {
         }));
     }
     // Observe the actual locks, not a fixed sleep. Both transactions have
-    // already inserted events, but no observer may see those writes yet.
-    let wait_for_lock = async |expected: i64, require_event_write: bool| {
-        tokio::time::timeout(std::time::Duration::from_secs(4), async {
-            loop {
-                let row = observer.query_one(
+    // already staged their events and request-specific relations, but no
+    // observer may see either table until the projection commits.
+    let wait_for_lock =
+        async |expected: i64, require_event_write: bool| {
+            tokio::time::timeout(std::time::Duration::from_secs(4), async {
+                loop {
+                    let row = observer.query_one(
                     "SELECT count(*) FROM pg_stat_activity a WHERE a.datname=current_database()
                      AND a.usename=current_user AND a.wait_event_type='Lock'
                      AND a.query LIKE '%observation_query_meta%'
                      AND (NOT $1 OR EXISTS(SELECT 1 FROM pg_locks l WHERE l.pid=a.pid
-                       AND l.relation='tier1_event'::regclass AND l.mode='RowExclusiveLock' AND l.granted))",
+                       AND l.relation='observation_query_relation'::regclass
+                       AND l.mode='RowExclusiveLock' AND l.granted))",
                     &[&require_event_write],
                 ).await.unwrap();
-                if row.get::<_, i64>(0) >= expected {
-                    break;
+                    if row.get::<_, i64>(0) >= expected {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-            }
-        }).await.expect("writers and eraser must reach the projection gate");
-    };
+            })
+            .await
+            .expect("writers and eraser must reach the projection gate");
+        };
     wait_for_lock(2, true).await;
     let invisible: i64 = observer
-        .query_one("SELECT count(*) FROM tier1_event WHERE workspace=$1", &[&W])
+        .query_one(
+            "SELECT (SELECT count(*) FROM tier1_event WHERE workspace=$1) +
+                (SELECT count(*) FROM observation_query_relation WHERE workspace=$1)",
+            &[&W],
+        )
         .await
         .unwrap()
         .get(0);

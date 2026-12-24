@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use tokio_postgres::Transaction;
 
 mod committed;
+mod publish;
 pub(crate) use committed::session_tombstones;
 
 pub(crate) async fn enabled(
@@ -116,11 +117,11 @@ pub(crate) async fn refresh(
     if requests.is_empty() {
         return Ok(());
     }
-    // Only the projection tail needs a single commit order: sessions, turns,
-    // quality, numeric generations and native graphs span multiple requests.
-    // NO KEY UPDATE is compatible with the other writers' deletion fences.
-    // Never upgrade to FOR UPDATE here, including in nested maintenance.
-    tx.query_one(&tx.prepare_cached("SELECT revision FROM observation_query_meta WHERE workspace=$1 AND control_epoch=$2 FOR NO KEY UPDATE").await?,&[&ws,&epoch]).await?;
+    // The deletion fence and sorted request/event locks already isolate raw
+    // history, billing, safe facts and relations. Delay the workspace row lock
+    // until we have to allocate request IDs or touch cross-request state.
+    let mut pending = publish::Batch::default();
+    let mut quality_changes = 0_i64;
     let mut memberships = Vec::new();
     let mut changed = false;
     'requests: for (request, late) in requests {
@@ -300,7 +301,9 @@ pub(crate) async fn refresh(
             serde_json::to_string(&facts).map_err(|_| crate::tier1::ReportError::DataLoss)?;
         let billed =
             serde_json::to_string(&billing).map_err(|_| crate::tier1::ReportError::DataLoss)?;
-        let relation=tx.query_opt("SELECT conflicted FROM observation_query_relation WHERE workspace=$1 AND control_epoch=$2 AND request_id=$3",&[&ws,&epoch,&request]).await?;
+        let relation = tx.query_opt(&tx.prepare_cached(
+            "SELECT conflicted FROM observation_query_relation WHERE workspace=$1 AND control_epoch=$2 AND request_id=$3"
+        ).await?, &[&ws, &epoch, &request]).await?;
         let linked = relation.as_ref().is_some_and(|r| !r.get::<_, bool>(0));
         let conflicted = relation.as_ref().is_some_and(|r| r.get::<_, bool>(0));
         let explicit = facts.iter().find_map(|f| match f.fact {
@@ -316,45 +319,38 @@ pub(crate) async fn refresh(
             conflicted,
         )
         .map_err(|_| crate::tier1::ReportError::DataLoss)?;
+        let mut prepared = publish::Request {
+            request,
+            session,
+            updated,
+            outcome,
+            model,
+            json,
+            value,
+            billed,
+            traffic,
+            finished_at_ms,
+            accepted_ordinal,
+            timeline_facts,
+            facts_completeness,
+            detail: None,
+        };
         if content_only {
-            tx.execute(
-                "UPDATE observation_query_request
-                 SET updated_at_ms=GREATEST(updated_at_ms,$4), outcome=$5, native_model=$6,
-                     summary=$7, valuation=$8, billing=$9, traffic_kind=$10,
-                     finished_at_ms=$11, accepted_ordinal=$12, timeline_facts=$13,
-                     facts_completeness=$14
-                 WHERE workspace=$1 AND control_epoch=$2 AND request_id=$3",
-                &[
-                    &ws,
-                    &epoch,
-                    &request,
-                    &updated,
-                    &outcome,
-                    &model,
-                    &json,
-                    &value,
-                    &billed,
-                    &traffic,
-                    &finished_at_ms,
-                    &accepted_ordinal,
-                    &timeline_facts,
-                    &facts_completeness,
-                ],
-            )
-            .await?;
-            tx.execute(
-                "UPDATE observation_query_legacy_session SET updated_at_ms=GREATEST(updated_at_ms,$4)
-                 WHERE workspace=$1 AND control_epoch=$2 AND session_id=$3",
-                &[&ws, &epoch, &session, &updated],
-            ).await?;
-            super::content_state::session_facts(tx, ws, epoch, &session)
-                .await
-                .map_err(|_| ReportError::DataLoss)?;
+            pending.push(tx, ws, epoch, prepared).await?;
             continue;
         }
-        let old_quality=tx.query_opt("SELECT quality FROM observation_query_request WHERE workspace=$1 AND control_epoch=$2 AND request_id=$3",&[&ws,&epoch,&request]).await?.and_then(|row|row.get::<_,Option<String>>(0)).map(|body|serde_json::from_str::<Vec<ExecutionFactEnvelopeV1>>(&body)).transpose().map_err(|_|crate::tier1::ReportError::DataLoss)?.unwrap_or_default();
+        let previous = tx.query_opt(&tx.prepare_cached(
+            "SELECT quality FROM observation_query_request WHERE workspace=$1 AND control_epoch=$2 AND request_id=$3"
+        ).await?, &[&ws, &epoch, &request]).await?;
+        let new_request = previous.is_none();
+        let old_quality = previous
+            .and_then(|row| row.get::<_, Option<String>>(0))
+            .map(|body| serde_json::from_str::<Vec<ExecutionFactEnvelopeV1>>(&body))
+            .transpose()
+            .map_err(|_| ReportError::DataLoss)?
+            .unwrap_or_default();
         if quality_effects(&old_quality)? != quality_effects(&facts)? {
-            tx.execute("UPDATE observation_query_meta SET quality_revision=quality_revision+1 WHERE workspace=$1 AND control_epoch=$2",&[&ws,&epoch]).await?;
+            quality_changes += 1;
         }
         memberships.extend(
             facts
@@ -369,8 +365,17 @@ pub(crate) async fn refresh(
                 })
                 .cloned(),
         );
-        for attempt in &billing {
-            tx.execute("INSERT INTO observation_query_attempt_model(workspace,control_epoch,request_id,model) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",&[&ws,&epoch,&request,&attempt.model]).await?;
+        if !billing.is_empty() {
+            let models = billing
+                .iter()
+                .map(|attempt| attempt.model.as_str())
+                .collect::<Vec<_>>();
+            let statement=tx.prepare_cached(
+                "INSERT INTO observation_query_attempt_model(workspace,control_epoch,request_id,model)
+                 SELECT $1,$2,$3,model FROM unnest($4::text[]) AS m(model) ON CONFLICT DO NOTHING"
+            ).await?;
+            tx.execute(&statement, &[&ws, &epoch, &request, &models])
+                .await?;
         }
         quality_members(tx, ws, epoch, &facts).await?;
         let plan = summary.routing_context.plan_id.clone();
@@ -411,7 +416,6 @@ pub(crate) async fn refresh(
                 .collect::<Vec<_>>(),
         )
         .map_err(|_| crate::tier1::ReportError::DataLoss)?;
-        let new_request:bool=!tx.query_one("SELECT EXISTS(SELECT 1 FROM observation_query_request WHERE workspace=$1 AND control_epoch=$2 AND request_id=$3)",&[&ws,&epoch,&request]).await?.get::<_,bool>(0);
         let correlation = serde_json::to_value(first.correlation.correlation_provenance)
             .map_err(|_| crate::tier1::ReportError::DataLoss)?
             .as_str()
@@ -423,22 +427,31 @@ pub(crate) async fn refresh(
             .ok_or(crate::tier1::ReportError::DataLoss)?
             .to_owned();
         let capture_policy = super::content_state::capture_policy(&facts);
-        tx.execute("INSERT INTO observation_query_request(workspace,control_epoch,request_id,session_id,started_at_ms,updated_at_ms,plan_id,outcome,native_model,summary,valuation,billing,quality,traffic_kind,correlation,session_scope,plan_revision,finished_at_ms,accepted_ordinal,timeline_facts,turn_id,receipt_id,receipt,facts_completeness,content_capture_enabled) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25) ON CONFLICT(workspace,control_epoch,request_id) DO UPDATE SET receipt_id=coalesce(observation_query_request.receipt_id,excluded.receipt_id),receipt=coalesce(observation_query_request.receipt,excluded.receipt),facts_completeness=excluded.facts_completeness,updated_at_ms=excluded.updated_at_ms,outcome=excluded.outcome,native_model=excluded.native_model,summary=excluded.summary,valuation=excluded.valuation,billing=excluded.billing,quality=excluded.quality,traffic_kind=excluded.traffic_kind,correlation=excluded.correlation,session_scope=excluded.session_scope,plan_revision=excluded.plan_revision,finished_at_ms=excluded.finished_at_ms,accepted_ordinal=excluded.accepted_ordinal,timeline_facts=excluded.timeline_facts,content_capture_enabled=coalesce(observation_query_request.content_capture_enabled,excluded.content_capture_enabled)",&[&ws,&epoch,&request,&session,&started,&updated,&plan,&outcome,&model,&json,&value,&billed,&quality,&traffic,&correlation,&session_scope,&plan_revision,&finished_at_ms,&accepted_ordinal,&timeline_facts,&turn_id,&receipt_id,&receipt_json,&facts_completeness,&capture_policy]).await?;
-        if let Some(row)=tx.query_opt("SELECT correlation FROM observation_query_legacy_session WHERE workspace=$1 AND control_epoch=$2 AND session_id=$3",&[&ws,&epoch,&session]).await?{let previous:String=row.get(0);if previous!="unproven"&&previous!=correlation{return Err(crate::tier1::ReportError::DataLoss)}}
-        tx.execute("INSERT INTO observation_query_legacy_session(workspace,control_epoch,session_id,agent_id,correlation,started_at_ms,updated_at_ms,facts_completeness,content_completeness) VALUES($1,$2,$3,'',$4,$5,$6,$7,'unknown') ON CONFLICT(workspace,control_epoch,session_id) DO UPDATE SET updated_at_ms=greatest(observation_query_legacy_session.updated_at_ms,excluded.updated_at_ms),correlation=CASE WHEN observation_query_legacy_session.correlation='unproven' THEN excluded.correlation ELSE observation_query_legacy_session.correlation END,content_completeness=CASE WHEN $8 THEN 'unknown' ELSE observation_query_legacy_session.content_completeness END,tombstone_reason=CASE WHEN $8 THEN NULL ELSE observation_query_legacy_session.tombstone_reason END",&[&ws,&epoch,&session,&correlation,&started,&updated,&facts_completeness,&new_request]).await?;
-        super::content_state::request(tx, ws, epoch, request)
-            .await
-            .map_err(|_| crate::tier1::ReportError::DataLoss)?;
-        super::content_state::session_facts(tx, ws, epoch, &session)
-            .await
-            .map_err(|_| crate::tier1::ReportError::DataLoss)?;
+        prepared.detail = Some(publish::Detail {
+            started,
+            plan,
+            quality,
+            correlation,
+            session_scope,
+            plan_revision,
+            turn_id,
+            receipt_id,
+            receipt_json,
+            capture_policy,
+            new_request,
+        });
+        pending.push(tx, ws, epoch, prepared).await?;
     }
     if !changed {
         return Ok(());
     }
+    pending.flush(tx, ws, epoch).await?;
+    // Merge owner witnesses in request order before ordering turn membership
+    // by delivery. Independent requests may refer to the same segment.
+    quality_owners(tx, ws, epoch, &memberships).await?;
     super::delivery::order(tx, ws, epoch, &mut memberships, true)
         .await
-        .map_err(|_| crate::tier1::ReportError::DataLoss)?;
+        .map_err(|_| ReportError::DataLoss)?;
     for fact in &memberships {
         super::turns::project(tx, ws, epoch, fact).await?;
     }
@@ -449,7 +462,12 @@ pub(crate) async fn refresh(
             Error::Corrupt => crate::tier1::ReportError::DataLoss,
             _ => crate::tier1::ReportError::Storage(PgError::Database),
         })?;
-    tx.execute("UPDATE observation_query_meta SET revision=revision+1 WHERE workspace=$1 AND control_epoch=$2",&[&ws,&epoch]).await?;
+    let revision = tx.prepare_cached(
+        "UPDATE observation_query_meta SET revision=revision+1,quality_revision=quality_revision+$3
+         WHERE workspace=$1 AND control_epoch=$2"
+    ).await?;
+    tx.execute(&revision, &[&ws, &epoch, &quality_changes])
+        .await?;
     Ok(())
 }
 
@@ -637,6 +655,17 @@ async fn quality_members(
         if let Some(segment) = segment {
             tx.execute("INSERT INTO observation_query_quality_member(workspace,control_epoch,segment_id,request_id) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",&[&ws,&epoch,&segment,&fact.correlation.request_id.as_str()]).await?;
         }
+    }
+    Ok(())
+}
+
+async fn quality_owners(
+    tx: &Transaction<'_>,
+    ws: &str,
+    epoch: &str,
+    facts: &[ExecutionFactEnvelopeV1],
+) -> Result<(), ReportError> {
+    for fact in facts {
         if let ExecutionFactV1::AgentTurnFinished {
             segment_id,
             ordinal,
