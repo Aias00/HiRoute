@@ -27,11 +27,8 @@ type HmacSha256 = Hmac<Sha256>;
 mod shared;
 pub(crate) use shared::SharedHistoryLease;
 
-#[path = "store/recovery.rs"]
-mod recovery;
 #[path = "store/shared_codec.rs"]
 mod shared_codec;
-use recovery::{MainRecoveryDecision, RecoveredPredecessor, RecoverySource};
 pub(crate) use shared_codec::OwnedScopeSnapshot;
 #[path = "store/gap.rs"]
 mod gap;
@@ -98,9 +95,6 @@ struct SessionEntry {
     checkpoint: TranscriptCheckpoint,
     response_boundary: Option<super::boundary::BoundaryEvidence>,
     delivery_confirmed: bool,
-    // Request-local association proof is never persisted as a hop-delivery fact.
-    #[serde(skip)]
-    recovered_predecessor: Option<Box<RecoveredPredecessor>>,
     #[serde(with = "shared_codec::optional_arc")]
     tool_batch: Option<Arc<DeliveredToolBatch>>,
     #[serde(skip)]
@@ -122,6 +116,18 @@ struct SessionEntry {
 }
 
 impl SessionEntry {
+    pub(super) fn association_boundary(&self) -> Option<super::boundary::BoundaryEvidence> {
+        self.response_boundary
+    }
+
+    pub(super) fn association_tools(&self) -> Option<&DeliveredToolBatch> {
+        self.tool_batch.as_deref()
+    }
+
+    pub(super) fn confirmed_hop(&self) -> bool {
+        self.delivery_confirmed
+    }
+
     fn idle_age(&self, now: Instant) -> Duration {
         self.imported_idle_age
             .saturating_add(now.saturating_duration_since(self.last_access))
@@ -618,7 +624,6 @@ impl AgentTurnHistoryStore {
                 checkpoint,
                 response_boundary: None,
                 delivery_confirmed: false,
-                recovered_predecessor: None,
                 tool_batch: None,
                 pending_tool_handoff: None,
                 branch_cursor: analyzed.branch_cursor,
@@ -811,7 +816,6 @@ impl AgentTurnHistoryStore {
                 entry.active.output.next_step();
                 entry.active.boundary =
                     super::boundary::BoundaryCapture::with_mode(&analyzed.fingerprint_mode);
-                entry.recovered_predecessor = None;
                 entry.response_boundary = None;
                 entry.delivery_confirmed = false;
                 entry.tool_batch = None;
@@ -955,7 +959,6 @@ impl AgentTurnHistoryStore {
                 entry.current_segment = None;
             }
             entry.branch_cursor = analyzed.branch_cursor;
-            entry.recovered_predecessor = None;
             entry.response_boundary = None;
             entry.tool_batch = None;
             entry.active = ActiveTurn {
@@ -1309,7 +1312,6 @@ impl AgentTurnHistoryStore {
             } else {
                 AgentTurnStatus::Unknown
             };
-            entry.recovered_predecessor = None;
             entry.delivery_confirmed = downstream_delivered;
             // Stage scoring can stay partial while this newly captured request
             // independently establishes its exact accepted response boundary.

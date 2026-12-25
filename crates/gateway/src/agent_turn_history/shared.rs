@@ -7,14 +7,6 @@ use crate::shared_redis::{
 };
 use crate::shared_state::{SessionFamily, SessionKeys};
 use sha2::Digest;
-
-#[path = "shared/delivery.rs"]
-mod delivery;
-#[path = "shared/prepared.rs"]
-mod prepared;
-#[path = "shared/takeover.rs"]
-mod takeover;
-
 use std::sync::LazyLock;
 
 static READ_SCRIPT: LazyLock<RedisScript> =
@@ -67,9 +59,6 @@ pub(crate) struct SharedHistoryLease {
     gap: String,
     settled: bool,
     active: bool,
-    prepared: Option<prepared::LocalPrepared>,
-    takeover: Option<takeover::PendingTakeover>,
-    takeover_gap: bool,
 }
 
 impl AgentTurnHistoryStore {
@@ -150,15 +139,12 @@ impl AgentTurnHistoryStore {
             gap: String::new(),
             settled: false,
             active: false,
-            prepared: None,
-            takeover: None,
-            takeover_gap: false,
         };
         let started = Instant::now();
-        let read = lease.read_takeover(execution).await;
+        let read = lease.read(execution).await;
         if read.is_ok() {
             // A positive Redis reply supersedes any stale offline mirror,
-            // including unreadable main or prepared content and deletion.
+            // including unreadable content and deletion.
             lease.slots.0[slot].lock().mirror = None;
         }
         match read {
@@ -183,7 +169,7 @@ impl AgentTurnHistoryStore {
                     .saturating_add(started.elapsed());
                 self.install_shared_scope(snapshot, elapsed, Instant::now())
                     .ok()?;
-                if !gap.is_empty() || lease.takeover_gap {
+                if !gap.is_empty() {
                     self.note_capture_gap(scope);
                 }
                 lease.gap = gap;
@@ -195,9 +181,7 @@ impl AgentTurnHistoryStore {
             }
             Ok(Read::Missing { gap, .. }) => {
                 // Expiry/recreation cannot resurrect a previous local tuple or branch.
-                if lease.takeover.is_none() {
-                    self.discard_shared_scope(scope)?;
-                }
+                self.discard_shared_scope(scope)?;
                 lease.epoch = nonce()?;
                 lease.gap = gap;
             }
@@ -243,7 +227,7 @@ impl AgentTurnHistoryStore {
 
 impl SharedHistoryLease {
     pub(crate) fn has_gap(&self) -> bool {
-        !self.gap.is_empty() || self.takeover_gap
+        !self.gap.is_empty()
     }
     /// Offline reuse needs this request's full accepted-response/tool proof, as well as
     /// the original trusted TTL. Mere session identity or a cached decision is insufficient.

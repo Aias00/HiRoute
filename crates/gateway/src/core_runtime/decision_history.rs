@@ -157,7 +157,7 @@ impl super::local_mirrors::RequestRuntime<'_> {
             },
         };
         let gap_key = key.clone();
-        let mut shared_history = if !self.shared_mirrors_enabled() {
+        let shared_history = if !self.shared_mirrors_enabled() {
             None
         } else if let Some(redis) = self.ports.shared_redis.as_ref() {
             let Some(identity) = observation.shared_identity() else {
@@ -194,17 +194,13 @@ impl super::local_mirrors::RequestRuntime<'_> {
         let user_origin_unverified = capture.origin_unverified;
         let uncaptured_native_prefix = capture.missing_prefix;
         let begin = async {
-            let mut analyzed = if let Some(lease) = shared_history.as_ref() {
-                lease.prepare_takeover_input(request, replay, retry_setup, &fingerprint_mode)?
-            } else {
-                self.agent_turn_history().prepare_scoped_request_with_mode(
-                    &key,
-                    request,
-                    replay,
-                    retry_setup,
-                    &fingerprint_mode,
-                )?
-            };
+            let mut analyzed = self.agent_turn_history().prepare_scoped_request_with_mode(
+                &key,
+                request,
+                replay,
+                retry_setup,
+                &fingerprint_mode,
+            )?;
             analyzed.set_branch_cursor(capture.branch_cursor.0, capture.branch_cursor.1);
             if current_input_unavailable {
                 let Some(CurrentInputPosition::Event(index)) = current_input_position else {
@@ -230,9 +226,6 @@ impl super::local_mirrors::RequestRuntime<'_> {
                 native_turn,
                 reselect_on_user_message: true,
             };
-            if let Some(lease) = shared_history.as_mut() {
-                lease.resolve_predecessor(&mut analyzed, &inputs)?;
-            }
             if shared_history
                 .as_ref()
                 .is_some_and(|lease| !lease.permits(&analyzed, &inputs))

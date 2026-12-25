@@ -128,38 +128,6 @@ impl AgentTurnHistoryStore {
         Ok(snapshot)
     }
 
-    /// Freeze pending response evidence separately; it is never accepted-output state.
-    pub(super) fn capture_prepared_scope(
-        &self,
-        scope: &AgentTurnHistoryKey,
-        ticket: &AgentTurnTicket,
-        now: Instant,
-    ) -> Result<PreparedScopeSource, AgentTurnHistoryError> {
-        let inner = self.inner.lock();
-        let entry = inner
-            .entries
-            .get(&ticket.key)
-            .ok_or(AgentTurnHistoryError::TurnContextUnavailable)?;
-        if &entry.scope != scope
-            || entry.entry_token != ticket.entry_token
-            || entry.revision != ticket.revision
-            || entry.active.agent_turn_id != ticket.agent_turn_id
-            || entry.pending_request.map(|pending| pending.token) != Some(ticket.request_token)
-        {
-            return Err(AgentTurnHistoryError::TurnContextUnavailable);
-        }
-        let snapshot = freeze_scope(&inner, scope, self.idle_ttl, now);
-        snapshot.validate()?;
-        Ok(PreparedScopeSource {
-            snapshot,
-            // Scoring gaps do not erase this request's independently captured
-            // boundary. Its own unavailable state rejects a current capture gap.
-            boundary: Some(entry.active.boundary.clone()),
-            handoff: entry.pending_tool_handoff.clone(),
-            branch_id: entry.branch_id.clone(),
-        })
-    }
-
     /// The coordinator supplies trusted elapsed server time; never deserialize Instant.
     pub(crate) fn install_shared_scope(
         &self,
@@ -254,13 +222,6 @@ impl AgentTurnHistoryStore {
         inner.note_peak();
         Ok(())
     }
-}
-
-pub(super) struct PreparedScopeSource {
-    pub(super) snapshot: OwnedScopeSnapshot,
-    pub(super) boundary: Option<crate::agent_turn_history::boundary::BoundaryCapture>,
-    pub(super) handoff: Option<Arc<ToolDeliveryHandoff>>,
-    pub(super) branch_id: String,
 }
 
 fn freeze_scope(

@@ -464,7 +464,6 @@ fn encode_accepted_event_inner(
         ProviderAcceptedEvent::Terminal {
             body, provenance, ..
         } => {
-            adapters::prepare_terminal_output();
             let body = readiness.terminal_body.take().or(body);
             let output = body
                 .map(|bytes| {
@@ -514,7 +513,6 @@ fn encode_accepted_event_inner(
         PrecommitEvent::EndStream
             if readiness.decoder.is_none() && readiness.projector.is_none() =>
         {
-            adapters::prepare_terminal_output();
             Ok(Some(AcceptedBodyFrame {
                 output: None,
                 end_stream: true,
@@ -586,9 +584,6 @@ pub(super) fn take_accepted_prefix(
         return None;
     }
     if let Some(bytes) = readiness.prefix.pop_front() {
-        if !readiness.streaming || readiness.prefix_terminal_chunks.is_some() {
-            adapters::prepare_terminal_output();
-        }
         let end_stream = readiness
             .prefix_terminal_chunks
             .as_mut()

@@ -257,7 +257,6 @@
     "hiroute.gateway-operational-target/v1",
     "hiroute.gateway-publication/v2",
     "hiroute.gateway-publication/v3",
-    "hiroute.gateway.agent-history-prepared/v1",
     "hiroute.gateway.agent-history-state/v1",
     "hiroute.gateway.agent-plan-semantics/v1",
     "hiroute.gateway.credential-leases/v1",

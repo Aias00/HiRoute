@@ -162,7 +162,7 @@ mod tests {
     fn prepared_envelope_authenticates_its_exact_sibling_address() {
         let cipher = ContentCipher::from_bytes(&[7; 32]).unwrap();
         let key = "tenant:session:a:history:branch:prepared";
-        let payload = br#"{"schema_version":"hiroute.gateway.agent-history-prepared/v1"}"#;
+        let payload = br#"{"schema_version":"hiroute.gateway.agent-history-state/v1"}"#;
         let sealed = cipher.seal(key, payload.to_vec()).unwrap();
         assert_eq!(cipher.open(key, sealed.clone()).unwrap(), payload);
         for wrong in [

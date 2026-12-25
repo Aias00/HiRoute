@@ -534,10 +534,6 @@ impl BoundaryEvidence {
             && self.visible == incoming.visible
     }
 
-    pub(super) fn modeled_chat_replay(self, incoming: Self) -> bool {
-        !incoming.contextual && self.matches_chat_fields(incoming)
-    }
-
     /// Some(false) is exact agreement; Some(true) is contextual association.
     /// Encoding compatibility keeps reasoning intact; omission remains directional.
     pub(crate) fn matches(self, incoming: Self) -> Option<bool> {

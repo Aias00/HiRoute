@@ -17,7 +17,7 @@ use std::{future::Future, pin::Pin};
 use async_trait::async_trait;
 use bytes::Bytes;
 use pingora_core::apps::{
-    HttpPersistentSettings, HttpServerApp, HttpServerOptions, ReusedHttpStream, ServerApp,
+    HttpPersistentSettings, HttpServerApp, HttpServerOptions, ReusedHttpStream,
 };
 use pingora_core::listeners::ALPN;
 use pingora_core::protocols::http::ServerSession;
@@ -45,7 +45,7 @@ use crate::runtime::attempt::{
 };
 use crate::transport::{
     GatewayLifecycle, GatewayRequestHead, GatewayResponseHead, GatewaySession, HttpProtocol,
-    ResponseWriteCompletion, SessionReuse, TransportError,
+    SessionReuse, TransportError,
 };
 
 pub const PINNED_PINGORA_REVISION: &str = "050869a971214465a3f6c85a80b3beb510af0e07";
@@ -53,8 +53,6 @@ const SHUTDOWN_REQUEST_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 const UPSTREAM_READER_MAILBOX_CAPACITY: usize = 1;
 
 mod client;
-mod completion_io;
-mod completion_witness;
 mod connector;
 mod proxy;
 mod server;

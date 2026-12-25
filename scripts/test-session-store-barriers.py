@@ -109,9 +109,6 @@ class SessionStoreScripts(unittest.TestCase):
             ((GATEWAY / "agent_turn_history/shared/cas.lua").read_text(),
              "{'state','index','barrier','gap'}",
              "{'op','workspace','control','1',string.rep('a',32),'0','1','payload',string.rep('a',64),'3600000','64','100000001','0','branch',''}", 'deleted'),
-            ((GATEWAY / "agent_turn_history/shared/prepared.lua").read_text(),
-             "{'state','index','barrier','gap','prepared'}",
-             "{'op','workspace','control','1',string.rep('a',32),'0','branch','request','payload',string.rep('a',64),'3600000','100000001',''}", 'deleted'),
         ]
         for name in ("read", "write", "prepare"):
             cases.append(((GATEWAY / f"responses_reasoning/{name}.lua").read_text(),
@@ -135,7 +132,7 @@ local prefix='workspace:session:realm:'
 local current,old=prefix..'current:',prefix..'previous:'
 local digest=string.rep('a',64)
 local members={current..'ah:'..digest,current..'ah:'..digest..':gap',
-    current..'ah:'..digest..':prepared',current..'hold:'..digest..':'..digest,
+    current..'hold:'..digest..':'..digest,
     old..'reasoning:'..digest,old..'reasoning:'..digest..':lru',
     old..'reasoning:'..digest..':operations',old..'reasoning:'..digest..':expiry',
     old..'reasoning:'..digest..':prepared'}

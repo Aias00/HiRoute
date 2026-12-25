@@ -102,8 +102,6 @@ async fn production_response_sink_keeps_only_the_tool_unit_accepted_before_reset
         accepted: Vec::new(),
     };
     let mut session = ReplayBodySession {
-        response_deadline: Instant::now() + std::time::Duration::from_secs(5),
-        shared_history: None,
         inner: &mut downstream,
         request_head: request_head(),
         request_body: None,
@@ -194,8 +192,6 @@ async fn native_reasoning_history_is_data_even_without_prior_delivery() {
         accepted: Vec::new(),
     };
     let mut session = ReplayBodySession {
-        response_deadline: Instant::now() + std::time::Duration::from_secs(5),
-        shared_history: None,
         inner: &mut downstream,
         request_head: request_head(),
         request_body: None,
@@ -291,8 +287,6 @@ async fn replay_body_reader_uses_bounded_credit_under_retained_request_pressure(
             accepted: Vec::new(),
         };
         let mut session = ReplayBodySession {
-            response_deadline: Instant::now() + std::time::Duration::from_secs(5),
-            shared_history: None,
             inner: &mut downstream,
             request_head: request_head(),
             request_body: Some(reader),

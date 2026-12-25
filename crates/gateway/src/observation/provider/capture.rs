@@ -72,11 +72,6 @@ pub(super) struct PreparedNativeCapture {
 }
 
 enum CaptureJob {
-    Preview {
-        id: u64,
-        next: bytes::Bytes,
-        reply: tokio::sync::oneshot::Sender<Option<PreparedCanonicalOutput>>,
-    },
     Begin {
         id: u64,
         request: RequestObservation,
@@ -106,22 +101,6 @@ enum CaptureJob {
         reservation: CaptureReservation,
     },
     Wake,
-}
-
-pub(crate) struct PreparedCanonicalOutput {
-    pub(crate) events: Vec<crate::server::core_runtime::model_ir::ModelStreamEventV1>,
-    _reservation: CaptureReservation,
-}
-
-impl PreparedCanonicalOutput {
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        Vec<crate::server::core_runtime::model_ir::ModelStreamEventV1>,
-        CaptureReservation,
-    ) {
-        (self.events, self._reservation)
-    }
 }
 
 enum CapturedNativeEvent {
@@ -476,7 +455,6 @@ fn job_id(job: &CaptureJob) -> Option<u64> {
         CaptureJob::Begin { id, .. }
         | CaptureJob::Native { id, .. }
         | CaptureJob::Accepted { id, .. } => Some(*id),
-        CaptureJob::Preview { .. } => None,
         CaptureJob::Wake => None,
     }
 }
@@ -487,16 +465,6 @@ fn process_job(
     budget: &StreamBudget,
 ) {
     match job {
-        CaptureJob::Preview { id, next, reply } => {
-            if reply.is_closed() {
-                return;
-            }
-            let output = states
-                .get(&id)
-                .filter(|state| !state.status.failed.load(Ordering::Acquire))
-                .and_then(|state| state.tracker.preview_output(&next));
-            let _ = reply.send(output);
-        }
         CaptureJob::Begin {
             id,
             request,
@@ -654,33 +622,6 @@ fn abort_capture(request: &RequestObservation, attempt: &AttemptObservation, rea
 }
 
 impl RequestObservation {
-    pub(crate) fn agent_turn_hop_unconfirmed(&self) {
-        if let Some((store, ticket)) = self.inner.agent_turn_output.get() {
-            store.mark_output_partial(ticket);
-        }
-    }
-    pub(crate) async fn prepare_agent_turn_output(
-        &self,
-        next: bytes::Bytes,
-        scope: &crate::ports::ExecutionScope,
-    ) -> Option<PreparedCanonicalOutput> {
-        let capture = self.response_capture()?;
-        if capture.failure_reason().is_some() {
-            return None;
-        }
-        let (reply, received) = tokio::sync::oneshot::channel();
-        capture
-            .shared
-            .sender
-            .try_send(Box::new(CaptureJob::Preview {
-                id: capture.id,
-                next,
-                reply,
-            }))
-            .ok()?;
-        scope.run(received).await.ok()?.ok()?
-    }
-
     pub(in crate::server::core_runtime::observation) fn begin_response_capture(
         &self,
         stable_binding_id: &str,

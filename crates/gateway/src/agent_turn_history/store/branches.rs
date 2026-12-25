@@ -26,7 +26,6 @@ impl From<HistoryRelation> for hiroute_domain::HistoryRelationV1 {
 }
 
 pub(super) struct BranchAdmission {
-    recovered_source: Option<RecoverySource>,
     proven_predecessor_message_count: Option<usize>,
     capture_input_start: Option<usize>,
     capture_turn_anchor: Option<String>,
@@ -418,12 +417,6 @@ impl AgentTurnHistoryStore {
         });
         let projected = tool_continuation || selected.is_some_and(|c| c.7) && !ambiguous;
         let selected_entry = selected.and_then(|c| inner.entries.get(&c.0));
-        let recovered_source = selected_entry.and_then(|entry| {
-            entry
-                .recovered_predecessor
-                .as_ref()
-                .map(|proof| proof.source)
-        });
         // Old internal callers without measured anchors retain their explicit
         // continuity contract. Production always supplies measured evidence.
         let legacy_exact = !analyzed.measured
@@ -608,7 +601,6 @@ impl AgentTurnHistoryStore {
             inputs.history_continuity = HistoryContinuity::NoCheckpoint;
         }
         Ok(BranchAdmission {
-            recovered_source,
             proven_predecessor_message_count,
             capture_input_start,
             capture_turn_anchor,
@@ -694,13 +686,9 @@ impl AgentTurnHistoryStore {
             entry.checkpoint.capture_turn_anchor = anchor.clone();
             ticket.capture_turn_anchor = anchor;
         }
-        ticket.proven_predecessor_message_count = selection
-            .proven_predecessor_message_count
-            .filter(|_| selection.recovered_source.is_none());
-        ticket.allow_affinity = !selection.projected
-            && !selection.chat_callback
-            && !selection.retry
-            && selection.recovered_source.is_none();
+        ticket.proven_predecessor_message_count = selection.proven_predecessor_message_count;
+        ticket.allow_affinity =
+            !selection.projected && !selection.chat_callback && !selection.retry;
         if !selection.forked || selection.seed.is_empty() {
             let old = entry.accounted_bytes;
             entry.accounted_bytes = entry_bytes(&selection.key, entry);

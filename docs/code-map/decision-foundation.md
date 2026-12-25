@@ -198,15 +198,7 @@ shared proof cannot be obtained by serializing or rehashing Local evidence.
 cover spill/inline equivalence, generation isolation and refusal of partial proof.
 The [identity contract](../gateway-shared-identity.md#canonical-shared-fingerprints-t25-primitive)
 keeps Store validity, migration and recovery authority outside the hash primitive.
-The [shared takeover reader](../../crates/gateway/src/agent_turn_history/shared/takeover.rs)
-combines the latest prepared/delivered candidate with independently verified next
-input. Its [association owner](../../crates/gateway/src/agent_turn_history/store/recovery.rs)
-keeps client proof separate from local-hop delivery, preserves original business
-identities and leaves uncaptured scoring/provider facts partial. See the
-[shared-state contract](../gateway-enterprise-state.md#prepared-delivered-and-deletion-completion).
-[Chat callback tests](../../crates/gateway/src/agent_turn_history/store/recovery_chat_tests.rs)
-cover a completed main request followed by its exact assistant response and all
-function results. The [batch check](../../crates/gateway/src/agent_turn_history/tool_continuation.rs)
+The [batch check](../../crates/gateway/src/agent_turn_history/tool_continuation.rs)
 matches result IDs before admission and grants no independent delivery proof.
 The [native Responses tool handoff](../../crates/gateway/src/agent_turn_history/tool_continuation.rs)
 uses the accepted downstream write to release routing before optional capture.

@@ -353,7 +353,6 @@ impl StoreInner {
         entry.history_partial = true;
         entry.current_segment = None;
         entry.referenced_segment = None;
-        entry.recovered_predecessor = None;
         entry.active.boundary.invalidate();
         entry.response_boundary = None;
         entry.tool_batch = None;
@@ -461,10 +460,6 @@ pub(super) fn entry_bytes(key: &AgentTurnHistoryKey, entry: &SessionEntry) -> us
             .map_or(0, String::capacity)
         + entry.active.boundary.bytes()
         + entry.tool_batch.as_deref().map_or(0, DeliveredToolBatch::retained_bytes)
-        + entry.recovered_predecessor.as_ref().map_or(0, |_| size_of::<RecoveredPredecessor>())
-        + entry.recovered_predecessor.as_ref().and_then(|proof| proof.tools.as_ref())
-            .filter(|batch|entry.tool_batch.as_ref().is_none_or(|retained| !Arc::ptr_eq(batch,retained)))
-            .map_or(0,|batch|batch.retained_bytes())
         + entry.pending_tool_handoff.as_ref().map_or(0, |_| ToolDeliveryHandoff::INDEX_BYTES)
         + entry.current_segment.as_ref().map_or(0, segment_bytes)
         + entry.referenced_segment.as_ref().map_or(0, segment_bytes)

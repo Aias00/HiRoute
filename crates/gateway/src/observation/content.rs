@@ -605,9 +605,6 @@ pub struct AcceptedResponseCapture {
 }
 
 impl AcceptedResponseCapture {
-    pub(crate) fn request(&self) -> &RequestObservation {
-        &self.request
-    }
     pub fn new(request: RequestObservation) -> Self {
         Self {
             request,

@@ -1669,18 +1669,6 @@ impl local_mirrors::RequestRuntime<'_> {
                 route_context,
             }));
             let mut core_session = Box::new(ReplayBodySession {
-                response_deadline: admission.overall_deadline,
-                shared_history: agent_turn_guard.as_mut().and_then(|guard| {
-                    guard
-                        .shared_history
-                        .take()
-                        .map(|lease| PreparedHistoryWrite {
-                            lease,
-                            ticket: guard.ticket().clone(),
-                            attempted: false,
-                            deadline: admission.overall_deadline,
-                        })
-                }),
                 inner: session,
                 request_head,
                 request_body: Some(replay_reader),
@@ -1717,11 +1705,6 @@ impl local_mirrors::RequestRuntime<'_> {
             }
             let response_started = core_session.response_started;
             let downstream_delivered = core_session.response_completed;
-            if let Some(prepared) = core_session.shared_history.take()
-                && let Some(guard) = agent_turn_guard.as_mut()
-            {
-                guard.shared_history = Some(prepared.lease);
-            }
             drop(core_session);
             let runtime_state_authority_failed =
                 !response_started && runtime_state_authority.failed();
@@ -2081,8 +2064,6 @@ impl Drop for AgentTurnRequestGuard {
 }
 
 struct ReplayBodySession<'a> {
-    response_deadline: Instant,
-    shared_history: Option<PreparedHistoryWrite>,
     inner: &'a mut dyn GatewaySession,
     request_head: GatewayRequestHead,
     request_body: Option<ReplayReader>,
@@ -2092,13 +2073,6 @@ struct ReplayBodySession<'a> {
     response_completed: bool,
     runtime_state_authority: crate::runtime::RuntimeStateAuthoritySignal,
     continuation_scanner: adapters::AcceptedResponseDeliveryScanner,
-}
-
-struct PreparedHistoryWrite {
-    lease: crate::agent_turn_history::SharedHistoryLease,
-    ticket: AgentTurnTicket,
-    attempted: bool,
-    deadline: Instant,
 }
 
 #[async_trait]
@@ -2171,33 +2145,6 @@ impl GatewaySession for ReplayBodySession<'_> {
         body: Bytes,
         end_stream: bool,
     ) -> Result<(), TransportError> {
-        if self.continuation_scanner.take_terminal_preparation()
-            && let Some(prepared) = self.shared_history.as_mut()
-            && !prepared.attempted
-        {
-            prepared.attempted = true;
-            let scope = crate::ports::ExecutionScope::new(
-                (Instant::now() + std::time::Duration::from_millis(200)).min(prepared.deadline),
-                self.inner.cancellation_token().child_token(),
-            );
-            if let Some(output) = self
-                .response_capture
-                .request()
-                .prepare_agent_turn_output(body.clone(), &scope)
-                .await
-            {
-                let request_id = self
-                    .response_capture
-                    .request()
-                    .metadata()
-                    .request_id
-                    .clone();
-                prepared
-                    .lease
-                    .prepare(&prepared.ticket, &request_id, output.into_parts(), &scope)
-                    .await;
-            }
-        }
         let captured = body.clone();
         let reasoning = match end_stream.then(adapters::take_reasoning_delivery).flatten() {
             Some(delivery) => Some(delivery.register().await),
@@ -2215,29 +2162,11 @@ impl GatewaySession for ReplayBodySession<'_> {
             self.inner.write_response_body(body, end_stream),
         )
         .await?;
-        let completion = if end_stream {
-            let cancellation = self.inner.cancellation_token();
-            tokio::select! {
-                // A completed fact survives a later disconnect/deadline. The
-                // transport future only reads its existing local write receipt.
-                biased;
-                proof = self.inner.response_write_completion() => proof.ok().flatten(),
-                _ = tokio::time::sleep_until(self.response_deadline.into()) => None,
-                _ = cancellation.cancelled() => None,
-            }
-        } else {
-            None
-        };
-        if let Some(boundary) = completion {
+        if end_stream {
             self.response_completed = true;
             adapters::confirm_tool_handoff();
-            if let Some(prepared) = self.shared_history.as_mut() {
-                prepared.lease.confirm_prepared_delivery(boundary);
-            }
-        } else if end_stream {
-            self.response_capture.request().agent_turn_hop_unconfirmed();
         }
-        if let Some(delivery) = reasoning.filter(|_| completion.is_some()) {
+        if let Some(delivery) = reasoning {
             #[cfg(all(unix, debug_assertions, feature = "e2e-test-control"))]
             if let Some(path) = super::test_control::observation_marker("reasoning-delivery.pause")
             {

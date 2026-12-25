@@ -234,7 +234,6 @@ async fn rendered_nonstream_body_prepares_before_first_prefix_chunk_not_empty_eo
         semantic_terminal: Some(SemanticTerminalOutcome::Complete),
     };
     let active = adapters::ActiveResponseDelivery::new(IngressProtocol::Responses, budget);
-    let scanner = active.scanner();
     adapters::with_active_response_delivery(active, async {
         let first = take_accepted_prefix(&mut readiness).unwrap();
         let frame = encode_accepted_event(&mut readiness, first)
@@ -243,10 +242,6 @@ async fn rendered_nonstream_body_prepares_before_first_prefix_chunk_not_empty_eo
         assert!(
             !frame.end_stream,
             "first JSON chunk precedes the separate EOS"
-        );
-        assert!(
-            scanner.take_terminal_preparation(),
-            "prepared must start before any terminal JSON body bytes"
         );
         let output = frame.output.unwrap();
         assert!(wire.starts_with(output.bytes.bytes()));
