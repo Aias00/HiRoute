@@ -20,9 +20,6 @@ CREATE TABLE IF NOT EXISTS tier1_event (
     UNIQUE (stream_id, event_id)
 );
 CREATE INDEX IF NOT EXISTS tier1_event_request ON tier1_event (request_id, stream_id);
-ALTER TABLE tier1_event ADD COLUMN IF NOT EXISTS workspace text;
-ALTER TABLE tier1_event ADD COLUMN IF NOT EXISTS control_epoch text;
-ALTER TABLE tier1_event ADD COLUMN IF NOT EXISTS stream integer;
 CREATE UNIQUE INDEX IF NOT EXISTS tier1_event_direct_idempotency
     ON tier1_event (workspace, control_epoch, stream, event_id)
     WHERE workspace IS NOT NULL;

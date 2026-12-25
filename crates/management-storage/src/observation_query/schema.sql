@@ -7,6 +7,8 @@ CREATE TABLE IF NOT EXISTS observation_query_authority (
 CREATE TABLE IF NOT EXISTS observation_query_meta (
  workspace text NOT NULL, control_epoch text NOT NULL,
  revision bigint NOT NULL DEFAULT 0, visibility bigint NOT NULL DEFAULT 0, quality_revision bigint NOT NULL DEFAULT 0,
+ relation_revision bigint NOT NULL DEFAULT 0 CHECK (relation_revision >= 0),
+ numeric_revision bigint NOT NULL DEFAULT 0 CHECK (numeric_revision >= 0),
  PRIMARY KEY(workspace,control_epoch)
 );
 CREATE TABLE IF NOT EXISTS observation_query_request (
@@ -16,10 +18,10 @@ CREATE TABLE IF NOT EXISTS observation_query_request (
  plan_id text, plan_revision bigint, finished_at_ms bigint, accepted_ordinal integer, outcome text, native_model text, agent_id text NOT NULL DEFAULT '',
  summary text NOT NULL, valuation text, billing text, quality text, timeline_facts text,
  traffic_kind text NOT NULL DEFAULT 'unknown', correlation text NOT NULL DEFAULT 'unproven', session_scope text NOT NULL DEFAULT 'request_scoped',
+ -- NULL preserves the meaning of pre-marker execution facts and projections.
+ content_capture_enabled boolean,
  PRIMARY KEY(workspace,control_epoch,request_id)
 );
--- NULL preserves the meaning of pre-marker execution facts and projections.
-ALTER TABLE observation_query_request ADD COLUMN IF NOT EXISTS content_capture_enabled boolean;
 CREATE INDEX IF NOT EXISTS observation_query_time ON observation_query_request(workspace,control_epoch,started_at_ms,request_id);
 CREATE INDEX IF NOT EXISTS observation_query_session ON observation_query_request(workspace,control_epoch,session_id,started_at_ms,request_id);
 CREATE INDEX IF NOT EXISTS observation_query_plan ON observation_query_request(workspace,control_epoch,plan_id,started_at_ms);

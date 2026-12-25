@@ -59,32 +59,15 @@ impl PgPool {
         let count:i64=tx.query_one("SELECT count(*)::bigint FROM unnest($1::text[]) AS t(name) WHERE to_regclass(name) IS NOT NULL",&[&names]).await.map_err(PgError::database)?.try_get(0).map_err(|_|PgError::Schema)?;
         let schema = format!("\"{}\"", self.config.schema);
         if count == 0 {
-            tx.batch_execute(&include_str!("schema.sql").replace("{schema}", &schema))
-                .await
-                .map_err(PgError::database)?;
+            let ddl = include_str!("schema.sql")
+                .replace("{schema}", &schema)
+                .replace("{default_body_kib}", &DEFAULT_BODY_KIB.to_string())
+                .replace("{max_body_kib}", &MAX_BODY_KIB.to_string());
+            tx.batch_execute(&ddl).await.map_err(PgError::database)?;
         } else {
             require(&tx, &self.config.schema).await?;
         }
-        // An enable belongs to the epoch in which an operator authorized it.
-        // Restored workspaces transition to a new epoch and start with capture off.
-        tx.batch_execute(&format!(
-            "ALTER TABLE {schema}.gateway_sync_workspaces
-             ADD COLUMN IF NOT EXISTS content_capture_epoch text,
-             ADD COLUMN IF NOT EXISTS content_capture_revision bigint NOT NULL DEFAULT 0
-                 CHECK (content_capture_revision >= 0),
-             ADD COLUMN IF NOT EXISTS upstream_capture_epoch text,
-             ADD COLUMN IF NOT EXISTS upstream_capture_revision bigint NOT NULL DEFAULT 0
-                 CHECK (upstream_capture_revision >= 0),
-             ADD COLUMN IF NOT EXISTS upstream_capture_request_kib integer NOT NULL DEFAULT {DEFAULT_BODY_KIB}
-                 CHECK (upstream_capture_request_kib BETWEEN {DEFAULT_BODY_KIB} AND {MAX_BODY_KIB}),
-             ADD COLUMN IF NOT EXISTS upstream_capture_response_kib integer NOT NULL DEFAULT {DEFAULT_BODY_KIB}
-                 CHECK (upstream_capture_response_kib BETWEEN {DEFAULT_BODY_KIB} AND {MAX_BODY_KIB})"
-        ))
-        .await
-        .map_err(PgError::database)?;
         self.install_provider_secrets_in(&tx, runtime_role).await?;
-        tx.batch_execute(&format!("CREATE INDEX IF NOT EXISTS gateway_budget_read_periods ON {schema}.gateway_budget_periods(workspace_id,budget_id,budget_epoch DESC)"))
-            .await.map_err(PgError::database)?;
         crate::quota_provision::read_install::install_reader(
             &tx,
             &self.config.schema,

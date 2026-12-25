@@ -15,6 +15,14 @@ CREATE TABLE {schema}.gateway_sync_workspaces (
  active_bundle_revision numeric(20,0), current_key_epoch numeric(20,0) NOT NULL DEFAULT 1 CHECK(current_key_epoch>0),
  previous_key_epoch numeric(20,0), previous_read_until_ms bigint,
  deletion_head numeric(20,0) NOT NULL DEFAULT 0, deletion_floor numeric(20,0) NOT NULL DEFAULT 0,
+ -- An enable belongs to the epoch in which an operator authorized it.
+ -- Restored workspaces transition to a new epoch and start with capture off.
+ content_capture_epoch text,
+ content_capture_revision bigint NOT NULL DEFAULT 0 CHECK(content_capture_revision>=0),
+ upstream_capture_epoch text,
+ upstream_capture_revision bigint NOT NULL DEFAULT 0 CHECK(upstream_capture_revision>=0),
+ upstream_capture_request_kib integer NOT NULL DEFAULT {default_body_kib} CHECK(upstream_capture_request_kib BETWEEN {default_body_kib} AND {max_body_kib}),
+ upstream_capture_response_kib integer NOT NULL DEFAULT {default_body_kib} CHECK(upstream_capture_response_kib BETWEEN {default_body_kib} AND {max_body_kib}),
  CHECK(deletion_floor>=0 AND deletion_head>=deletion_floor),
  FOREIGN KEY(workspace_id,control_epoch) REFERENCES {schema}.gateway_control_epochs(workspace_id,control_epoch)
 );
@@ -51,6 +59,7 @@ CREATE TABLE {schema}.gateway_budget_periods (
  PRIMARY KEY(workspace_id,control_epoch,budget_id,budget_epoch,period_id),
  FOREIGN KEY(workspace_id,control_epoch) REFERENCES {schema}.gateway_control_epochs(workspace_id,control_epoch)
 );
+CREATE INDEX gateway_budget_read_periods ON {schema}.gateway_budget_periods(workspace_id,budget_id,budget_epoch DESC);
 CREATE TABLE {schema}.gateway_native_routes (
  workspace_id text NOT NULL REFERENCES {schema}.gateway_sync_workspaces(workspace_id), source_id text NOT NULL,
  lineage_digest text NOT NULL, network_revision numeric(20,0) NOT NULL CHECK(network_revision>0),

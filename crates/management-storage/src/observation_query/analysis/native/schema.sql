@@ -1,7 +1,4 @@
 -- Merge into host-owned analysis/schema.sql, with the migration lock held.
-ALTER TABLE observation_query_meta
- ADD COLUMN IF NOT EXISTS relation_revision bigint NOT NULL DEFAULT 0 CHECK (relation_revision>=0);
-
 CREATE TABLE IF NOT EXISTS observation_query_native_edge (
  workspace text NOT NULL, control_epoch text NOT NULL, revision bigint NOT NULL CHECK (revision>0),
  parent_id text NOT NULL, child_id text NOT NULL, active boolean NOT NULL,

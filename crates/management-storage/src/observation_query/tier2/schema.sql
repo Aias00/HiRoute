@@ -1,7 +1,5 @@
-CREATE TABLE IF NOT EXISTS observation_tier2_version(singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),version integer NOT NULL);
-ALTER TABLE observation_tier2_version DROP CONSTRAINT IF EXISTS observation_tier2_version_version_check;
+CREATE TABLE IF NOT EXISTS observation_tier2_version(singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),version integer NOT NULL CHECK(version=2));
 INSERT INTO observation_tier2_version(singleton,version) VALUES(true,2) ON CONFLICT (singleton) DO NOTHING;
-ALTER TABLE observation_tier2_version ADD CONSTRAINT observation_tier2_version_version_check CHECK(version=2);
 CREATE TABLE IF NOT EXISTS observation_tier2_stream (
  workspace text NOT NULL,control_epoch text NOT NULL,channel text NOT NULL,producer_id text NOT NULL,producer_epoch text NOT NULL,stream_id text NOT NULL,
  contiguous numeric(20,0) NOT NULL DEFAULT 0,accounted numeric(20,0) NOT NULL DEFAULT 0,received numeric(20,0) NOT NULL DEFAULT 0,
@@ -39,12 +37,12 @@ CREATE TABLE IF NOT EXISTS observation_tier2_capture (
  producer_id text NOT NULL,producer_epoch text NOT NULL,stream_id text NOT NULL,begin_sequence numeric(20,0) NOT NULL,
  metadata text NOT NULL,bundle bytea NOT NULL,next_chunk bigint NOT NULL DEFAULT 0,state text NOT NULL DEFAULT 'open',partial boolean NOT NULL DEFAULT false,
  active_content text,terminal_sequence numeric(20,0),expires_at_ms bigint NOT NULL,
+ -- SQL NULL identifies captures written before Begin anchors were projected.
+ input_anchor jsonb,
  PRIMARY KEY(workspace,control_epoch,request_id,direction,fork_id),
  FOREIGN KEY(workspace,control_epoch,request_id) REFERENCES observation_query_request(workspace,control_epoch,request_id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS observation_tier2_capture_stream ON observation_tier2_capture(workspace,control_epoch,producer_id,producer_epoch,stream_id,state);
--- SQL NULL identifies captures written before Begin anchors were projected.
-ALTER TABLE observation_tier2_capture ADD COLUMN IF NOT EXISTS input_anchor jsonb;
 CREATE TABLE IF NOT EXISTS observation_tier2_part (
  workspace text NOT NULL,control_epoch text NOT NULL,request_id text NOT NULL,content_id text NOT NULL,metadata text NOT NULL,
  byte_count bigint NOT NULL DEFAULT 0,body_sha256 text,published boolean NOT NULL DEFAULT false,expires_at_ms bigint NOT NULL,
@@ -66,18 +64,19 @@ CREATE TABLE IF NOT EXISTS observation_tier2_chunk (
  FOREIGN KEY(workspace,control_epoch,request_id,content_id) REFERENCES observation_tier2_part(workspace,control_epoch,request_id,content_id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS observation_tier2_usage (
- workspace text NOT NULL,control_epoch text NOT NULL,retained_bytes bigint NOT NULL DEFAULT 0 CHECK(retained_bytes>=0),
+ workspace text NOT NULL,control_epoch text NOT NULL,
+ retained_bytes bigint NOT NULL DEFAULT 0 CHECK(retained_bytes>=0),
+ policy_revision bigint NOT NULL DEFAULT 0 CHECK(policy_revision>=0),
+ capacity_bytes bigint NOT NULL DEFAULT 536870912 CHECK(capacity_bytes BETWEEN 1048576 AND 1099511627776),
+ retention_days integer NOT NULL DEFAULT 7 CHECK(retention_days BETWEEN 1 AND 7),
+ expired_before_ms bigint NOT NULL DEFAULT -1 CHECK(expired_before_ms>=-1),
+ rejected_captures bigint NOT NULL DEFAULT 0 CHECK(rejected_captures>=0),
+ last_rejected_at_ms bigint,
+ last_rejected_bytes bigint,
+ last_cleanup_at_ms bigint,
+ last_cleanup_bytes bigint NOT NULL DEFAULT 0 CHECK(last_cleanup_bytes>=0),
  PRIMARY KEY(workspace,control_epoch)
 );
-ALTER TABLE observation_tier2_usage ADD COLUMN IF NOT EXISTS policy_revision bigint NOT NULL DEFAULT 0 CHECK(policy_revision>=0);
-ALTER TABLE observation_tier2_usage ADD COLUMN IF NOT EXISTS capacity_bytes bigint NOT NULL DEFAULT 536870912 CHECK(capacity_bytes BETWEEN 1048576 AND 1099511627776);
-ALTER TABLE observation_tier2_usage ADD COLUMN IF NOT EXISTS retention_days integer NOT NULL DEFAULT 7 CHECK(retention_days BETWEEN 1 AND 7);
-ALTER TABLE observation_tier2_usage ADD COLUMN IF NOT EXISTS expired_before_ms bigint NOT NULL DEFAULT -1 CHECK(expired_before_ms>=-1);
-ALTER TABLE observation_tier2_usage ADD COLUMN IF NOT EXISTS rejected_captures bigint NOT NULL DEFAULT 0 CHECK(rejected_captures>=0);
-ALTER TABLE observation_tier2_usage ADD COLUMN IF NOT EXISTS last_rejected_at_ms bigint;
-ALTER TABLE observation_tier2_usage ADD COLUMN IF NOT EXISTS last_rejected_bytes bigint;
-ALTER TABLE observation_tier2_usage ADD COLUMN IF NOT EXISTS last_cleanup_at_ms bigint;
-ALTER TABLE observation_tier2_usage ADD COLUMN IF NOT EXISTS last_cleanup_bytes bigint NOT NULL DEFAULT 0 CHECK(last_cleanup_bytes>=0);
 CREATE OR REPLACE FUNCTION observation_tier2_account_bytes() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE ws text; epoch text; delta bigint; changed bigint; limit_bytes bigint;
 BEGIN

@@ -1,5 +1,4 @@
 -- Fragment for the schema owner's migration transaction (after the PG query tables).
-ALTER TABLE observation_query_meta ADD COLUMN IF NOT EXISTS numeric_revision bigint NOT NULL DEFAULT 0 CHECK (numeric_revision >= 0);
 CREATE TABLE IF NOT EXISTS observation_query_numeric_version (
  workspace text NOT NULL, control_epoch text NOT NULL, request_id text NOT NULL,
  e bigint NOT NULL CHECK (e > 0), superseded_at bigint CHECK (superseded_at > e),

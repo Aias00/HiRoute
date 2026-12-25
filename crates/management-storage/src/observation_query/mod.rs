@@ -161,18 +161,6 @@ impl PgPool {
         tx.batch_execute(crate::compensation::SCHEMA)
             .await
             .map_err(PgError::database)?;
-        let gateway: bool = tx
-            .query_one(
-                "SELECT to_regclass($1) IS NOT NULL",
-                &[&format!("{}.gateway_deletion_barriers", self.config.schema)],
-            )
-            .await
-            .map_err(PgError::database)?
-            .try_get(0)
-            .map_err(|_| PgError::Schema)?;
-        if gateway {
-            tx.batch_execute("CREATE INDEX IF NOT EXISTS gateway_deletion_session_generation ON gateway_deletion_barriers(workspace_id,control_epoch,session_id,session_generation DESC)").await.map_err(PgError::database)?;
-        }
 
         tier2::install(&tx).await?;
         tx.batch_execute(include_str!("upstream_wire/schema.sql"))
