@@ -4,7 +4,9 @@ use std::time::{Duration, Instant};
 
 use crate::ports::ExecutionScope;
 use crate::server::remote::bundle::{SessionIdentity, SharedStateIdentityKey};
-use crate::shared_redis::{RedisError, RedisScript, RedisValue, SharedRedis};
+use crate::shared_redis::{
+    RedisError, RedisScript, RedisValue, SharedRedis, is_hex_digest, random_hex,
+};
 use crate::shared_state::{SessionFamily, SessionKeys};
 
 use super::store::SharedHoldValue;
@@ -32,8 +34,8 @@ impl SharedHoldAddress {
             || !identity.readable()
             || identity.version() != session.version()
             || session.context_hold()?.digest() != identity.digest()
-            || !is_digest(identity.digest())
-            || !is_digest(branch)
+            || !is_hex_digest(identity.digest(), 64)
+            || !is_hex_digest(branch, 64)
         {
             return None;
         }
@@ -190,7 +192,7 @@ impl SharedHoldStore {
         if !value.valid_for_epoch(address.identity.version().key_epoch())
             || ttl.as_millis() == 0
             || ttl > MAX_IDLE_TTL
-            || !is_digest(op_id)
+            || !is_hex_digest(op_id, 64)
             || expected.is_some_and(|version| version.revision >= i64::MAX as u64)
         {
             return Err(SharedHoldError::InvalidValue);
@@ -253,17 +255,7 @@ impl SharedHoldStore {
 }
 
 pub(crate) fn new_op_id() -> Option<String> {
-    let mut bytes = [0_u8; 32];
-    getrandom::fill(&mut bytes).ok()?;
-    Some(hex(&bytes))
-}
-
-fn is_digest(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-fn hex(value: &[u8]) -> String {
-    value.iter().map(|byte| format!("{byte:02x}")).collect()
+    random_hex::<32>()
 }
 
 fn decode_version(
@@ -272,20 +264,21 @@ fn decode_version(
     revision: &RedisValue,
     deletion: &RedisValue,
 ) -> Result<SharedHoldVersion, SharedHoldError> {
-    let bytes = |value: &RedisValue| match value {
-        RedisValue::Bytes(value) => {
-            String::from_utf8(value.clone()).map_err(|_| SharedHoldError::InvalidValue)
-        }
-        _ => Err(SharedHoldError::InvalidValue),
-    };
-    let state_epoch = bytes(epoch)?;
-    let branch_id = bytes(branch)?;
-    let revision = bytes(revision)?
-        .parse()
-        .map_err(|_| SharedHoldError::InvalidValue)?;
-    let deletion_generation = bytes(deletion)?;
-    if !is_digest(&state_epoch)
-        || !is_digest(&branch_id)
+    let state_epoch = epoch
+        .as_str()
+        .ok_or(SharedHoldError::InvalidValue)?
+        .to_owned();
+    let branch_id = branch
+        .as_str()
+        .ok_or(SharedHoldError::InvalidValue)?
+        .to_owned();
+    let revision = revision.as_u64_str().ok_or(SharedHoldError::InvalidValue)?;
+    let deletion_generation = deletion
+        .as_str()
+        .ok_or(SharedHoldError::InvalidValue)?
+        .to_owned();
+    if !is_hex_digest(&state_epoch, 64)
+        || !is_hex_digest(&branch_id, 64)
         || revision == 0
         || deletion_generation.len() > 128
     {

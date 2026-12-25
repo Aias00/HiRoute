@@ -1,13 +1,18 @@
 //! Owner-authenticated reads of retained upstream evidence, scoped by the server.
-use super::{auth::SessionIdentity, contexts::Context, http::auth_failure, server::Server};
+use super::{
+    auth::SessionIdentity,
+    content_capture::{
+        Failure, INVALID, now_unix_ms, owner_reader_context, parse_json_object,
+        verify_active_session,
+    },
+    contexts::Context,
+    server::Server,
+};
 use bytes::Bytes;
-use hiroute_domain::{LogicalRequestId, ObservationQueryError, ObservationReaderContext};
+use hiroute_domain::{LogicalRequestId, ObservationQueryError};
 use http::StatusCode;
 use serde::Deserialize;
-use std::{
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::sync::Arc;
 
 use tokio::sync::{Semaphore, SemaphorePermit};
 
@@ -24,8 +29,6 @@ impl AsRef<[u8]> for CaptureReply {
     }
 }
 
-type Failure = (StatusCode, &'static str);
-const INVALID: Failure = (StatusCode::BAD_REQUEST, "REQUEST_INVALID");
 const UNAVAILABLE: Failure = (
     StatusCode::SERVICE_UNAVAILABLE,
     "UPSTREAM_CAPTURE_UNAVAILABLE",
@@ -52,10 +55,7 @@ pub(super) async fn read(
     context: Arc<Context>,
     body: &[u8],
 ) -> Result<Bytes, Failure> {
-    if body.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
-        return Err(INVALID);
-    }
-    let input: Input = serde_json::from_slice(body).map_err(|_| INVALID)?;
+    let input: Input = parse_json_object(body)?;
     let request = LogicalRequestId::parse(&input.request_id).map_err(|_| INVALID)?;
     if input.limit == 0 || input.limit > 4 {
         return Err(INVALID);
@@ -68,32 +68,15 @@ pub(super) async fn read(
             .content_capture
             .as_ref()
             .ok_or((StatusCode::FORBIDDEN, "UPSTREAM_CAPTURE_DENIED"))?;
-        {
-            let mut auth = server.control.auth.lock().map_err(|_| UNAVAILABLE)?;
-            if !context.is_active() || !auth.session_active(&identity.id) {
-                return Err(auth_failure(super::auth::AuthError::Required));
-            }
-        }
+        verify_active_session(&server, &identity, &context, UNAVAILABLE, None)?;
         if server.stop.is_cancelled() {
             return Err(UNAVAILABLE);
         }
         let store = capture.upstream_captures.get().ok_or(UNAVAILABLE)?;
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| UNAVAILABLE)?
-            .as_millis();
-        let now_ms = i64::try_from(now_ms).map_err(|_| UNAVAILABLE)?;
+        let now_ms = now_unix_ms(UNAVAILABLE)?;
         // Scope and permission come exclusively from the authenticated owner
         // session and the management process; neither can be supplied by JSON.
-        let reader = ObservationReaderContext::local_user(
-            capture.repository.workspace().clone(),
-            identity.id.clone(),
-            0,
-            i64::try_from(identity.expires.saturating_mul(1000)).map_err(|_| UNAVAILABLE)?,
-            true,
-            false,
-        )
-        .map_err(query_failure)?;
+        let reader = owner_reader_context(capture, &identity, UNAVAILABLE, query_failure)?;
         let page = store
             .upstream_wire_captures_json(
                 &reader,
@@ -104,10 +87,7 @@ pub(super) async fn read(
                 input.encoding.is_some(),
             )
             .map_err(query_failure)?;
-        let mut auth = server.control.auth.lock().map_err(|_| UNAVAILABLE)?;
-        if !context.is_active() || !auth.session_active(&identity.id) {
-            return Err(auth_failure(super::auth::AuthError::Required));
-        }
+        verify_active_session(&server, &identity, &context, UNAVAILABLE, None)?;
         if server.stop.is_cancelled() {
             return Err(UNAVAILABLE);
         }

@@ -1,17 +1,20 @@
 //! Owner-scoped management of optional capture retention and capacity.
-use super::{auth::SessionIdentity, contexts::Context, http::auth_failure, server::Server};
-use hiroute_domain::{ObservationPrincipalV1, ObservationQueryError, ObservationReaderContext};
+use super::{
+    auth::SessionIdentity,
+    content_capture::{
+        Failure, INVALID, now_unix_ms, owner_reader_context, parse_canonical_revision,
+        parse_json_object, verify_active_session,
+    },
+    contexts::Context,
+    server::Server,
+};
+use hiroute_domain::{ObservationPrincipalV1, ObservationQueryError};
 use hiroute_management_storage::observation_query::capture_storage::CaptureStorageStatus;
 use http::StatusCode;
 use serde::Deserialize;
 use serde_json::Value;
-use std::{
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::sync::Arc;
 
-type Failure = (StatusCode, &'static str);
-const INVALID: Failure = (StatusCode::BAD_REQUEST, "REQUEST_INVALID");
 const UNAVAILABLE: Failure = (
     StatusCode::SERVICE_UNAVAILABLE,
     "CAPTURE_STORAGE_UNAVAILABLE",
@@ -71,14 +74,6 @@ fn response(status: CaptureStorageStatus, managed_available: bool) -> Result<Val
     Ok(value)
 }
 
-fn revision(value: &str) -> Result<u64, Failure> {
-    let revision: u64 = value.parse().map_err(|_| INVALID)?;
-    if revision.to_string() != value {
-        return Err(INVALID);
-    }
-    Ok(revision)
-}
-
 impl Command {
     pub(super) fn from_path(path: &str) -> Option<Self> {
         match path {
@@ -90,26 +85,23 @@ impl Command {
     }
 
     fn parse(self, body: &[u8]) -> Result<Operation, Failure> {
-        if body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
-            return Err(INVALID);
-        }
         match self {
             Self::Read => {
-                serde_json::from_slice::<ReadInput>(body).map_err(|_| INVALID)?;
+                let _: ReadInput = parse_json_object(body)?;
                 Ok(Operation::Read)
             }
             Self::Set => {
-                let input: SetInput = serde_json::from_slice(body).map_err(|_| INVALID)?;
+                let input: SetInput = parse_json_object(body)?;
                 Ok(Operation::Set {
-                    revision: revision(&input.expected_revision)?,
+                    revision: parse_canonical_revision(&input.expected_revision)?,
                     capacity: input.capacity_bytes,
                     days: input.retention_days,
                 })
             }
             Self::Cleanup => {
-                let input: CleanupInput = serde_json::from_slice(body).map_err(|_| INVALID)?;
+                let input: CleanupInput = parse_json_object(body)?;
                 Ok(Operation::Cleanup {
-                    revision: revision(&input.expected_revision)?,
+                    revision: parse_canonical_revision(&input.expected_revision)?,
                 })
             }
         }
@@ -130,40 +122,23 @@ impl Command {
                 .content_capture
                 .as_ref()
                 .ok_or((StatusCode::FORBIDDEN, "CAPTURE_STORAGE_DENIED"))?;
-            {
-                let mut auth = server.control.auth.lock().map_err(|_| UNAVAILABLE)?;
-                if !context.is_active() || !auth.session_active(&identity.id) {
-                    return Err(auth_failure(super::auth::AuthError::Required));
-                }
-                let action = match operation {
-                    Operation::Read => None,
-                    Operation::Set { .. } => Some("workspace_capture_storage_set"),
-                    Operation::Cleanup { .. } => Some("workspace_capture_storage_cleanup"),
-                };
-                if let Some(action) = action {
-                    auth.audit_command(&identity, &context_id, action, None)
-                        .map_err(auth_failure)?;
-                }
-            }
+            let action = match operation {
+                Operation::Read => None,
+                Operation::Set { .. } => Some("workspace_capture_storage_set"),
+                Operation::Cleanup { .. } => Some("workspace_capture_storage_cleanup"),
+            };
+            verify_active_session(
+                &server,
+                &identity,
+                &context,
+                UNAVAILABLE,
+                action.map(|action| (context_id.as_str(), action)),
+            )?;
             let managed_available = capture.managed_available();
             operation.check_available(server.stop.is_cancelled(), managed_available)?;
             let store = capture.upstream_captures.get().ok_or(UNAVAILABLE)?;
-            let now = i64::try_from(
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_err(|_| UNAVAILABLE)?
-                    .as_millis(),
-            )
-            .map_err(|_| UNAVAILABLE)?;
-            let reader = ObservationReaderContext::local_user(
-                capture.repository.workspace().clone(),
-                identity.id,
-                0,
-                i64::try_from(identity.expires.saturating_mul(1000)).map_err(|_| UNAVAILABLE)?,
-                true,
-                false,
-            )
-            .map_err(failure)?;
+            let now = now_unix_ms(UNAVAILABLE)?;
+            let reader = owner_reader_context(capture, &identity, UNAVAILABLE, failure)?;
             let principal = ObservationPrincipalV1::local_user(reader.workspace().clone());
             let status = match operation {
                 Operation::Read => store.capture_storage_status(&reader, now),

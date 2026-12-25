@@ -1,12 +1,15 @@
 //! The authenticated management Console owns this workspace policy surface.
 use super::{auth::SessionIdentity, contexts::Context, http::auth_failure, server::Server};
 use hiroute_control_protocol::upstream_capture::UpstreamCaptureLimits;
-use hiroute_domain::{PortError, PortErrorCode};
+use hiroute_domain::{ObservationQueryError, ObservationReaderContext, PortError, PortErrorCode};
 use hiroute_management_storage::repository::PgControlRepository;
 use http::StatusCode;
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::sync::{Arc, OnceLock};
+use std::{
+    sync::{Arc, OnceLock},
+    time::{SystemTime, UNIX_EPOCH},
+};
 use tokio_util::sync::CancellationToken;
 
 pub(super) struct ContentCapture {
@@ -36,14 +39,72 @@ impl ContentCapture {
     }
 }
 
-type Failure = (StatusCode, &'static str);
-const INVALID: Failure = (StatusCode::BAD_REQUEST, "REQUEST_INVALID");
+pub(super) type Failure = (StatusCode, &'static str);
+pub(super) const INVALID: Failure = (StatusCode::BAD_REQUEST, "REQUEST_INVALID");
 const DENIED: Failure = (StatusCode::FORBIDDEN, "CONTENT_CAPTURE_DENIED");
 const UNAVAILABLE: Failure = (
     StatusCode::SERVICE_UNAVAILABLE,
     "CONTENT_CAPTURE_UNAVAILABLE",
 );
 const UNMANAGED: Failure = (StatusCode::CONFLICT, "CONTENT_CAPTURE_UNMANAGED");
+
+pub(super) fn parse_json_object<T: DeserializeOwned>(body: &[u8]) -> Result<T, Failure> {
+    if body.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(INVALID);
+    }
+    serde_json::from_slice(body).map_err(|_| INVALID)
+}
+
+pub(super) fn parse_canonical_revision(value: &str) -> Result<u64, Failure> {
+    let revision: u64 = value.parse().map_err(|_| INVALID)?;
+    if revision.to_string() != value {
+        return Err(INVALID);
+    }
+    Ok(revision)
+}
+
+pub(super) fn verify_active_session(
+    server: &Server,
+    identity: &SessionIdentity,
+    context: &Context,
+    unavailable: Failure,
+    audit: Option<(&str, &str)>,
+) -> Result<(), Failure> {
+    let mut auth = server.control.auth.lock().map_err(|_| unavailable)?;
+    if !context.is_active() || !auth.session_active(&identity.id) {
+        return Err(auth_failure(super::auth::AuthError::Required));
+    }
+    if let Some((context_id, action)) = audit {
+        auth.audit_command(identity, context_id, action, None)
+            .map_err(auth_failure)?;
+    }
+    Ok(())
+}
+
+pub(super) fn now_unix_ms(unavailable: Failure) -> Result<i64, Failure> {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| unavailable)?
+        .as_millis();
+    i64::try_from(millis).map_err(|_| unavailable)
+}
+
+pub(super) fn owner_reader_context(
+    capture: &ContentCapture,
+    identity: &SessionIdentity,
+    unavailable: Failure,
+    map_error: impl FnOnce(ObservationQueryError) -> Failure,
+) -> Result<ObservationReaderContext, Failure> {
+    ObservationReaderContext::local_user(
+        capture.repository.workspace().clone(),
+        identity.id.clone(),
+        0,
+        i64::try_from(identity.expires.saturating_mul(1000)).map_err(|_| unavailable)?,
+        true,
+        false,
+    )
+    .map_err(map_error)
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Command {
@@ -92,11 +153,7 @@ impl UpstreamSetInput {
 
 impl SetInput {
     fn revision(&self) -> Result<u64, Failure> {
-        let revision: u64 = self.expected_revision.parse().map_err(|_| INVALID)?;
-        if revision.to_string() != self.expected_revision {
-            return Err(INVALID);
-        }
-        Ok(revision)
+        parse_canonical_revision(&self.expected_revision)
     }
 }
 
@@ -119,23 +176,16 @@ impl Command {
         context_id: &str,
         body: &[u8],
     ) -> Result<Value, Failure> {
-        if body.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
-            return Err(INVALID);
-        }
         let change = match self {
             Self::Read | Self::ReadUpstream => {
-                serde_json::from_slice::<ReadInput>(body).map_err(|_| INVALID)?;
+                let _: ReadInput = parse_json_object(body)?;
                 None
             }
             Self::Set => {
-                let input: SetInput = serde_json::from_slice(body).map_err(|_| INVALID)?;
+                let input: SetInput = parse_json_object(body)?;
                 Some((input.revision()?, input.enabled, None))
             }
-            Self::SetUpstream => Some(
-                serde_json::from_slice::<UpstreamSetInput>(body)
-                    .map_err(|_| INVALID)?
-                    .change()?,
-            ),
+            Self::SetUpstream => Some(parse_json_object::<UpstreamSetInput>(body)?.change()?),
         };
         let upstream = matches!(self, Self::ReadUpstream | Self::SetUpstream);
         let context_id = context_id.to_owned();
@@ -143,27 +193,26 @@ impl Command {
             // Role-all has no repository on this surface. Management owner
             // sessions are minted through the existing Console credential gate.
             let capture = server.content_capture.as_ref().ok_or(DENIED)?;
-            {
-                let mut auth = server.control.auth.lock().map_err(|_| UNAVAILABLE)?;
-                if !context.is_active() || !auth.session_active(&identity.id) {
-                    return Err(auth_failure(super::auth::AuthError::Required));
+            let action = change.map(|(_, enabled, limits)| {
+                if upstream && limits.is_some() {
+                    "workspace_upstream_capture_policy_set"
+                } else if upstream && enabled {
+                    "workspace_upstream_capture_enable"
+                } else if upstream {
+                    "workspace_upstream_capture_disable"
+                } else if enabled {
+                    "workspace_content_capture_enable"
+                } else {
+                    "workspace_content_capture_disable"
                 }
-                if let Some((_, enabled, limits)) = change {
-                    let action = if upstream && limits.is_some() {
-                        "workspace_upstream_capture_policy_set"
-                    } else if upstream && enabled {
-                        "workspace_upstream_capture_enable"
-                    } else if upstream {
-                        "workspace_upstream_capture_disable"
-                    } else if enabled {
-                        "workspace_content_capture_enable"
-                    } else {
-                        "workspace_content_capture_disable"
-                    };
-                    auth.audit_command(&identity, &context_id, action, None)
-                        .map_err(auth_failure)?;
-                }
-            }
+            });
+            verify_active_session(
+                &server,
+                &identity,
+                &context,
+                UNAVAILABLE,
+                action.map(|action| (context_id.as_str(), action)),
+            )?;
             if server.stop.is_cancelled() {
                 return Err(UNAVAILABLE);
             }

@@ -59,13 +59,13 @@ impl NamespaceStore {
         if values.len() != 5 {
             return Err(RuntimeStateError::Rejected);
         }
-        let generation = text_u64(&values[0])?;
+        let generation = values[0].as_u64_str().ok_or(RuntimeStateError::Rejected)?;
         if generation >= LOCAL_GENERATION {
             return Err(RuntimeStateError::Rejected);
         }
-        let cooldown = integer(&values[2])?;
-        let lease = integer(&values[3])?;
-        let health = match bytes(&values[1])? {
+        let cooldown = values[2].as_i64().ok_or(RuntimeStateError::Rejected)?;
+        let lease = values[3].as_i64().ok_or(RuntimeStateError::Rejected)?;
+        let health = match values[1].as_bytes().ok_or(RuntimeStateError::Rejected)? {
             b"active" => RuntimeHealth::Active,
             b"disabled" => RuntimeHealth::Disabled,
             b"cooling" => RuntimeHealth::CoolingDown {
@@ -82,8 +82,10 @@ impl NamespaceStore {
             } else {
                 None
             },
-            transient_backoff_step: u8::try_from(text_u64(&values[4])?)
-                .map_err(|_| RuntimeStateError::Rejected)?,
+            transient_backoff_step: u8::try_from(
+                values[4].as_u64_str().ok_or(RuntimeStateError::Rejected)?,
+            )
+            .map_err(|_| RuntimeStateError::Rejected)?,
         })
     }
 
@@ -180,27 +182,6 @@ fn map_error(error: RedisError) -> RuntimeStateError {
     match error.code {
         RedisErrorCode::Unavailable | RedisErrorCode::Timeout => RuntimeStateError::Unavailable,
         _ => RuntimeStateError::Rejected,
-    }
-}
-
-fn bytes(value: &RedisValue) -> Result<&[u8], RuntimeStateError> {
-    match value {
-        RedisValue::Bytes(value) => Ok(value),
-        _ => Err(RuntimeStateError::Rejected),
-    }
-}
-
-fn text_u64(value: &RedisValue) -> Result<u64, RuntimeStateError> {
-    std::str::from_utf8(bytes(value)?)
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .ok_or(RuntimeStateError::Rejected)
-}
-
-fn integer(value: &RedisValue) -> Result<i64, RuntimeStateError> {
-    match value {
-        RedisValue::Integer(value) => Ok(*value),
-        _ => Err(RuntimeStateError::Rejected),
     }
 }
 

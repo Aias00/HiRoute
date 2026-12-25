@@ -25,6 +25,20 @@ use tokio_util::sync::CancellationToken;
 use crate::ports::ExecutionScope;
 use connection::Connection;
 
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub(crate) fn is_hex_digest(value: &str, len: usize) -> bool {
+    value.len() == len && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub(crate) fn random_hex<const N: usize>() -> Option<String> {
+    let mut bytes = [0_u8; N];
+    getrandom::fill(&mut bytes).ok()?;
+    Some(hex_encode(&bytes))
+}
+
 /// Immutable source and SHA shared across calls. Debug never includes Lua or arguments.
 #[derive(Clone)]
 pub struct RedisScript(Arc<redis::Script>);

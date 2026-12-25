@@ -3,7 +3,7 @@ use super::*;
 use crate::ports::ExecutionScope;
 use crate::server::remote::bundle::{IdentityKeyVersion, SessionIdentity, SharedStateIdentityKey};
 use crate::shared_redis::{
-    RedisError, RedisErrorCode, RedisOutcome, RedisScript, RedisValue, SharedRedis,
+    RedisError, RedisErrorCode, RedisOutcome, RedisScript, RedisValue, SharedRedis, random_hex,
 };
 use crate::shared_state::{SessionFamily, SessionKeys};
 use sha2::Digest;
@@ -182,7 +182,7 @@ impl AgentTurnHistoryStore {
             Ok(Read::Missing { gap, .. }) => {
                 // Expiry/recreation cannot resurrect a previous local tuple or branch.
                 self.discard_shared_scope(scope)?;
-                lease.epoch = nonce()?;
+                lease.epoch = random_hex::<16>()?;
                 lease.gap = gap;
             }
             Err(error)
@@ -365,7 +365,7 @@ impl SharedHistoryLease {
         let Ok(payload) = self.redis.encode_content(&self.keys[0], payload) else {
             return false;
         };
-        let Some(op_id) = nonce() else {
+        let Some(op_id) = random_hex::<16>() else {
             return false;
         };
         let ttl = self.store.idle_ttl.as_millis().min(2_147_483_647) as u64;
@@ -412,9 +412,9 @@ impl SharedHistoryLease {
         };
         if let Ok(RedisValue::Array(values)) = result
             && values.len() == 3
-            && bytes(&values[0]) == Some("applied")
-            && bytes(&values[1]) == Some(self.epoch.as_str())
-            && let Some(revision) = bytes(&values[2]).and_then(|v| v.parse::<u64>().ok())
+            && values[0].as_str() == Some("applied")
+            && values[1].as_str() == Some(self.epoch.as_str())
+            && let Some(revision) = values[2].as_u64_str()
             && Some(revision) == self.revision.checked_add(1)
         {
             self.revision = revision;
@@ -470,19 +470,14 @@ impl Read {
         let RedisValue::Array(mut values) = value else {
             return Err(());
         };
-        let number = |i: usize| {
-            bytes(values.get(i).ok_or(())?)
-                .ok_or(())?
-                .parse::<u64>()
-                .map_err(|_| ())
-        };
-        match values.first().and_then(bytes) {
+        let number = |i: usize| values.get(i).and_then(RedisValue::as_u64_str).ok_or(());
+        match values.first().and_then(RedisValue::as_str) {
             Some("missing") if values.len() == 3 => Ok(Self::Missing {
                 now_ms: number(1)?,
-                gap: bytes(&values[2]).ok_or(())?.into(),
+                gap: values[2].as_str().ok_or(())?.into(),
             }),
             Some("loaded") if values.len() == 9 => {
-                let epoch = bytes(&values[1]).ok_or(())?;
+                let epoch = values[1].as_str().ok_or(())?;
                 if epoch.len() != 32
                     || !epoch
                         .bytes()
@@ -492,11 +487,11 @@ impl Read {
                 }
                 let epoch = epoch.to_owned();
                 let revision = number(2)?;
-                let hash = bytes(&values[4]).ok_or(())?.to_owned();
+                let hash = values[4].as_str().ok_or(())?.to_owned();
                 let now_ms = number(5)?;
                 let captured_ms = number(6)?;
                 let ttl_ms = number(7)?;
-                let gap = bytes(&values[8]).ok_or(())?.to_owned();
+                let gap = values[8].as_str().ok_or(())?.to_owned();
                 let RedisValue::Bytes(payload) = values.swap_remove(3) else {
                     return Ok(Self::Rejected);
                 };
@@ -515,20 +510,8 @@ impl Read {
         }
     }
 }
-fn bytes(value: &RedisValue) -> Option<&str> {
-    if let RedisValue::Bytes(value) = value {
-        std::str::from_utf8(value).ok()
-    } else {
-        None
-    }
-}
 fn digest(payload: &[u8]) -> String {
     format!("{:x}", Sha256::digest(payload))
-}
-fn nonce() -> Option<String> {
-    let mut bytes = [0; 16];
-    getrandom::fill(&mut bytes).ok()?;
-    Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 #[cfg(all(test, unix))]
@@ -576,7 +559,7 @@ async fn mark_gap(
     ttl: Duration,
     execution: &ExecutionScope,
 ) {
-    let Some(op) = nonce() else {
+    let Some(op) = random_hex::<16>() else {
         return;
     };
     let args = [ttl.as_millis().min(2_147_483_647).to_string().into_bytes()];

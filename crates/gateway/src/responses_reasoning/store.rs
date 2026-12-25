@@ -3,7 +3,9 @@
 use super::*;
 use crate::ports::ExecutionScope;
 use crate::server::remote::bundle::{SessionIdentity, SessionIdentityKeys, SharedStateIdentityKey};
-use crate::shared_redis::{RedisScript, RedisValue, SharedRedis};
+use crate::shared_redis::{
+    RedisScript, RedisValue, SharedRedis, hex_encode, is_hex_digest, random_hex,
+};
 use crate::shared_state::{SessionFamily, SessionKeys};
 
 use std::sync::LazyLock;
@@ -76,7 +78,7 @@ impl SharedReasoningScope {
 
     #[cfg(test)]
     pub(super) fn for_test(session: &str) -> Self {
-        let digest = hex(&Sha256::digest(session.as_bytes()));
+        let digest = hex_encode(&Sha256::digest(session.as_bytes()));
         Self {
             invalidation: Arc::new(Mutex::new(None)),
             denied: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -324,7 +326,7 @@ impl ReasoningStore {
         let Some(version) = address.version.lock().clone() else {
             return;
         };
-        let Some(op_id) = random_id() else {
+        let Some(op_id) = random_hex::<16>() else {
             return;
         };
         let mut args = mutation_args(fingerprints, Some(source));
@@ -555,11 +557,15 @@ fn mutation_args(fingerprints: &[Fingerprint], source: Option<ReasoningSource>) 
         RETAINED_ITEMS.to_string().into_bytes(),
     ];
     if let Some(source) = source {
-        let mut encoded = hex(&source.identity);
+        let mut encoded = hex_encode(&source.identity);
         encoded.push(if source.openai_responses { '1' } else { '0' });
         args.push(encoded.into_bytes());
     }
-    args.extend(fingerprints.iter().map(|digest| hex(digest).into_bytes()));
+    args.extend(
+        fingerprints
+            .iter()
+            .map(|digest| hex_encode(digest).into_bytes()),
+    );
     args
 }
 
@@ -584,16 +590,6 @@ fn decode_source(value: &RedisValue) -> Option<Option<ReasoningSource>> {
     }))
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn random_id() -> Option<String> {
-    let mut bytes = [0; 16];
-    getrandom::fill(&mut bytes).ok()?;
-    Some(hex(&bytes))
-}
-
 fn parse_result(mut result: Vec<RedisValue>) -> Option<(StateVersion, Vec<RedisValue>)> {
     if result.len() != 3 {
         return None;
@@ -609,11 +605,11 @@ fn parse_result(mut result: Vec<RedisValue>) -> Option<(StateVersion, Vec<RedisV
     };
     let exists = !epoch.is_empty();
     let epoch = if epoch.is_empty() {
-        random_id()?
+        random_hex::<16>()?
     } else {
         String::from_utf8(epoch).ok()?
     };
-    if epoch.len() != 32 || !epoch.bytes().all(|byte| byte.is_ascii_hexdigit()) || revision < 0 {
+    if !is_hex_digest(&epoch, 32) || revision < 0 {
         return None;
     }
     Some((
