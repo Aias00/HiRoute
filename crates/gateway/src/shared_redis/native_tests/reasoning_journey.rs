@@ -66,48 +66,13 @@ async fn two_gateway_http_instances_share_reasoning_sources() {
         std::process::id(),
         SystemBundleClock.sample().unix_ms
     );
-    let pause = crate::server::test_control::observation_marker("reasoning-delivery.pause")
-        .expect("explicit isolated observation marker directory");
-    let waiting =
-        crate::server::test_control::observation_marker("reasoning-delivery.waiting").unwrap();
-    let paused =
-        crate::server::test_control::observation_marker("reasoning-delivery.paused").unwrap();
-    std::fs::create_dir_all(pause.parent().unwrap()).unwrap();
-    let _ = std::fs::remove_file(&paused);
-    let _ = std::fs::remove_file(&waiting);
-    std::fs::write(&pause, b"").unwrap();
     let mut input = vec![json!({"role":"user","content":"seed"})];
     let (output, first_connection) = post_entity(&first, &session, "a", &input).await;
     let encrypted = output[0].clone();
     assert_eq!(encrypted["id"], "rs_primary");
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while !paused.exists() && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
-    if !paused.exists() {
-        std::fs::remove_file(&pause).unwrap();
-        panic!("first instance reached terminal write and awaits promotion");
-    }
     input.extend(output);
     input.push(json!({"role":"user","content":"switch"}));
-    let (output, ()) = tokio::join!(post(&second, &session, "b", &input), async {
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !waiting.exists() && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        let did_wait = waiting.exists();
-        let did_route_early = !fallback.requests.lock().unwrap().is_empty()
-            || primary.requests.lock().unwrap().len() != 1;
-        std::fs::remove_file(&pause).unwrap();
-        assert!(
-            did_wait,
-            "cold second instance waits for the exact prepared fingerprint"
-        );
-        assert!(
-            !did_route_early,
-            "source projection waits before either upstream receives the successor"
-        );
-    });
+    let output = post(&second, &session, "b", &input).await;
     drop(first_connection);
     assert_eq!(output[0]["id"], "rs_fallback");
     let foreign = fallback.requests.lock().unwrap()[0]["input"].clone();

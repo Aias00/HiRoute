@@ -3,8 +3,8 @@ if redis.call('EXISTS', KEYS[4]) == 1 then return -1 end
 -- A valid member must remain discoverable by the common session deletion index.
 local index_type = redis.call('TYPE', KEYS[3]).ok
 if index_type ~= 'none' and index_type ~= 'set' then return -4 end
-local expected = {'hash', 'zset', 'set', false, 'zset', 'zset', 'zset'}
-for _, index in ipairs({1, 2, 5, 6, 7}) do
+local expected = {'hash', 'zset', 'set', false, 'zset', 'zset'}
+for _, index in ipairs({1, 2, 5, 6}) do
     local kind = redis.call('TYPE', KEYS[index]).ok
     if kind ~= 'none' and (kind ~= expected[index] or index_type ~= 'set'
         or redis.call('SISMEMBER', KEYS[3], KEYS[index]) ~= 1) then return -4 end
@@ -26,10 +26,6 @@ for _, fingerprint in ipairs(expired) do
 end
 local result = {}
 for i = 7, #ARGV do
-    if redis.call('HGET', KEYS[1], '_prepared:' .. ARGV[i]) == ARGV[1] then
-        redis.call('HDEL', KEYS[1], '_prepared:' .. ARGV[i])
-        redis.call('ZREM', KEYS[7], ARGV[i])
-    end
     local touched = redis.call('ZSCORE', KEYS[6], ARGV[i])
     local previous = false
     if touched and tonumber(touched) + tonumber(ARGV[2]) > now then
@@ -62,8 +58,8 @@ for _, operation in ipairs(old_ops) do
     redis.call('HDEL', KEYS[1], operation)
     redis.call('ZREM', KEYS[5], operation)
 end
-redis.call('SADD', KEYS[3], KEYS[1], KEYS[2], KEYS[5], KEYS[6], KEYS[7])
-for _, index in ipairs({1, 2, 5, 6, 7}) do redis.call('PEXPIRE', KEYS[index], ARGV[2]) end
+redis.call('SADD', KEYS[3], KEYS[1], KEYS[2], KEYS[5], KEYS[6])
+for _, index in ipairs({1, 2, 5, 6}) do redis.call('PEXPIRE', KEYS[index], ARGV[2]) end
 -- Other Store families may retain members for longer than reasoning's idle TTL.
 if redis.call('PTTL', KEYS[3]) < tonumber(ARGV[2]) then
     redis.call('PEXPIRE', KEYS[3], ARGV[2])

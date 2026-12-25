@@ -550,11 +550,7 @@ async fn real_reasoning_orphaned_index_rejects_reads_and_both_mutations() {
         &[],
     )
     .await;
-    for script in [
-        include_str!("read.lua"),
-        include_str!("prepare.lua"),
-        include_str!("write.lua"),
-    ] {
+    for script in [include_str!("read.lua"), include_str!("write.lua")] {
         assert_eq!(
             eval(&redis, &keys, script, &[]).await,
             RedisValue::Integer(-4)

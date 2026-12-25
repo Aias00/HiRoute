@@ -128,15 +128,7 @@ pub(crate) struct ReasoningDelivery {
 }
 
 impl ReasoningDelivery {
-    pub(crate) async fn register(mut self) -> Self {
-        self.origin
-            .store
-            .prepare_delivery(
-                &self.origin.scope,
-                self.origin.shared.as_ref(),
-                &self.pending.capture.items,
-            )
-            .await;
+    pub(crate) fn register(mut self) -> Self {
         let mut items = self.origin.store.items.lock();
         if items.pending_count < MAX_PENDING_DELIVERIES {
             items

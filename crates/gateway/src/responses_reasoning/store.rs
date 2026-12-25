@@ -8,8 +8,6 @@ use crate::shared_state::{SessionFamily, SessionKeys};
 
 use std::sync::LazyLock;
 
-static PREPARE_SCRIPT: LazyLock<RedisScript> =
-    LazyLock::new(|| RedisScript::new(include_str!("prepare.lua")));
 static WRITE_SCRIPT: LazyLock<RedisScript> =
     LazyLock::new(|| RedisScript::new(include_str!("write.lua")));
 static READ_SCRIPT: LazyLock<RedisScript> =
@@ -36,7 +34,6 @@ struct SharedAddress {
     digest: String,
     namespace: AddressNamespace,
     version: Arc<Mutex<Option<StateVersion>>>,
-    delivery_id: Arc<Mutex<Option<String>>>,
 }
 
 #[derive(Clone)]
@@ -90,7 +87,6 @@ impl SharedReasoningScope {
                 digest: digest.clone(),
                 namespace: AddressNamespace::Fixture(digest),
                 version: Arc::new(Mutex::new(None)),
-                delivery_id: Arc::new(Mutex::new(None)),
             }],
         }
     }
@@ -122,7 +118,6 @@ impl SharedReasoningScope {
                 .iter()
                 .map(|address| SharedAddress {
                     version: Arc::new(Mutex::new(None)),
-                    delivery_id: Arc::new(Mutex::new(None)),
                     ..address.clone()
                 })
                 .collect(),
@@ -150,7 +145,6 @@ impl SharedReasoningScope {
                     identity: Some(identity),
                     namespace: AddressNamespace::Shared(Arc::new(session.clone())),
                     version: Arc::new(Mutex::new(None)),
-                    delivery_id: Arc::new(Mutex::new(None)),
                 })
             })
             .collect();
@@ -206,7 +200,6 @@ impl SharedAddress {
             barrier,
             format!("{branch}:operations"),
             format!("{branch}:expiry"),
-            format!("{branch}:prepared"),
         ])
     }
 }
@@ -285,72 +278,6 @@ impl ReasoningStore {
         result
     }
 
-    pub(super) async fn prepare_delivery(
-        &self,
-        scope: &ContextHoldKey,
-        shared: Option<&SharedReasoningScope>,
-        fingerprints: &[Fingerprint],
-    ) {
-        let (Some(redis), Some(address)) = (
-            &self.redis,
-            shared.and_then(|scope| scope.addresses.first()),
-        ) else {
-            return;
-        };
-        if !shared.is_none_or(|shared| shared.allowed(self.invalidation())) {
-            return;
-        }
-        if !address.writable() {
-            self.invalidate_scope(scope);
-            if let Some(shared) = shared {
-                shared.deny();
-            }
-            return;
-        }
-        let Some(version) = address.version.lock().clone() else {
-            // No confirmed read means no lineage for a prepared mutation.
-            return;
-        };
-        let Some(op_id) = random_id() else {
-            return;
-        };
-        *address.delivery_id.lock() = Some(op_id.clone());
-        let mut args = vec![
-            version.epoch.into_bytes(),
-            version.revision.to_string().into_bytes(),
-            IDLE_TTL.as_millis().to_string().into_bytes(),
-            RETAINED_ITEMS.to_string().into_bytes(),
-        ];
-        args.extend(
-            fingerprints
-                .iter()
-                .map(|fingerprint| hex(fingerprint).into_bytes()),
-        );
-        let Some(keys) = address.keys(redis) else {
-            return;
-        };
-        let result = redis
-            .eval(
-                &PREPARE_SCRIPT,
-                &keys,
-                &args,
-                &op_id,
-                &execution_scope(Instant::now() + STATE_WAIT),
-            )
-            .await;
-        if matches!(result, Ok(RedisValue::Integer(-1))) {
-            self.revoke_scope(scope);
-            if let Some(shared) = shared {
-                shared.revoke();
-            }
-        } else if !address.readable() || matches!(result, Ok(RedisValue::Integer(-2 | -4))) {
-            self.invalidate_scope(scope);
-            if let Some(shared) = shared {
-                shared.deny();
-            }
-        }
-    }
-
     pub(super) async fn record(
         &self,
         scope: &ContextHoldKey,
@@ -397,7 +324,7 @@ impl ReasoningStore {
         let Some(version) = address.version.lock().clone() else {
             return;
         };
-        let Some(op_id) = address.delivery_id.lock().clone().or_else(random_id) else {
+        let Some(op_id) = random_id() else {
             return;
         };
         let mut args = mutation_args(fingerprints, Some(source));
@@ -478,7 +405,6 @@ impl ReasoningStore {
         let started = Instant::now();
         let mut current_version = None;
         let mut observed_versions = Vec::new();
-        let mut blocked = vec![false; fingerprints.len()];
         let mut shared_values: Vec<SharedValue> = vec![None; fingerprints.len()];
         if let (Some(redis), Some(shared)) = (&self.redis, shared) {
             if shared
@@ -514,35 +440,7 @@ impl ReasoningStore {
                         b"0".to_vec()
                     },
                 );
-                let previous_blocks = blocked.clone();
-                let mut result = read_address(redis, address, &args, &execution).await;
-                if let Ok(RedisValue::Array(result)) = &result
-                    && let Some(RedisValue::Array(values)) = result.get(2)
-                {
-                    for (blocked, value) in blocked.iter_mut().zip(values) {
-                        *blocked |= matches!(value, RedisValue::Bytes(bytes) if bytes == b"~");
-                    }
-                }
-                if has_prepared(&result) {
-                    #[cfg(all(unix, debug_assertions, feature = "e2e-test-control"))]
-                    if let Some(path) = crate::server::test_control::observation_marker(
-                        "reasoning-delivery.waiting",
-                    ) {
-                        let _ = std::fs::write(path, b"");
-                    }
-                    let wait_until = execution
-                        .deadline()
-                        .min(Instant::now() + Duration::from_millis(50));
-                    while has_prepared(&result) && Instant::now() < wait_until {
-                        tokio::time::sleep_until(
-                            (Instant::now() + Duration::from_millis(5))
-                                .min(wait_until)
-                                .into(),
-                        )
-                        .await;
-                        result = read_address(redis, address, &args, &execution).await;
-                    }
-                }
+                let result = read_address(redis, address, &args, &execution).await;
                 if matches!(result, Ok(RedisValue::Integer(-1))) {
                     self.revoke_scope(scope);
                     shared.revoke();
@@ -564,17 +462,7 @@ impl ReasoningStore {
                         current_version = Some(version.clone());
                     }
                     observed_versions.push((address.clone(), version));
-                    for (((known, blocked), previous_blocked), value) in shared_values
-                        .iter_mut()
-                        .zip(&mut blocked)
-                        .zip(previous_blocks)
-                        .zip(values)
-                    {
-                        *blocked = previous_blocked;
-                        if matches!(&value, RedisValue::Bytes(bytes) if bytes == b"~") {
-                            *blocked = true;
-                            continue;
-                        }
+                    for (known, value) in shared_values.iter_mut().zip(values) {
                         if let Some(source) = decode_source(&value) {
                             let merged = match known.as_ref() {
                                 Some((previous, _)) if *previous != source => None,
@@ -620,11 +508,10 @@ impl ReasoningStore {
             *address.version.lock() = Some(version);
         }
         let expires = Some(started + IDLE_TTL);
-        for ((fingerprint, source), blocked) in fingerprints.iter().zip(shared_values).zip(&blocked)
-        {
+        for (fingerprint, source) in fingerprints.iter().zip(shared_values) {
             if let Some((source, validity)) = source {
                 items.replace_remote(scope, *fingerprint, Some(source), expires, validity);
-            } else if current_version.is_some() || *blocked {
+            } else if current_version.is_some() {
                 items.replace_remote(scope, *fingerprint, None, expires, None);
             }
         }
@@ -638,14 +525,7 @@ impl ReasoningStore {
         }
         fingerprints
             .iter()
-            .zip(blocked)
-            .map(|(digest, blocked)| {
-                if blocked {
-                    None
-                } else {
-                    items.get(&(scope.clone(), *digest))
-                }
-            })
+            .map(|digest| items.get(&(scope.clone(), *digest)))
             .collect()
     }
 }
@@ -663,18 +543,6 @@ async fn read_address(
     redis
         .eval(&READ_SCRIPT, &keys, args, "reasoning-read-v1", execution)
         .await
-}
-
-fn has_prepared(result: &Result<RedisValue, crate::shared_redis::RedisError>) -> bool {
-    let Ok(RedisValue::Array(result)) = result else {
-        return false;
-    };
-    let Some(RedisValue::Array(values)) = result.get(2) else {
-        return false;
-    };
-    values
-        .iter()
-        .any(|value| matches!(value, RedisValue::Bytes(bytes) if bytes == b"~"))
 }
 
 fn execution_scope(deadline: Instant) -> ExecutionScope {

@@ -14,10 +14,10 @@ local function member_valid(key, base)
   if string.sub(key, 1, #base) ~= base then return false end
   local family, digest, suffix = string.match(string.sub(key, #base + 1), '^([a-z]+):([0-9a-f]+)(.*)$')
   if not family or not digest_valid(digest) then return false end
-  if family == 'ah' then return suffix == '' or suffix == ':prepared' or suffix == ':gap' end
+  if family == 'ah' then return suffix == '' or suffix == ':gap' end
   if family == 'hold' then return string.sub(suffix, 1, 1) == ':' and digest_valid(string.sub(suffix, 2)) end
   if family == 'reasoning' then
-    return suffix == '' or suffix == ':lru' or suffix == ':operations' or suffix == ':expiry' or suffix == ':prepared'
+    return suffix == '' or suffix == ':lru' or suffix == ':operations' or suffix == ':expiry'
   end
   return false
 end

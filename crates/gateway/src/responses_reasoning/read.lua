@@ -3,8 +3,8 @@ if redis.call('EXISTS', KEYS[4]) == 1 then return -1 end
 -- A valid member must remain discoverable by the common session deletion index.
 local index_type = redis.call('TYPE', KEYS[3]).ok
 if index_type ~= 'none' and index_type ~= 'set' then return -4 end
-local expected = {'hash', 'zset', 'set', false, 'zset', 'zset', 'zset'}
-for _, index in ipairs({1, 2, 5, 6, 7}) do
+local expected = {'hash', 'zset', 'set', false, 'zset', 'zset'}
+for _, index in ipairs({1, 2, 5, 6}) do
     local kind = redis.call('TYPE', KEYS[index]).ok
     if kind ~= 'none' and (kind ~= expected[index] or index_type ~= 'set'
         or redis.call('SISMEMBER', KEYS[3], KEYS[index]) ~= 1) then return -4 end
@@ -18,11 +18,6 @@ if writable then
         redis.call('HDEL', KEYS[1], fingerprint)
         redis.call('ZREM', KEYS[2], fingerprint)
         redis.call('ZREM', KEYS[6], fingerprint)
-    end
-    local expired_prepared = redis.call('ZRANGEBYSCORE', KEYS[7], '-inf', now, 'LIMIT', 0, 128)
-    for _, fingerprint in ipairs(expired_prepared) do
-        redis.call('HDEL', KEYS[1], '_prepared:' .. fingerprint)
-        redis.call('ZREM', KEYS[7], fingerprint)
     end
 end
 local result = {}
@@ -41,14 +36,12 @@ for i = 5, #ARGV do
         redis.call('ZREM', KEYS[2], ARGV[i])
         redis.call('ZREM', KEYS[6], ARGV[i])
     end
-    local prepared_until = redis.call('ZSCORE', KEYS[7], ARGV[i])
-    if prepared_until and tonumber(prepared_until) > now then value = '~' end
     result[#result + 1] = value or false
 end
 local epoch = redis.call('HGET', KEYS[1], '_epoch') or ''
 local revision = tonumber(redis.call('HGET', KEYS[1], '_revision') or '0')
 if epoch ~= '' and writable then
-    for _, index in ipairs({1, 2, 5, 6, 7}) do redis.call('PEXPIRE', KEYS[index], ARGV[2]) end
+    for _, index in ipairs({1, 2, 5, 6}) do redis.call('PEXPIRE', KEYS[index], ARGV[2]) end
     if redis.call('PTTL', KEYS[3]) < tonumber(ARGV[2]) then
         redis.call('PEXPIRE', KEYS[3], ARGV[2])
     end

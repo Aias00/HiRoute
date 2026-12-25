@@ -2146,10 +2146,10 @@ impl GatewaySession for ReplayBodySession<'_> {
         end_stream: bool,
     ) -> Result<(), TransportError> {
         let captured = body.clone();
-        let reasoning = match end_stream.then(adapters::take_reasoning_delivery).flatten() {
-            Some(delivery) => Some(delivery.register().await),
-            None => None,
-        };
+        let reasoning = end_stream
+            .then(adapters::take_reasoning_delivery)
+            .flatten()
+            .map(crate::responses_reasoning::ReasoningDelivery::register);
         #[cfg(all(unix, debug_assertions, feature = "e2e-test-control"))]
         if end_stream
             && super::test_control::observation_marker("response-final-write.fail")

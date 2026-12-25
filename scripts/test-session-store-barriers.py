@@ -110,9 +110,9 @@ class SessionStoreScripts(unittest.TestCase):
              "{'state','index','barrier','gap'}",
              "{'op','workspace','control','1',string.rep('a',32),'0','1','payload',string.rep('a',64),'3600000','64','100000001','0','branch',''}", 'deleted'),
         ]
-        for name in ("read", "write", "prepare"):
+        for name in ("read", "write"):
             cases.append(((GATEWAY / f"responses_reasoning/{name}.lua").read_text(),
-                          "{'state','lru','index','barrier','operations','expiry','prepared'}", "{}", -1))
+                          "{'state','lru','index','barrier','operations','expiry'}", "{}", -1))
         for ordinal, (script, keys, args, expected) in enumerate(cases):
             with self.subTest(operation=ordinal):
                 setup = f"KEYS={keys}; ARGV={args}\ndatabase.barrier={{kind='string',value='deleted',ttl=-1}}"
@@ -134,8 +134,7 @@ local digest=string.rep('a',64)
 local members={current..'ah:'..digest,current..'ah:'..digest..':gap',
     current..'hold:'..digest..':'..digest,
     old..'reasoning:'..digest,old..'reasoning:'..digest..':lru',
-    old..'reasoning:'..digest..':operations',old..'reasoning:'..digest..':expiry',
-    old..'reasoning:'..digest..':prepared'}
+    old..'reasoning:'..digest..':operations',old..'reasoning:'..digest..':expiry'}
 database[current..'aliases']={kind='set',value={[old]=true},ttl=-1}
 database[old..'aliases']={kind='set',value={[current]=true},ttl=-1}
 database[current..'index']={kind='set',value={},ttl=7200000}
@@ -154,7 +153,7 @@ end
 KEYS={current..'index'}; ARGV={'operation-1',prefix}
 '''
         assertions = r'''
-assert(result[1]==1 and result[2]=='operation-1' and result[3]==2 and result[4]==11)
+assert(result[1]==1 and result[2]=='operation-1' and result[3]==2 and result[4]==9)
 for _,member in ipairs(members) do assert(database[member]==nil) end
 assert(database[current..'index']==nil and database[old..'index']==nil)
 assert(database[current..'barrier'].ttl==-1 and database[old..'barrier'].ttl==-1)
@@ -255,7 +254,7 @@ assert(database[old..'aliases'].ttl==2147507647)
 
     def test_previous_hmac_reasoning_read_preserves_index_and_state(self):
         script = (GATEWAY / "responses_reasoning/read.lua").read_text()
-        setup = "KEYS={'state','lru','index','barrier','operations','expiry','prepared'}\n"
+        setup = "KEYS={'state','lru','index','barrier','operations','expiry'}\n"
         setup += "ARGV={'read','3600000','8192','0'}\n"
         setup += "database.index={kind='set',value={state=true},ttl=7200000}\n"
         setup += "database.state={kind='hash',value={_epoch=string.rep('a',32),_revision='1'},ttl=3000}\n"
@@ -263,16 +262,15 @@ assert(database[old..'aliases'].ttl==2147507647)
                      "assert(mutations==0); assert(database.index.ttl==7200000); assert(database.state.ttl==3000)")
 
     def test_reasoning_preserves_longer_store_index_lifetime(self):
-        for name in ("read", "write", "prepare"):
+        for name in ("read", "write"):
             script = (GATEWAY / f"responses_reasoning/{name}.lua").read_text()
             for initial in (1000, 7200000):
                 with self.subTest(operation=name, index_ttl=initial):
                     args = {
                         "read": "{'read','3600000','8192','1'}",
                         "write": "{'op','3600000','8192',string.rep('a',32),'1',string.rep('a',64)..'1'}",
-                        "prepare": "{'op',string.rep('a',32),'1','3600000','8192'}",
                     }[name]
-                    setup = "KEYS={'state','lru','index','barrier','operations','expiry','prepared'}\n"
+                    setup = "KEYS={'state','lru','index','barrier','operations','expiry'}\n"
                     setup += f"ARGV={args}\ndatabase.index={{kind='set',value={{state=true}},ttl={initial}}}\n"
                     setup += "database.state={kind='hash',value={_epoch=string.rep('a',32),_revision='1'},ttl=3600000}\n"
                     self.execute(script, setup,
