@@ -1,8 +1,8 @@
 //! Tier2 business adapter for a fresh T09-reviewed caller. Its separate optional
 //! wire service never returns Tier1 accounting watermarks.
 use std::{
-    collections::HashMap,
-    sync::Arc,
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -34,6 +34,61 @@ pub struct Tier2Receiver {
     store: Arc<PgTier2Store>,
     authority: Arc<Authority>,
     limits: Arc<Limits>,
+    direct_grants: Arc<Mutex<DirectGrantCache>>,
+}
+
+const MAX_CACHED_DIRECT_GRANTS: usize = 1024;
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct DirectGrantKey {
+    namespace: String,
+    service_account: String,
+    pod_name: String,
+    pod_uid: String,
+    channel: Tier2Channel,
+}
+
+impl DirectGrantKey {
+    fn from_instance(instance: &InstanceIdentity, channel: Tier2Channel) -> Self {
+        Self {
+            namespace: instance.namespace.clone(),
+            service_account: instance.service_account.clone(),
+            pod_name: instance.pod_name.clone(),
+            pod_uid: instance.pod_uid.clone(),
+            channel,
+        }
+    }
+}
+
+#[derive(Default)]
+struct DirectGrantCache {
+    entries: HashMap<DirectGrantKey, Tier2HolderGrant>,
+    order: VecDeque<DirectGrantKey>,
+}
+
+impl DirectGrantCache {
+    fn get(&self, key: &DirectGrantKey) -> Option<Tier2HolderGrant> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: DirectGrantKey, grant: Tier2HolderGrant) {
+        if let Some(existing) = self.entries.get_mut(&key) {
+            *existing = grant;
+            return;
+        }
+        while self.entries.len() >= MAX_CACHED_DIRECT_GRANTS {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, grant);
+    }
+
+    fn remove(&mut self, key: &DirectGrantKey) {
+        self.entries.remove(key);
+    }
 }
 
 struct Limits {
@@ -71,7 +126,46 @@ impl Tier2Receiver {
                 timeout: limits.timeout,
                 permits: Semaphore::new(limits.max_in_flight),
             }),
+            direct_grants: Arc::new(Mutex::new(DirectGrantCache::default())),
         })
+    }
+
+    async fn resolve_direct_grant(
+        &self,
+        instance: &InstanceIdentity,
+        channel: Tier2Channel,
+        bypass_cache: bool,
+    ) -> Result<Tier2HolderGrant, Status> {
+        let key = DirectGrantKey::from_instance(instance, channel);
+        if !bypass_cache
+            && let Some(cached) = self
+                .direct_grants
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&key)
+        {
+            return Ok(cached);
+        }
+        let created = self
+            .store
+            .ensure_direct_holder_grant(instance, channel)
+            .await
+            .map_err(|_| Status::unavailable("Tier2 direct holder admission unconfirmed"))?;
+        self.direct_grants
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key, created.clone());
+        Ok(created)
+    }
+
+    fn invalidate_direct_grants(&self, instance: &InstanceIdentity, channels: &[Tier2Channel]) {
+        let mut cache = self
+            .direct_grants
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for &channel in channels {
+            cache.remove(&DirectGrantKey::from_instance(instance, channel));
+        }
     }
 
     /// A future transport can forward its original inbound deadline. Admission
@@ -124,52 +218,68 @@ impl Tier2Receiver {
                     }
                 })?;
             check_deadline(deadline)?;
-            let grants = {
-                self.authority.validate_direct_records(&records, deadline)?;
-                let mut by_channel: HashMap<Tier2Channel, Tier2HolderGrant> = HashMap::new();
-                let mut grants = Vec::with_capacity(records.len());
-                for record in &records {
-                    let channel = record.channel();
-                    let grant = match by_channel.get(&channel) {
-                        Some(existing) => existing.clone(),
-                        None => {
-                            let created = self
-                                .store
-                                .ensure_direct_holder_grant(&instance, channel)
-                                .await
-                                .map_err(|_| {
-                                    Status::unavailable("Tier2 direct holder admission unconfirmed")
-                                })?;
-                            by_channel.insert(channel, created.clone());
-                            created
-                        }
-                    };
-                    grants.push(Some(grant));
-                }
-                grants
-            };
-            self
+            self.authority.validate_direct_records(&records, deadline)?;
+            let mut by_channel: HashMap<Tier2Channel, Tier2HolderGrant> = HashMap::new();
+            let mut grants = Vec::with_capacity(records.len());
+            for record in &records {
+                let channel = record.channel();
+                let grant = match by_channel.get(&channel) {
+                    Some(existing) => existing.clone(),
+                    None => {
+                        let resolved = self.resolve_direct_grant(&instance, channel, false).await?;
+                        by_channel.insert(channel, resolved.clone());
+                        resolved
+                    }
+                };
+                grants.push(Some(grant));
+            }
+            let receive_result = match self
                 .store
                 .receive_for_instance(&records, &instance, &grants, deadline)
                 .await
-                .map_err(|error| {
-                    use hiroute_management_storage::observation_query::Error as ObservationQueryError;
-                    let category = match error {
-                        ObservationQueryError::ScopeTooLarge => "scope_too_large",
-                        ObservationQueryError::Unauthorized => "unauthorized",
-                        ObservationQueryError::NotFound => "not_found",
-                        ObservationQueryError::InvalidQuery => "invalid_query",
-                        ObservationQueryError::Unavailable => "unavailable",
-                        ObservationQueryError::ReadTimeout => "read_timeout",
-                        ObservationQueryError::ReaderBusy => "reader_busy",
-                        ObservationQueryError::IndexUnavailable => "index_unavailable",
-                        ObservationQueryError::Corrupt => "corrupt",
-                        ObservationQueryError::StalePreview => "stale_preview",
-                        ObservationQueryError::RevisionConflict => "revision_conflict",
-                    };
-                    eprintln!("management Tier2 receive: stage=store_receive error={category}");
-                    Status::unavailable("Tier2 commit unconfirmed")
-                })
+            {
+                Err(hiroute_management_storage::observation_query::Error::Unauthorized) => {
+                    let channels: Vec<Tier2Channel> = by_channel.keys().copied().collect();
+                    self.invalidate_direct_grants(&instance, &channels);
+                    by_channel.clear();
+                    grants.clear();
+                    for record in &records {
+                        let channel = record.channel();
+                        let grant = match by_channel.get(&channel) {
+                            Some(existing) => existing.clone(),
+                            None => {
+                                let resolved =
+                                    self.resolve_direct_grant(&instance, channel, true).await?;
+                                by_channel.insert(channel, resolved.clone());
+                                resolved
+                            }
+                        };
+                        grants.push(Some(grant));
+                    }
+                    self.store
+                        .receive_for_instance(&records, &instance, &grants, deadline)
+                        .await
+                }
+                other => other,
+            };
+            receive_result.map_err(|error| {
+                use hiroute_management_storage::observation_query::Error as ObservationQueryError;
+                let category = match error {
+                    ObservationQueryError::ScopeTooLarge => "scope_too_large",
+                    ObservationQueryError::Unauthorized => "unauthorized",
+                    ObservationQueryError::NotFound => "not_found",
+                    ObservationQueryError::InvalidQuery => "invalid_query",
+                    ObservationQueryError::Unavailable => "unavailable",
+                    ObservationQueryError::ReadTimeout => "read_timeout",
+                    ObservationQueryError::ReaderBusy => "reader_busy",
+                    ObservationQueryError::IndexUnavailable => "index_unavailable",
+                    ObservationQueryError::Corrupt => "corrupt",
+                    ObservationQueryError::StalePreview => "stale_preview",
+                    ObservationQueryError::RevisionConflict => "revision_conflict",
+                };
+                eprintln!("management Tier2 receive: stage=store_receive error={category}");
+                Status::unavailable("Tier2 commit unconfirmed")
+            })
         };
         let result = tokio::time::timeout_at(deadline.into(), admitted)
             .await
@@ -302,14 +412,7 @@ impl Tier2Receiver {
                         &stream.producer_epoch,
                         &stream.stream_id,
                     )?;
-                    Some(
-                        self.store
-                            .ensure_direct_holder_grant(&instance, channel)
-                            .await
-                            .map_err(|_| {
-                                Status::unavailable("Tier2 direct holder admission unconfirmed")
-                            })?,
-                    )
+                    Some(self.resolve_direct_grant(&instance, channel, false).await?)
                 };
                 grants.push(grant);
                 notices.push(hiroute_management_storage::observation_query::tier2::Tier2TailNotice {
@@ -318,7 +421,8 @@ impl Tier2Receiver {
                     cause: hiroute_management_storage::observation_query::tier2::Tier2TailCause::ProducerReplaced,
                 });
             }
-            self.store
+            let announce_result = match self
+                .store
                 .announce(
                     &instance,
                     &anchor,
@@ -328,7 +432,31 @@ impl Tier2Receiver {
                     deadline,
                 )
                 .await
-                .map_err(|_| Status::unavailable("Tier2 announcement unconfirmed"))?;
+            {
+                Err(hiroute_management_storage::observation_query::Error::Unauthorized) => {
+                    let channel_list: Vec<Tier2Channel> = channels.iter().copied().collect();
+                    self.invalidate_direct_grants(&instance, &channel_list);
+                    let mut refreshed = Vec::with_capacity(notices.len());
+                    for notice in &notices {
+                        refreshed.push(Some(
+                            self.resolve_direct_grant(&instance, notice.channel, true)
+                                .await?,
+                        ));
+                    }
+                    self.store
+                        .announce(
+                            &instance,
+                            &anchor,
+                            &notices,
+                            &refreshed,
+                            uncertain_tail,
+                            deadline,
+                        )
+                        .await
+                }
+                other => other,
+            };
+            announce_result.map_err(|_| Status::unavailable("Tier2 announcement unconfirmed"))?;
             Ok(())
         };
         tokio::time::timeout_at(deadline.into(), admitted)

@@ -101,3 +101,45 @@ fn direct_tier2_still_requires_the_reviewed_pod_identity() {
         Code::PermissionDenied
     );
 }
+
+#[test]
+fn direct_grant_cache_bounds_entries_and_supports_invalidation() {
+    let mut cache = DirectGrantCache::default();
+    let sample_grant = |pod_uid: &str, channel: Tier2Channel| Tier2HolderGrant {
+        authorization_id: format!("direct:{pod_uid}:{}", channel.as_str()),
+        claim_uid: format!("direct:{pod_uid}:{}", channel.as_str()),
+        namespace: "gateway".into(),
+        service_account: "sa".into(),
+        pod_name: "gateway-0".into(),
+        pod_uid: pod_uid.into(),
+        channels: vec![channel],
+    };
+    let sample_key = |pod_uid: &str, channel: Tier2Channel| DirectGrantKey {
+        namespace: "gateway".into(),
+        service_account: "sa".into(),
+        pod_name: "gateway-0".into(),
+        pod_uid: pod_uid.into(),
+        channel,
+    };
+
+    for i in 0..=MAX_CACHED_DIRECT_GRANTS {
+        let uid = format!("uid-{i}");
+        cache.insert(
+            sample_key(&uid, Tier2Channel::ConversationContent),
+            sample_grant(&uid, Tier2Channel::ConversationContent),
+        );
+    }
+    assert_eq!(cache.entries.len(), MAX_CACHED_DIRECT_GRANTS);
+    assert!(
+        cache
+            .get(&sample_key("uid-0", Tier2Channel::ConversationContent))
+            .is_none()
+    );
+    let newest = sample_key(
+        &format!("uid-{MAX_CACHED_DIRECT_GRANTS}"),
+        Tier2Channel::ConversationContent,
+    );
+    assert!(cache.get(&newest).is_some());
+    cache.remove(&newest);
+    assert!(cache.get(&newest).is_none());
+}
