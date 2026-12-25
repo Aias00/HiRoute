@@ -35,15 +35,7 @@
     "deploy/helm/hiroute/tests/usage-rules.test.yaml",
     "deploy/helm/hiroute/values.schema.json",
     "deploy/helm/hiroute/values.yaml",
-    "deploy/kubernetes/README.md",
-    "deploy/kubernetes/bootstrap.yaml",
-    "deploy/kubernetes/gateway.yaml",
-    "deploy/kubernetes/local-kind/images/Dockerfile",
-    "deploy/kubernetes/management-redis-deletion/deployment.patch.yaml",
-    "deploy/kubernetes/management-redis-deletion/kustomization.yaml",
-    "deploy/kubernetes/management-redis-deletion/sync-config.patch.yaml",
-    "deploy/kubernetes/management.yaml",
-    "deploy/kubernetes/usage-monitoring.yaml"
+    "deploy/kubernetes/local-kind/images/Dockerfile"
   ],
   "include_roots": [
     ".github/",

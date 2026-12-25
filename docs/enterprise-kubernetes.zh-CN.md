@@ -1,8 +1,8 @@
 # 在 Kubernetes 启动 HiRoute 集群
 
-本页用原生 Kubernetes 清单从空工作区启动 **1 个管理端和 2 个 Gateway**，连接已有 PostgreSQL 和 Redis。Gateway 通过 gRPC/TLS 主动同步配置，并通过 Redis 共享跨副本状态。部署使用 `kubectl`，启动后即可在集群内或通过端口转发访问，Higress 可后续接入。
+本页通过 [Helm Chart](../deploy/helm/hiroute/)（使用 `helm template` 渲染原生 Kubernetes 清单，或直接见 [Helm 部署指南](enterprise-helm.zh-CN.md)）从空工作区启动 **1 个管理端和 2 个 Gateway**，连接已有 PostgreSQL 和 Redis。Gateway 通过 gRPC/TLS 主动同步配置，并通过 Redis 共享跨副本状态。部署使用 `kubectl`，启动后即可在集群内或通过端口转发访问，Higress 可后续接入。
 
-已有 kind 集群可参考[本机启动命令](#本机-kind-启动命令)，其他已有部署见[查看运行状态](#查看运行状态)。首次部署依次执行下面各节；集群对象、容器命令、参数、挂载和端口均在[部署清单](../deploy/kubernetes/)里。
+已有 kind 集群可参考[本机启动命令](#本机-kind-启动命令)，其他已有部署见[查看运行状态](#查看运行状态)。首次部署依次执行下面各节；集群对象、容器命令、参数、挂载和端口均由 [Helm Chart 模板](../deploy/helm/hiroute/templates/) 唯一定义。
 
 ## 准备环境
 
@@ -86,7 +86,7 @@ k create secret tls hiroute-management-tls --cert="$INPUTS/tls.crt" --key="$INPU
 
 ## 首次启动顺序
 
-先将清单复制到独立部署目录，并替换为实际镜像和服务端点。下面固定使用前述数据库、schema、角色和 Redis ACL 示例值；使用其他名称时，同时修改部署副本中的 JSON、Job 参数和 Redis ConfigMap。
+先通过 `helm template` 将 [Helm Chart](../deploy/helm/hiroute/) 渲染到独立部署目录（使用 `deploy/helm/hiroute/examples/values-external.yaml` 或自定义 values 文件替换镜像与服务端点，完整参数见 [Helm 部署指南](enterprise-helm.zh-CN.md)）。
 
 ```bash
 export MANAGEMENT_IMAGE='registry.example.com/hiroute/management:替换为已构建版本'
@@ -94,17 +94,23 @@ export GATEWAY_IMAGE='registry.example.com/hiroute/gateway:替换为已构建版
 export PG_HOST='替换为PG证书覆盖的DNS名称'
 export REDIS_HOST='替换为Redis证书覆盖的DNS名称'
 export MANIFEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/hiroute-deploy.XXXXXX")"
-for file in bootstrap management gateway; do
-  sed -e "s|example.invalid/hiroute/management:REPLACE_WITH_MATCHING_BUILD|$MANAGEMENT_IMAGE|g" \
-      -e "s|example.invalid/hiroute/gateway:REPLACE_WITH_MATCHING_BUILD|$GATEWAY_IMAGE|g" \
-      -e "s|postgres.example.internal|$PG_HOST|g" \
-      -e "s|redis.example.internal|$REDIS_HOST|g" \
-      "deploy/kubernetes/$file.yaml" > "$MANIFEST_DIR/$file.yaml"
-done
+COMMON_ARGS=(
+  -n "$NS"
+  -f deploy/helm/hiroute/examples/values-external.yaml
+  --set "images.management.repository=${MANAGEMENT_IMAGE%:*}"
+  --set "images.management.tag=${MANAGEMENT_IMAGE##*:}"
+  --set "images.gateway.repository=${GATEWAY_IMAGE%:*}"
+  --set "images.gateway.tag=${GATEWAY_IMAGE##*:}"
+  --set "postgres.external.host=$PG_HOST"
+  --set "redis.url=rediss://$REDIS_HOST:6379/0"
+)
+helm template hiroute deploy/helm/hiroute "${COMMON_ARGS[@]}" --set phase=database,bootstrap.enabled=true > "$MANIFEST_DIR/bootstrap.yaml"
+helm template hiroute deploy/helm/hiroute "${COMMON_ARGS[@]}" --set phase=management > "$MANIFEST_DIR/management.yaml"
+helm template hiroute deploy/helm/hiroute "${COMMON_ARGS[@]}" --set phase=serving > "$MANIFEST_DIR/serving.yaml"
 
 k apply -f "$MANIFEST_DIR/bootstrap.yaml"
-k wait --for=condition=complete job/hiroute-management-bootstrap --timeout=5m
-k logs -l job-name=hiroute-management-bootstrap --prefix=true --tail=-1
+k wait --for=condition=complete job/hiroute-bootstrap-r1 --timeout=5m
+k logs -l job-name=hiroute-bootstrap-r1 --prefix=true --tail=-1
 k apply -f "$MANIFEST_DIR/management.yaml"
 k rollout status deployment/hiroute-management --timeout=3m
 ```
@@ -117,7 +123,7 @@ Job 使用 `backoffLimit: 3`，完成或最终失败后 300 秒由 TTL 控制器
 同名已完成 Job 再次 apply 不会重新执行，且 Pod 模板不可变。升级需要重跑时，先确认该 Job 已终止，
 保存结果后删除该 Job，再应用更新后的 bootstrap 清单并等待成功；运行中的 Job 应先等待终止。
 TTL 清理后重新 apply 会创建新 Job，重复执行相同 schema 的 bootstrap 使用已有数据库状态，仍须核对最终 `probe`。
-管理容器首次运行 `hiroute console init --mode loopback --port 5838`，随后以前台进程 `hirouted --role management` 启动。完整命令见 [bootstrap.yaml](../deploy/kubernetes/bootstrap.yaml) 和 [management.yaml](../deploy/kubernetes/management.yaml)。
+管理容器首次运行 `hiroute console init --mode loopback --port 5838`，随后以前台进程 `hirouted --role management` 启动。完整命令见 [bootstrap.yaml](../deploy/helm/hiroute/templates/bootstrap.yaml) 和 [management.yaml](../deploy/helm/hiroute/templates/management.yaml)。
 
 三个工作负载均使用 UID/GID `10001:10001`、`fsGroup: 10001`、RuntimeDefault seccomp、只读根文件系统，
 禁用权限提升并移除全部 Linux capabilities。`/tmp` 使用单独的可写 `emptyDir`，Secret 和 Gateway 投射身份卷的模式为 `0440`。
@@ -167,10 +173,10 @@ k exec deployment/hiroute-management -c management -- sh -ec \
 
 收据列出获授权的模型别名。员工密钥保存在管理卷的私有文件中，通过组织的凭据交付渠道提供给获授权调用者。首次签发结果不确定时，保留同一文件、授权 ID 及原版本参数再核对结果。
 
-然后启动 Gateway。每个 Pod 通过 downward API 取得自己的 Pod UID，通过投射的短期 ServiceAccount Token 连接管理服务。两个副本使用 Deployment，配置快照和待投递用量驻内存。完整参数见 [gateway.yaml](../deploy/kubernetes/gateway.yaml)。
+然后启动 Gateway。每个 Pod 通过 downward API 取得自己的 Pod UID，通过投射的短期 ServiceAccount Token 连接管理服务。两个副本使用 Deployment，配置快照和待投递用量驻内存。完整参数见 [gateway.yaml](../deploy/helm/hiroute/templates/gateway.yaml)。
 
 ```bash
-k apply -f "$MANIFEST_DIR/gateway.yaml"
+k apply -f "$MANIFEST_DIR/serving.yaml"
 k rollout status deployment/hiroute-gateway --timeout=5m
 k get pods -l app.kubernetes.io/name=hiroute-gateway -o wide
 k get pvc
@@ -200,32 +206,32 @@ k create secret generic hiroute-redis-deletion \
   --from-file="ca.pem=$INPUTS/redis-ca.pem"
 ```
 
-在前面创建的部署目录加入[可选补丁](../deploy/kubernetes/management-redis-deletion/kustomization.yaml)。Kustomization 放在部署目录根部，补丁目录与 `management.yaml` 同级。它只组合 Management 阶段，不会安装 bootstrap 或启动 Gateway。
+在 `helm template`（或 `helm upgrade`）参数中启用 `redis.deletion.username` 和 `redis.deletion.existingSecret` 重新渲染 Management 阶段并应用。示例用户名为 `hiroute-management-session`，Secret 为 `hiroute-redis-deletion`。密码和 CA 只从 Secret 挂载，不能加入 ConfigMap 或版本库。
 
 ```bash
-cp -R deploy/kubernetes/management-redis-deletion "$MANIFEST_DIR/"
-cp "$MANIFEST_DIR/management-redis-deletion/kustomization.yaml" "$MANIFEST_DIR/kustomization.yaml"
-```
-
-在部署副本的 `management-redis-deletion/sync-config.patch.yaml` 中核对 `sync.json` 的完整值，保留 `management.yaml` 中已有的自定义字段。将 `deletion_redis.url` 改为两个 Gateway 实际使用、证书能验证的 Redis URL，将 prefix 改为相同租户前缀，username 改为独立管理账户。示例用户名为 `hiroute-management-session`，Secret 为 `hiroute-redis-deletion`。如果改变 Secret 名，修改 `deployment.patch.yaml` 的引用。密码和 CA 只从 Secret 挂载，不能加入 ConfigMap 或版本库。
-
-```bash
-kubectl kustomize "$MANIFEST_DIR" > "$MANIFEST_DIR/management-with-deletion.yaml"
+helm template hiroute deploy/helm/hiroute "${COMMON_ARGS[@]}" \
+  --set phase=management \
+  --set redis.deletion.username=hiroute-management-session \
+  --set redis.deletion.existingSecret=hiroute-redis-deletion \
+  > "$MANIFEST_DIR/management-with-deletion.yaml"
 k apply -f "$MANIFEST_DIR/management-with-deletion.yaml"
 k rollout status deployment/hiroute-management --timeout=3m
 ```
 
-不要再应用未含补丁的基础 `management.yaml`，以免卸下消费者。配置更新后按既有更新流程重启 Management，并从实际挂载的 `/run/config/sync.json` 核对非机密 URL、prefix、username 和文件路径。`hiroute.io/shared-deletion: configured` 只表明部署已配置，真实完成状态仍以授权删除返回的 `distributed_cleanup` 各阶段及管理端待办为准。Redis 中断／权限不足时保留待办，正确消费者恢复后继续。详见[会话删除协议](management-session-deletion.md)。
+不要再应用未启用 `redis.deletion` 的清单，以免卸下消费者。配置更新后按既有更新流程重启 Management，并从实际挂载的 `/run/config/sync.json` 核对非机密 URL、prefix、username 和文件路径。`hiroute.io/shared-deletion: configured` 只表明部署已配置，真实完成状态仍以授权删除返回的 `distributed_cleanup` 各阶段及管理端待办为准。Redis 中断／权限不足时保留待办，正确消费者恢复后继续。详见[会话删除协议](management-session-deletion.md)。
 
 ## Direct 投递监控
 
 Gateway 随认证控制面自动启用用量上报，队列固定为 32 MiB、4096 批。每个 Pod 通过 `usage-metrics` 端口 9317 提供 `GET /metrics`，业务 Service 仅开放 8317。指标端口无需认证，先限制可信采集端的访问范围，再部署 Pod。勿将 9317 发布到外部入口。
 
-升级时将 Gateway 镜像和 [Deployment 清单](../deploy/kubernetes/gateway.yaml) 一起更新。移除旧的 `--usage-metrics-listen`、`--usage-buffer-max-bytes`、`--usage-buffer-max-batches` 及其参数值，残留参数将导致启动失败。旧采集任务如指定了其他端口，应改用具名端口发现或切换到 9317。
+升级时将 Gateway 镜像和 [Gateway 模板](../deploy/helm/hiroute/templates/gateway.yaml) 一起更新。移除旧的 `--usage-metrics-listen`、`--usage-buffer-max-bytes`、`--usage-buffer-max-batches` 及其参数值，残留参数将导致启动失败。旧采集任务如指定了其他端口，应改用具名端口发现或切换到 9317。
 
-[独立监控清单](../deploy/kubernetes/usage-monitoring.yaml)提供 Pod 发现 RBAC、Prometheus 配置和五条告警。该文件默认目标 namespace 为 `hiroute-system`，采集端为 `monitoring` namespace 下的 `prometheus` ServiceAccount。按实际部署修改 namespace、RoleBinding subject 及配置中的发现 namespace 和 job 标签后应用。该清单不启动 Prometheus，已有采集端需要导入配置并加载规则。加载及验证方法见 [Helm 的用量指标与 Prometheus 采集](enterprise-helm.zh-CN.md#用量指标与-prometheus-采集)。
+[用量监控模板](../deploy/helm/hiroute/templates/usage-monitoring.yaml)提供 Pod 发现 RBAC、Prometheus 配置和五条告警。按实际部署通过 `--set monitoring.enabled=true,monitoring.namespace=monitoring,monitoring.serviceAccount=prometheus` 渲染（或使用 Helm 部署）。该清单不启动 Prometheus，已有采集端需要导入配置并加载规则。加载及验证方法见 [Helm 的用量指标与 Prometheus 采集](enterprise-helm.zh-CN.md#用量指标与-prometheus-采集)。
 
 ```bash
+helm template hiroute deploy/helm/hiroute "${COMMON_ARGS[@]}" \
+  --set phase=serving,monitoring.enabled=true,monitoring.namespace=monitoring,monitoring.serviceAccount=prometheus \
+  -s templates/usage-monitoring.yaml > "$MANIFEST_DIR/usage-monitoring.yaml"
 k apply -f "$MANIFEST_DIR/usage-monitoring.yaml"
 ```
 

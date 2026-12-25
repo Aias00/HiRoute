@@ -2,7 +2,7 @@
 
 ## 入口与探针
 
-集群内使用 [Gateway 清单](../deploy/kubernetes/gateway.yaml) 的
+集群内使用 [Gateway 模板](../deploy/helm/hiroute/templates/gateway.yaml) 的
 `hiroute-gateway.hiroute-system.svc:8317`。ClusterIP 按连接选择 Ready 端点，
 客户端的 HTTP keep-alive 可以继续使用原连接。需要在终止或就绪变化后换副本时，
 后续新请求应使用新连接。Gateway 使用无状态 Deployment；工具从 Service 的
@@ -13,7 +13,7 @@ Gateway 保留 `/_hiroute/ready` 和至少一台 Ready 的 PDB。首次拿到有
 发布过期或进入应用排空后，会停止相应的新流量准入。Redis 故障时依照应用的额度、
 共享状态和故障降级策略处理。启动与存活探针都检查本进程 TCP 监听器，
 分别给初始监听约 5 分钟和运行中连续约 1 分钟的失败窗口。
-[Management 清单](../deploy/kubernetes/management.yaml) 的 7443 是 TLS gRPC，
+[Management 模板](../deploy/helm/hiroute/templates/management.yaml) 的 7443 是 TLS gRPC，
 启动、存活和现有就绪探针均检查 TCP 监听器。业务验证另查证书、发布、同步及持久 ACK。
 监听器启动后，PG/Redis 的短暂异常不参与存活重启判定。监听前的启动错误仍由原进程处理，
 连续无法监听会耗尽启动探针预算。Management 使用单副本 Recreate 和独占状态卷，

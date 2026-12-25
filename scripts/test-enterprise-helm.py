@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline Helm lint and rendered-manifest regressions. No cluster is accessed; kubectl kustomize is used offline."""
+"""Offline Helm lint and rendered-manifest regressions. No cluster is accessed."""
 
 import json
 import shutil
@@ -84,43 +84,6 @@ class ChartTest(unittest.TestCase):
             if item["kind"] not in ("ClusterRole", "ClusterRoleBinding"):
                 self.assertEqual(item["metadata"]["namespace"], namespace)
         return indexed
-
-    def test_independent_kubernetes_manifests_use_direct_deployment(self):
-        directory = ROOT / "deploy/kubernetes"
-        manifest = "\n---\n".join(directory.joinpath(name).read_text()
-                                  for name in ("management.yaml", "gateway.yaml"))
-        objects = self.decode(manifest, "hiroute-system")
-        self.assertFalse(any(kind == "StatefulSet" for kind, _ in objects))
-        self.assertNotIn(("Service", "hiroute-gateway-headless"), objects)
-        self.assertFalse(any("pods/exec" in json.dumps(item) for item in objects.values()))
-        gateway = objects["Deployment", "hiroute-gateway"]
-        self.assertEqual(gateway["spec"]["replicas"], 2)
-        self.assertEqual(gateway["spec"]["strategy"], {"type": "RollingUpdate"})
-        self.assertNotIn("volumeClaimTemplates", gateway["spec"])
-        spec = pod(gateway)
-        self.assert_hardened(spec, 10001)
-        volumes = by_name(spec["volumes"])
-        self.assertFalse(any("persistentVolumeClaim" in volume for volume in spec["volumes"]))
-        for name in ("content", "replay"):
-            self.assertEqual(volumes[name]["emptyDir"], {"sizeLimit": "512Mi"})
-        self.assertIn("redis-credentials", volumes)
-        args = spec["containers"][0]["args"]
-        self.assertNotIn("--wal-directory", args)
-        self.assertNotIn("HIROUTE_WAL_REGISTRATION_FILE", json.dumps(spec))
-        self.assertEqual(by_name(spec["containers"][0]["ports"])["usage-metrics"]["containerPort"], 9317)
-        for flag in ("--usage-metrics-listen", "--usage-buffer-max-bytes", "--usage-buffer-max-batches"):
-            self.assertNotIn(flag, args)
-        self.assertEqual(objects["Service", "hiroute-gateway"]["spec"]["ports"],
-                         [{"name": "http", "port": 8317, "targetPort": "http"}])
-        self.assertIn("--tier2-managed-content", args)
-        self.assertIn(("PersistentVolumeClaim", "hiroute-management-state"), objects)
-        sync = json.loads(objects["ConfigMap", "hiroute-management-config"]["data"]["sync.json"])
-        self.assertTrue(sync["tier2"]["managed_capture"])
-        self.assertEqual(sync["policy"]["refresh_ahead_ms"], 30000)
-        self.assertLess(sync["policy"]["refresh_ahead_ms"],
-                        min(sync["policy"]["credential_ttl_ms"], sync["policy"]["hmac_ttl_ms"]))
-        for removed in ("direct_usage", "usage_authority_file", "usage_authority_reload"):
-            self.assertNotIn(removed, sync)
 
     def assert_no_secret_documents(self, objects):
         self.assertFalse(any(kind == "Secret" for kind, _ in objects))
@@ -384,13 +347,6 @@ class ChartTest(unittest.TestCase):
         self.assertIn("absent(up", unavailable["expr"])
         self.assertIn("unless on(job,instance)", unavailable["expr"])
         self.assertEqual(unavailable["for"], "2m")
-        # The independent manifest is generated with the same chart and fixed example identity.
-        example = self.decode(ROOT.joinpath("deploy/kubernetes/usage-monitoring.yaml").read_text(),
-                              "hiroute-system")
-        expected = self.render(*base, "--set", "phase=serving", *settings,
-                               namespace="hiroute-system")
-        for resource, item in example.items():
-            self.assertEqual(item, expected[resource])
 
     def test_monitoring_requires_an_explicit_collector_identity(self):
         base = self.values("external", "workloads") + list(IMAGES) + [
@@ -471,40 +427,6 @@ class ChartTest(unittest.TestCase):
         ]:
             with self.subTest(setting=setting):
                 self.assert_chart_error(self.template(*base, "--set", setting), error)
-
-    def test_native_deletion_overlay_retains_config_and_isolates_the_secret(self):
-        directory = ROOT / "deploy/kubernetes"
-        native = self.decode(directory.joinpath("management.yaml").read_text(), "hiroute-system")
-        with tempfile.TemporaryDirectory(prefix="hiroute-deletion-overlay-") as scratch:
-            stage = Path(scratch)
-            shutil.copyfile(directory / "management.yaml", stage / "management.yaml")
-            shutil.copytree(directory / "management-redis-deletion", stage / "management-redis-deletion")
-            shutil.copyfile(stage / "management-redis-deletion/kustomization.yaml", stage / "kustomization.yaml")
-            result = subprocess.run(["kubectl", "kustomize", str(stage)],
-                                    text=True, capture_output=True, timeout=30, check=False)
-            self.assertEqual(result.returncode, 0, result.stderr)
-        enabled = self.decode(result.stdout, "hiroute-system")
-        key = ("Deployment", "hiroute-management")
-        config = ("ConfigMap", "hiroute-management-config")
-        self.assertEqual(native[key]["spec"]["template"]["metadata"]["annotations"]
-                         ["hiroute.io/shared-deletion"], "not-configured")
-        self.assertNotIn("redis-deletion", by_name(pod(native[key])["volumes"]))
-        plain = json.loads(native[config]["data"]["sync.json"])
-        self.assertEqual(plain["policy"]["refresh_ahead_ms"], 30000)
-        full = json.loads(enabled[config]["data"]["sync.json"])
-        deletion = full.pop("deletion_redis")
-        self.assertEqual(plain, full)
-        self.assertEqual(deletion["username"], "hiroute-management-session")
-        self.assertEqual(deletion["url"], "rediss://redis.example.internal:6379/0")
-        self.assertEqual(deletion["prefix"], "hiroute:enterprise:main:")
-        volume = by_name(pod(enabled[key])["volumes"])["redis-deletion"]["secret"]
-        self.assertEqual(volume["secretName"], "hiroute-redis-deletion")
-        self.assertEqual(volume["defaultMode"], 0o440)
-        self.assertEqual(volume["items"], [{"key": "password", "path": "password"},
-                                           {"key": "ca.pem", "path": "ca.pem"}])
-        self.assertEqual(enabled[key]["spec"]["template"]["metadata"]["annotations"]
-                         ["hiroute.io/shared-deletion"], "configured")
-        self.assert_no_secret_documents(enabled)
 
     def test_gateway_direct_staging_and_management_authority(self):
         base = self.values("external", "workloads") + list(IMAGES) + ["--is-upgrade"]

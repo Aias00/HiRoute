@@ -86,8 +86,8 @@ The optional top-level Helm `monitoring` configuration creates a
 namespace-scoped Pod-discovery Role/RoleBinding and a ConfigMap for an existing
 Prometheus collector. It discovers the named `usage-metrics` container port on
 each running Gateway and retains Pod UID and instance labels. The model Service
-never exposes the metrics port. The [standalone example](../deploy/kubernetes/usage-monitoring.yaml)
-contains the same discovery configuration and rules without requiring a monitoring CRD.
+never exposes the metrics port. The [monitoring template](../deploy/helm/hiroute/templates/usage-monitoring.yaml)
+contains the discovery configuration and rules without requiring a monitoring CRD, and can also be rendered for plain `kubectl apply` via `helm template`.
 Setting `monitoring.enabled` to false omits discovery resources without changing
 the listener or reporting. Load the configuration and rules into Prometheus.
 Connect Alertmanager separately to deliver notifications.
